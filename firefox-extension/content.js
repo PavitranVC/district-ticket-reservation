@@ -242,14 +242,21 @@
       });
     }
 
-    const blockSet = new Set(blocks);
-    return blocks.filter((el) => {
-      // Skip outer wrappers that contain another matched time block or multiple showtimes
+    const singleTimeBlocks = blocks.filter((el) => {
       const txt = cleanSpace(el.innerText);
       const matches = txt.match(TIME_TOKEN_GLOBAL_RE) || [];
-      if (matches.length !== 1) return false;
-      const hasChildBlock = Array.from(el.querySelectorAll("*")).some((child) => blockSet.has(child));
-      return !hasChildBlock;
+      return matches.length === 1;
+    });
+
+    const blockSet = new Set(singleTimeBlocks);
+    return singleTimeBlocks.filter((el) => {
+      // Keep the outermost clickable single-time block (ignore inner child spans/divs)
+      let cur = el.parentElement;
+      while (cur && cur !== row) {
+        if (blockSet.has(cur)) return false;
+        cur = cur.parentElement;
+      }
+      return true;
     });
   }
 

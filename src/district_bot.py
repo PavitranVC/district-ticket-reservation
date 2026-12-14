@@ -213,11 +213,18 @@ _EXTRACT_SESSIONS_JS = r"""
         return matches.length === 1 && /^\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt);
       });
     }
-    const blockSet = new Set(timeBlocks);
-    timeBlocks = timeBlocks.filter(el => {
+    const singleTimeBlocks = timeBlocks.filter(el => {
       const matches = cleanSpace(el.innerText).match(TIME_GLOBAL_RE) || [];
-      if (matches.length !== 1) return false;
-      return !Array.from(el.querySelectorAll('*')).some(ch => blockSet.has(ch));
+      return matches.length === 1;
+    });
+    const blockSet = new Set(singleTimeBlocks);
+    timeBlocks = singleTimeBlocks.filter(el => {
+      let cur = el.parentElement;
+      while (cur && cur !== row) {
+        if (blockSet.has(cur)) return false;
+        cur = cur.parentElement;
+      }
+      return true;
     });
 
     for (const block of timeBlocks) {
