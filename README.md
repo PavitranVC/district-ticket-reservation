@@ -106,7 +106,30 @@ The bot discovers the live show at PVR Palazzo, selects the highest-scoring avai
 
 ---
 
-## 6. Running Automated Tests
+## 6. IMAX Release Pattern Tracker (`track_pattern.py`)
+
+Use [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) to log when **PVR Palazzo (`IMAX 2D`)** and other Chennai theatres open new dates, measure booking fill velocity, predict when **Dec 27** will drop, and output tuned bot/extension settings.
+
+```powershell
+# Capture 1 baseline snapshot headlessly
+.\.venv\Scripts\python.exe track_pattern.py --once --headless
+
+# Continuously track every 5-7 min (300-420s triangular jitter) + gentle ntfy drop reminders
+.\.venv\Scripts\python.exe track_pattern.py --headless --notify-on-drop
+
+# Track any other District movie URL directly
+.\.venv\Scripts\python.exe track_pattern.py --url "https://www.district.in/movies/..." --once --headless
+
+# Print current summary, Dec 27 prediction & recommended bot settings without opening Firefox
+.\.venv\Scripts\python.exe track_pattern.py --summary
+```
+
+- **Outputs**: Appends snapshots to `logs/release_pattern.jsonl`, release events (`NEW_DATE`, `PALAZZO_IMAX_OPENED`) to `logs/release_events.jsonl`, and writes a readable report with booking velocity (`LOW`/`MODERATE`/`FAST`/`HIGH_DEMAND`) and recommended `jitterMin`/`jitterMax`, `timeWindowMinutes`, and `autoRebookOnExpire` settings to `logs/release_pattern_summary.md`.
+- **Anti-Bot Safety**: Never bypasses CAPTCHAs/blocks—pauses with exponential backoff and sends a `CAPTCHA / Verification needed` `ntfy` alert if challenged.
+
+---
+
+## 7. Running Automated Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
@@ -117,6 +140,7 @@ The bot discovers the live show at PVR Palazzo, selects the highest-scoring avai
 ## Project Structure
 
 - [main.py](file:///c:/Projects/Ticket-Reservation/main.py) — Unified CLI entry point (`--mode prod|demo`, `--login`, `--dry-run`, `--test-ntfy`)
+- [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) — Stealthy CLI for IMAX release pattern tracking, velocity logging, and Dec 27 drop prediction
 - [setup_login.py](file:///c:/Projects/Ticket-Reservation/setup_login.py) — Standalone login helper delegating to `--login`
 - [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) — Production target (Dune 3, Chennai, PVR Palazzo, IMAX 2D, Dec 27, 1:05 PM)
 - [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) — Live Demo target (Dune: Part Three, PVR Palazzo, IMAX 2D, Dec 20, 11:00 PM)
@@ -125,5 +149,6 @@ The bot discovers the live show at PVR Palazzo, selects the highest-scoring avai
 - [src/seat_scorer.py](file:///c:/Projects/Ticket-Reservation/src/seat_scorer.py) — Single-pass DOM seat extractor + anti-parallelogram scoring engine
 - [src/notifier.py](file:///c:/Projects/Ticket-Reservation/src/notifier.py) — Async `httpx` `ntfy.sh` alert builder and sender
 - [src/district_bot.py](file:///c:/Projects/Ticket-Reservation/src/district_bot.py) — Playwright Firefox persistent-context automation & polling engine
+- [src/pattern_tracker.py](file:///c:/Projects/Ticket-Reservation/src/pattern_tracker.py) — Release pattern snapshot summarizer, diff engine, velocity analyzer, Dec 27 predictor, and settings recommender
 - [src/logging_utils.py](file:///c:/Projects/Ticket-Reservation/src/logging_utils.py) — Millisecond-precision file and console logging
 - [tests/](file:///c:/Projects/Ticket-Reservation/tests) — Unit and Playwright DOM integration test suites
