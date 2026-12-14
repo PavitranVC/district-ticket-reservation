@@ -1115,6 +1115,36 @@
     return true;
   }
 
+  function buildPatternObservation(movieTitle, dates, activeDateText, sessions) {
+    const safeDates = (dates || []).map((d) => ({
+      text: d.text,
+      href: d.href || "",
+      is_active: Boolean(d.is_active)
+    }));
+    const resolvedActive =
+      activeDateText ||
+      (safeDates.find((d) => d.is_active) || safeDates[0] || {}).text ||
+      "";
+    const sessionsByDate = {};
+    if (resolvedActive && Array.isArray(sessions)) {
+      sessionsByDate[resolvedActive] = sessions.map((s) => ({
+        theatre_name: s.theatre_name,
+        time_text: s.time_text,
+        format_text: s.format_text,
+        status_text: s.status_text,
+        is_available: s.is_available,
+        href: s.href || null
+      }));
+    }
+    return {
+      movieTitle: movieTitle || "",
+      movieUrl: window.location.href || "",
+      dates: safeDates,
+      activeDateText: resolvedActive,
+      sessionsByDate
+    };
+  }
+
   async function runPollStep(config, targetCitySlug, options = {}) {
     const softRefresh = Boolean(options && options.softRefresh);
     const captchaInitial = detectCaptchaOrBlock();
@@ -1207,10 +1237,12 @@
     }
 
     if (!matchedDate) {
+      const visibleSessions = document.querySelector(SESSION_ROW_SELECTOR) ? extractSessions() : [];
       return {
         status: "NOT_OPEN_YET",
         usedSoftRefresh: softRefresh,
-        detail: `Date ${config.targetDate} not open yet (visible: ${dates.slice(0, 5).map((d) => d.text).join(", ")})`
+        detail: `Date ${config.targetDate} not open yet (visible: ${dates.slice(0, 5).map((d) => d.text).join(", ")})`,
+        patternData: buildPatternObservation(h1Text, dates, "", visibleSessions)
       };
     }
 
@@ -1252,7 +1284,8 @@
       return {
         status: "NOT_OPEN_YET",
         usedSoftRefresh: softRefresh,
-        detail: `Date ${matchedDate.text} open, no showtimes listed yet`
+        detail: `Date ${matchedDate.text} open, no showtimes listed yet`,
+        patternData: buildPatternObservation(h1Text, dates, matchedDate.text, candidates)
       };
     }
 
@@ -1260,9 +1293,12 @@
       return {
         status: "NOT_OPEN_YET",
         usedSoftRefresh: softRefresh,
-        detail: `Date ${matchedDate.text} open (${candidates.length} slots), no match for selected theatre/${config.showFormat}/${config.preferredTime}`
+        detail: `Date ${matchedDate.text} open (${candidates.length} slots), no match for selected theatre/${config.showFormat}/${config.preferredTime}`,
+        patternData: buildPatternObservation(h1Text, dates, matchedDate.text, candidates)
       };
     }
+
+    const patternData = buildPatternObservation(h1Text, dates, matchedDate.text, candidates);
 
     const bestShow = ranked[0].candidate;
     const showMeta = {
@@ -1275,7 +1311,7 @@
 
     const showEl = document.querySelector(`[data-ext-show-idx="${bestShow.dom_index}"]`);
     if (!showEl) {
-      return { status: "NOT_OPEN_YET", detail: "Matched showtime element vanished before click" };
+      return { status: "NOT_OPEN_YET", detail: "Matched showtime element vanished before click", patternData };
     }
 
     const anchor = showEl.tagName.toLowerCase() === "a" ? showEl : showEl.querySelector("a[href]");
@@ -1285,7 +1321,8 @@
       return {
         status: "SEAT_MAP_NAVIGATING",
         url: targetUrl,
-        showMeta
+        showMeta,
+        patternData
       };
     }
 
@@ -1304,7 +1341,11 @@
       await sleep(300);
     }
 
-    return completeSeatSelectionAndCheckout(config, showMeta);
+    const seatOutcome = await completeSeatSelectionAndCheckout(config, showMeta);
+    if (seatOutcome && typeof seatOutcome === "object") {
+      seatOutcome.patternData = patternData;
+    }
+    return seatOutcome;
   }
 
   if (typeof browser !== "undefined" && browser.runtime && browser.runtime.onMessage) {

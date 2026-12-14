@@ -76,12 +76,24 @@
     <Button
         android:id="@+id/dismissAlarmBtn"
         android:layout_width="match_parent"
-        android:layout_height="54dp"
-        android:layout_marginTop="14dp"
+        android:layout_height="52dp"
+        android:layout_marginTop="12dp"
         android:background="@drawable/bg_btn_dismiss"
         android:text="Dismiss"
         android:textAllCaps="false"
         android:textColor="#111827"
+        android:textSize="17sp"
+        android:textStyle="bold" />
+
+    <Button
+        android:id="@+id/stopBotBtn"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_btn_dark"
+        android:text="I Paid — Stop Bot"
+        android:textAllCaps="false"
+        android:textColor="#34D399"
         android:textSize="17sp"
         android:textStyle="bold" />
 

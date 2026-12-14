@@ -147,7 +147,46 @@
       </section>
 
       <section class="card">
-        <div class="section-title">ntfy.sh Alert &amp; Controls</div>
+        <div class="section-header-row">
+          <div class="section-title">Pattern &amp; Demand Insights</div>
+          <span id="demandTierBadge" class="pill pill-low">LOW</span>
+        </div>
+
+        <div class="insights-list">
+          <div class="insight-row">
+            <span class="insight-label">Open Dates</span>
+            <span id="patternOpenDates" class="insight-val">No snapshots yet</span>
+          </div>
+          <div class="insight-row">
+            <span class="insight-label">Target Status</span>
+            <span id="patternTargetStatus" class="insight-val">Awaiting first poll</span>
+          </div>
+          <div class="insight-row">
+            <span class="insight-label">Drop Window</span>
+            <span id="patternDropWindow" class="insight-val">Collecting baseline — no new drop observed yet</span>
+          </div>
+          <div class="insight-row">
+            <span class="insight-label">Tracking</span>
+            <span id="patternMetaText" class="insight-val">0 snapshots &bull; 0 release events</span>
+          </div>
+        </div>
+
+        <label class="toggle-row compact-toggle">
+          <input id="patternWatchEnabled" type="checkbox">
+          <span>Pattern Watch (5–7 min low-noise polling)</span>
+        </label>
+
+        <div class="insights-actions">
+          <button id="applyRecommendedBtn" type="button" class="btn btn-mini-accent">Apply Recommended Settings</button>
+          <span id="patternFeedback" class="inline-note"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header-row">
+          <div class="section-title">ntfy.sh Alert &amp; Remote Control</div>
+          <span id="remoteSseBadge" class="pill">OFF</span>
+        </div>
         <div class="grid-2">
           <label class="field">
             <span>ntfy.sh Topic</span>
@@ -157,6 +196,20 @@
             <span>ntfy Server</span>
             <input id="ntfyServer" type="url" placeholder="https://ntfy.sh">
           </label>
+        </div>
+
+        <div class="remote-box">
+          <div class="remote-top-row">
+            <label class="toggle-row compact-toggle remote-toggle">
+              <input id="remoteControlEnabled" type="checkbox">
+              <span>Remote Listen (Android)</span>
+            </label>
+            <div class="pin-group">
+              <input id="remotePin" type="text" maxlength="24" placeholder="6-digit PIN" aria-label="Remote PIN">
+              <button id="regeneratePinBtn" type="button" class="btn-mini">New PIN</button>
+            </div>
+          </div>
+          <div id="remoteCmdTopicText" class="remote-topic-hint">Cmd topic: district-palazzo-dune3-chennai-alert-cmd</div>
         </div>
 
         <div class="controls-row">
@@ -179,6 +232,7 @@
   <script src="lib/theatres.js"></script>
   <script src="lib/matcher.js"></script>
   <script src="lib/hold_hygiene.js"></script>
+  <script src="lib/pattern_tracker.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

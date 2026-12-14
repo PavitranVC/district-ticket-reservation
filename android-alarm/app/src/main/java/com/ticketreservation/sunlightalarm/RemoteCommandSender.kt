@@ -1,0 +1,160 @@
+package com.ticketreservation.sunlightalarm
+
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+data class RemoteCommandResult(
+    val success: Boolean,
+    val statusCode: Int,
+    val command: String,
+    val commandTopic: String,
+    val message: String
+)
+
+/**
+ * Pure-Kotlin/Java helper for sending PIN-authenticated remote bot control
+ * commands (STOP, PAUSE, RESUME, STATUS) to `<topic>-cmd` on ntfy.sh.
+ */
+object RemoteCommandSender {
+    private const val DEFAULT_TIMEOUT_MS = 10_000
+    val ALLOWED_COMMANDS = setOf("STOP", "PAUSE", "RESUME", "STATUS")
+
+    private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "RemoteCommandSender").apply { isDaemon = true }
+    }
+
+    fun normalizeCommand(cmd: String): String {
+        val normalized = cmd.trim().uppercase(Locale.US)
+        require(normalized in ALLOWED_COMMANDS) {
+            "Unsupported command '$cmd'. Allowed: ${ALLOWED_COMMANDS.joinToString(", ")}"
+        }
+        return normalized
+    }
+
+    fun buildCommandPayload(cmd: String, pin: String): String {
+        val normalizedCmd = normalizeCommand(cmd)
+        val cleanPin = pin.trim()
+        require(cleanPin.isNotEmpty()) { "Remote PIN cannot be blank." }
+
+        val json = JSONObject()
+        json.put("cmd", normalizedCmd)
+        json.put("pin", cleanPin)
+        json.put("source", "android")
+        return json.toString()
+    }
+
+    fun buildCommandUrl(server: String, commandTopic: String): String {
+        val cleanServer = server.trim().trimEnd('/')
+        require(
+            cleanServer.startsWith("http://", ignoreCase = true) ||
+                cleanServer.startsWith("https://", ignoreCase = true)
+        ) {
+            "Invalid ntfy server URL: $server"
+        }
+        val cleanTopic = commandTopic.trim().trimStart('/')
+        require(cleanTopic.isNotEmpty()) { "Command topic cannot be blank." }
+        val encodedTopic = URLEncoder.encode(cleanTopic, "UTF-8").replace("+", "%20")
+        return "$cleanServer/$encodedTopic"
+    }
+
+    fun sendCommandSync(
+        server: String,
+        commandTopic: String,
+        cmd: String,
+        pin: String,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS
+    ): RemoteCommandResult {
+        val normalizedCmd = try {
+            normalizeCommand(cmd)
+        } catch (e: IllegalArgumentException) {
+            return RemoteCommandResult(false, 0, cmd.trim(), commandTopic.trim(), e.message ?: "Invalid command")
+        }
+
+        val payload = try {
+            buildCommandPayload(normalizedCmd, pin)
+        } catch (e: IllegalArgumentException) {
+            return RemoteCommandResult(false, 0, normalizedCmd, commandTopic.trim(), e.message ?: "Enter Remote PIN first")
+        }
+
+        val cleanTopic = commandTopic.trim().trimStart('/')
+        val urlString = try {
+            buildCommandUrl(server, cleanTopic)
+        } catch (e: IllegalArgumentException) {
+            return RemoteCommandResult(false, 0, normalizedCmd, cleanTopic, e.message ?: "Invalid URL")
+        }
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                doOutput = true
+                setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                setRequestProperty("Title", "Remote $normalizedCmd")
+            }
+
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                writer.write(payload)
+                writer.flush()
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                ""
+            }
+
+            if (code in 200..299) {
+                RemoteCommandResult(
+                    success = true,
+                    statusCode = code,
+                    command = normalizedCmd,
+                    commandTopic = cleanTopic,
+                    message = "Sent $normalizedCmd to $cleanTopic"
+                )
+            } else {
+                RemoteCommandResult(
+                    success = false,
+                    statusCode = code,
+                    command = normalizedCmd,
+                    commandTopic = cleanTopic,
+                    message = "HTTP $code${if (body.isNotBlank()) ": ${body.take(120)}" else ""}"
+                )
+            }
+        } catch (e: Exception) {
+            RemoteCommandResult(
+                success = false,
+                statusCode = 0,
+                command = normalizedCmd,
+                commandTopic = cleanTopic,
+                message = e.message ?: e.javaClass.simpleName
+            )
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun sendCommandAsync(
+        server: String,
+        commandTopic: String,
+        cmd: String,
+        pin: String,
+        callback: (RemoteCommandResult) -> Unit
+    ) {
+        executor.execute {
+            val result = sendCommandSync(server, commandTopic, cmd, pin)
+            callback(result)
+        }
+    }
+}

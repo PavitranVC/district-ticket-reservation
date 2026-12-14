@@ -13,10 +13,13 @@ describe("theatres presets and config normalization", () => {
     assert.equal(theatres.getTheatresByRegion("Chennai + Vellore").length, 15);
   });
 
-  it("normalizes invalid jitter bounds, seatCount, zero window, hold wait, autoRebookOnExpire, and ntfyTopic", () => {
+  it("normalizes invalid jitter bounds, seatCount, zero window, hold wait, autoRebookOnExpire, remotePin, and ntfyTopic", () => {
     const defaults = theatres.normalizeConfig({});
     assert.equal(defaults.seatHoldMinutes, 8);
     assert.equal(defaults.autoRebookOnExpire, true);
+    assert.equal(defaults.patternWatchEnabled, false);
+    assert.equal(defaults.remoteControlEnabled, true);
+    assert.match(defaults.remotePin, /^\d{6}$/);
 
     const cfg = theatres.normalizeConfig({
       jitterMinSeconds: 90,
@@ -25,6 +28,9 @@ describe("theatres presets and config normalization", () => {
       timeWindowMinutes: 0,
       seatHoldMinutes: 0,
       autoRebookOnExpire: false,
+      patternWatchEnabled: true,
+      remoteControlEnabled: false,
+      remotePin: " 987654 ",
       ntfyTopic: " ///my secret topic!! "
     });
     assert.equal(cfg.jitterMinSeconds, 90);
@@ -33,6 +39,9 @@ describe("theatres presets and config normalization", () => {
     assert.equal(cfg.timeWindowMinutes, 0);
     assert.equal(cfg.seatHoldMinutes, 1);
     assert.equal(cfg.autoRebookOnExpire, false);
+    assert.equal(cfg.patternWatchEnabled, true);
+    assert.equal(cfg.remoteControlEnabled, false);
+    assert.equal(cfg.remotePin, "987654");
     assert.equal(cfg.ntfyTopic, "my-secret-topic");
 
     const cfgUpper = theatres.normalizeConfig({

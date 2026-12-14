@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 
 class SunlightAlarmController(
     private val context: Context,
@@ -23,6 +24,7 @@ class SunlightAlarmController(
     private val messageView: TextView = rootView.findViewById(R.id.alarmMessage)
     private val openDistrictBtn: Button = rootView.findViewById(R.id.openDistrictBtn)
     private val dismissAlarmBtn: Button = rootView.findViewById(R.id.dismissAlarmBtn)
+    private val stopBotBtn: Button = rootView.findViewById(R.id.stopBotBtn)
 
     private var pulseAnimator: ValueAnimator? = null
     private var checkoutUrl: String? = null
@@ -41,6 +43,7 @@ class SunlightAlarmController(
     init {
         openDistrictBtn.setOnClickListener { openDistrictAndStop() }
         dismissAlarmBtn.setOnClickListener { dismiss() }
+        stopBotBtn.setOnClickListener { stopBotAndDismiss() }
     }
 
     fun start(
@@ -102,5 +105,33 @@ class SunlightAlarmController(
         stopUi()
         SunlightAlarmCoordinator.stopAlarm(context, alertId)
         onFinish()
+    }
+
+    private fun stopBotAndDismiss() {
+        val appContext = context.applicationContext
+        val pin = AlarmPreferences.getRemotePin(appContext)
+        val commandTopic = AlarmPreferences.getCommandTopic(appContext)
+
+        if (pin.isNotEmpty()) {
+            RemoteCommandSender.sendCommandAsync(
+                server = AlarmPreferences.DEFAULT_SERVER,
+                commandTopic = commandTopic,
+                cmd = "STOP",
+                pin = pin
+            ) { result ->
+                Handler(Looper.getMainLooper()).post {
+                    val msg = if (result.success) {
+                        "Sent STOP to $commandTopic"
+                    } else {
+                        "Stop Bot failed: ${result.message}"
+                    }
+                    Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            Toast.makeText(appContext, "Remote PIN not set — dismissed alarm", Toast.LENGTH_SHORT).show()
+        }
+
+        dismiss()
     }
 }

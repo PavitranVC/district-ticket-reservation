@@ -4,6 +4,7 @@
   const {
     DEFAULT_CONFIG,
     PRESET_THEATRES,
+    generateRemotePin,
     getTheatresByRegion,
     normalizeConfig,
     sanitizeNtfyTopic,
@@ -12,6 +13,7 @@
   } = globalThis.DistrictTheatres;
   const matcher = globalThis.DistrictMatcher;
   const holdHygiene = globalThis.DistrictHoldHygiene;
+  const patternTracker = globalThis.DistrictPatternTracker;
 
   const els = {
     statusBadge: document.getElementById("statusBadge"),
@@ -36,8 +38,21 @@
     jitterMaxSeconds: document.getElementById("jitterMaxSeconds"),
     seatHoldMinutes: document.getElementById("seatHoldMinutes"),
     autoRebookOnExpire: document.getElementById("autoRebookOnExpire"),
+    demandTierBadge: document.getElementById("demandTierBadge"),
+    patternOpenDates: document.getElementById("patternOpenDates"),
+    patternTargetStatus: document.getElementById("patternTargetStatus"),
+    patternDropWindow: document.getElementById("patternDropWindow"),
+    patternMetaText: document.getElementById("patternMetaText"),
+    patternWatchEnabled: document.getElementById("patternWatchEnabled"),
+    applyRecommendedBtn: document.getElementById("applyRecommendedBtn"),
+    patternFeedback: document.getElementById("patternFeedback"),
     ntfyTopic: document.getElementById("ntfyTopic"),
     ntfyServer: document.getElementById("ntfyServer"),
+    remoteControlEnabled: document.getElementById("remoteControlEnabled"),
+    remotePin: document.getElementById("remotePin"),
+    regeneratePinBtn: document.getElementById("regeneratePinBtn"),
+    remoteCmdTopicText: document.getElementById("remoteCmdTopicText"),
+    remoteSseBadge: document.getElementById("remoteSseBadge"),
     startBtn: document.getElementById("startBtn"),
     stopBtn: document.getElementById("stopBtn"),
     testAlarmBtn: document.getElementById("testAlarmBtn"),
@@ -47,6 +62,8 @@
 
   let currentConfig = normalizeConfig(DEFAULT_CONFIG);
   let currentState = { status: "IDLE", statusText: "Ready — configure target and start watcher", nextPollAt: null };
+  let currentRemoteState = { status: "OFF", commandTopic: "", lastError: null };
+  let latestRecommendations = null;
 
   function readRawFormValues() {
     const rawMin = parseInt(els.jitterMinSeconds.value, 10);
@@ -71,6 +88,9 @@
       jitterMaxSeconds: Number.isFinite(rawMax) ? Math.max(5, rawMax) : DEFAULT_CONFIG.jitterMaxSeconds,
       seatHoldMinutes: Number.isFinite(rawHold) ? Math.max(1, Math.min(60, rawHold)) : DEFAULT_CONFIG.seatHoldMinutes,
       autoRebookOnExpire: Boolean(els.autoRebookOnExpire.checked),
+      patternWatchEnabled: Boolean(els.patternWatchEnabled.checked),
+      remoteControlEnabled: Boolean(els.remoteControlEnabled.checked),
+      remotePin: els.remotePin.value.trim(),
       ntfyTopic: sanitizeNtfyTopic(els.ntfyTopic.value),
       ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
     };
@@ -92,8 +112,12 @@
     els.jitterMaxSeconds.value = String(currentConfig.jitterMaxSeconds);
     els.seatHoldMinutes.value = String(currentConfig.seatHoldMinutes);
     els.autoRebookOnExpire.checked = Boolean(currentConfig.autoRebookOnExpire);
+    els.patternWatchEnabled.checked = Boolean(currentConfig.patternWatchEnabled);
+    els.remoteControlEnabled.checked = Boolean(currentConfig.remoteControlEnabled);
+    els.remotePin.value = currentConfig.remotePin;
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
+    renderRemoteState(currentRemoteState, currentConfig);
     renderTheatreList();
   }
 
@@ -153,12 +177,19 @@
     }
   }
 
-  async function persistConfig({ syncTopicField = false } = {}) {
+  async function persistConfig({ syncTopicField = false, syncPinField = false } = {}) {
     const raw = readRawFormValues();
+    if (!raw.remotePin && !syncPinField) {
+      raw.remotePin = currentConfig.remotePin;
+    }
     currentConfig = normalizeConfig(raw);
     if (syncTopicField && els.ntfyTopic.value !== currentConfig.ntfyTopic) {
       els.ntfyTopic.value = currentConfig.ntfyTopic;
     }
+    if (syncPinField && els.remotePin.value !== currentConfig.remotePin) {
+      els.remotePin.value = currentConfig.remotePin;
+    }
+    renderRemoteState(currentRemoteState, currentConfig);
     await browser.storage.local.set({ watcherConfig: currentConfig });
     return { raw, normalized: currentConfig };
   }
@@ -202,9 +233,90 @@
     els.statusDetail.textContent = currentState.statusText || "Ready";
 
     const isRunning = ["WATCHING", "CHECKING", "HOLD_MONITORING", "COOLING_DOWN"].includes(status);
+    const isStoppable = isRunning || status === "PAUSED";
     els.startBtn.disabled = isRunning;
-    els.stopBtn.disabled = !isRunning;
+    els.stopBtn.disabled = !isStoppable;
     updateCountdown();
+  }
+
+  function renderRemoteState(remoteState, cfg) {
+    currentRemoteState = remoteState || { status: "OFF", commandTopic: "", lastError: null };
+    const effectiveCfg = cfg || currentConfig;
+    const cmdTopic = holdHygiene.getCommandTopic(effectiveCfg && effectiveCfg.ntfyTopic);
+    els.remoteCmdTopicText.textContent = cmdTopic
+      ? `Cmd topic: ${cmdTopic}`
+      : "Cmd topic: enter an ntfy.sh topic above";
+
+    const st = String(currentRemoteState.status || "OFF").toUpperCase();
+    els.remoteSseBadge.textContent = st;
+    if (st === "LISTENING") {
+      els.remoteSseBadge.className = "pill pill-listening";
+    } else if (st === "CONNECTING" || st === "RECONNECTING") {
+      els.remoteSseBadge.className = "pill pill-reconnecting";
+    } else if (st === "ERROR") {
+      els.remoteSseBadge.className = "pill pill-high_demand";
+    } else {
+      els.remoteSseBadge.className = "pill";
+    }
+  }
+
+  function renderPatternInsights(insights, history, events, cfg) {
+    const safeHistory = Array.isArray(history) ? history : [];
+    const safeEvents = Array.isArray(events) ? events : [];
+    const effectiveCfg = cfg || currentConfig;
+
+    const latestSnap = (insights && insights.latestSnapshot) ||
+      (safeHistory.length > 0 ? safeHistory[safeHistory.length - 1] : null);
+    const velocity = (insights && insights.velocity) || patternTracker.analyzeVelocity(safeHistory);
+    const prediction = (insights && insights.prediction) || patternTracker.predictDropWindow(safeEvents, effectiveCfg);
+    const recs = (insights && insights.recommendations) || patternTracker.recommendSettings(prediction, velocity);
+    latestRecommendations = recs;
+
+    const tier = String((velocity && velocity.demand_tier) || "LOW").toUpperCase();
+    els.demandTierBadge.textContent = tier.replace(/_/g, " ");
+    els.demandTierBadge.className = `pill pill-${tier.toLowerCase()}`;
+
+    if (latestSnap && Array.isArray(latestSnap.open_dates) && latestSnap.open_dates.length > 0) {
+      els.patternOpenDates.textContent = latestSnap.open_dates.slice(0, 6).join(", ") +
+        (latestSnap.open_dates.length > 6 ? ` (+${latestSnap.open_dates.length - 6})` : "");
+    } else {
+      els.patternOpenDates.textContent = "No snapshots yet";
+    }
+
+    if (latestSnap) {
+      const targetOpen = Boolean(latestSnap.target_format_open || latestSnap.palazzo_imax_open);
+      const avail = Number(latestSnap.target_available_count ?? latestSnap.palazzo_available_count ?? 0);
+      const total = Number(latestSnap.target_total_count ?? latestSnap.palazzo_total_count ?? 0);
+      const imaxAvail = Number(latestSnap.imax_available_count ?? 0);
+      const imaxTotal = Number(latestSnap.imax_total_count ?? 0);
+      if (targetOpen) {
+        els.patternTargetStatus.textContent = `OPEN (${avail}/${total} slots) • IMAX ${imaxAvail}/${imaxTotal}`;
+      } else {
+        els.patternTargetStatus.textContent = `Not open yet • ${latestSnap.total_theatres || 0} theatres (IMAX ${imaxAvail}/${imaxTotal})`;
+      }
+    } else {
+      els.patternTargetStatus.textContent = "Awaiting first poll";
+    }
+
+    if (prediction && prediction.has_prediction) {
+      const dateStr = prediction.predicted_open_start_date && prediction.predicted_open_end_date
+        ? (prediction.predicted_open_start_date === prediction.predicted_open_end_date
+          ? prediction.predicted_open_start_date
+          : `${prediction.predicted_open_start_date}..${prediction.predicted_open_end_date}`)
+        : "Pending date";
+      const timeStr = prediction.time_window_start_hhmm && prediction.time_window_end_hhmm
+        ? `${prediction.time_window_start_hhmm}–${prediction.time_window_end_hhmm} IST`
+        : "pending time";
+      els.patternDropWindow.textContent = `${dateStr} @ ${timeStr}`;
+    } else {
+      els.patternDropWindow.textContent = (prediction && prediction.message) || "Collecting baseline — no new drop observed yet";
+    }
+
+    const snapCount = velocity ? velocity.snapshot_count : safeHistory.length;
+    const rateStr = velocity && velocity.slots_filled_per_hour !== null
+      ? ` • ${velocity.slots_filled_per_hour.toFixed(1)} slots/hr`
+      : "";
+    els.patternMetaText.textContent = `${snapCount} snapshot(s) • ${safeEvents.length} release event(s)${rateStr}`;
   }
 
   function updateCountdown() {
@@ -249,9 +361,24 @@
   }
 
   async function init() {
-    const stored = await browser.storage.local.get(["watcherConfig", "watcherState", "watcherLogs"]);
-    applyConfigToForm(stored.watcherConfig || DEFAULT_CONFIG);
+    const stored = await browser.storage.local.get([
+      "watcherConfig",
+      "watcherState",
+      "watcherLogs",
+      "remoteState",
+      "patternInsights",
+      "patternHistory",
+      "patternEvents"
+    ]);
+    const rawStoredCfg = stored.watcherConfig || DEFAULT_CONFIG;
+    const hadPin = Boolean(rawStoredCfg && String(rawStoredCfg.remotePin || "").trim());
+    applyConfigToForm(rawStoredCfg);
+    if (!stored.watcherConfig || !hadPin) {
+      await browser.storage.local.set({ watcherConfig: currentConfig });
+    }
     renderState(stored.watcherState || { status: "IDLE", statusText: "Ready — configure target and start watcher" });
+    renderRemoteState(stored.remoteState, currentConfig);
+    renderPatternInsights(stored.patternInsights, stored.patternHistory, stored.patternEvents, currentConfig);
     renderLogs(stored.watcherLogs || []);
 
     const autoSaveFields = [
@@ -268,14 +395,60 @@
       els.jitterMaxSeconds,
       els.seatHoldMinutes,
       els.autoRebookOnExpire,
+      els.patternWatchEnabled,
+      els.remoteControlEnabled,
+      els.remotePin,
       els.ntfyTopic,
       els.ntfyServer
     ];
 
     for (const field of autoSaveFields) {
       field.addEventListener("input", () => { persistConfig(); });
-      field.addEventListener("change", () => { persistConfig({ syncTopicField: field === els.ntfyTopic }); });
+      field.addEventListener("change", () => {
+        persistConfig({
+          syncTopicField: field === els.ntfyTopic,
+          syncPinField: field === els.remotePin
+        });
+      });
     }
+
+    els.regeneratePinBtn.addEventListener("click", async () => {
+      els.remotePin.value = generateRemotePin();
+      await persistConfig({ syncPinField: true });
+      try {
+        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: currentConfig });
+      } catch (_) {
+        // Ignore if background is sleeping
+      }
+    });
+
+    els.applyRecommendedBtn.addEventListener("click", async () => {
+      const storedPattern = await browser.storage.local.get(["patternInsights", "patternHistory", "patternEvents"]);
+      const recs = latestRecommendations || patternTracker.recommendSettings(
+        patternTracker.predictDropWindow(storedPattern.patternEvents || [], currentConfig),
+        patternTracker.analyzeVelocity(storedPattern.patternHistory || [])
+      );
+      const extRec = (recs && recs.firefox_extension) || recs || {};
+      const recMin = Number(extRec.jitterMinSeconds || currentConfig.jitterMinSeconds);
+      const recMax = Number(extRec.jitterMaxSeconds || currentConfig.jitterMaxSeconds);
+      const recWin = Number(extRec.timeWindowMinutes ?? currentConfig.timeWindowMinutes);
+      const recRebook = extRec.autoRebookOnExpire !== undefined ? Boolean(extRec.autoRebookOnExpire) : true;
+
+      els.jitterMinSeconds.value = String(recMin);
+      els.jitterMaxSeconds.value = String(recMax);
+      els.timeWindowMinutes.value = String(recWin);
+      els.autoRebookOnExpire.checked = recRebook;
+      els.patternWatchEnabled.checked = false;
+
+      const { normalized } = await persistConfig();
+      try {
+        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: normalized });
+      } catch (_) {
+        // Ignore if background not active
+      }
+      els.patternFeedback.textContent =
+        `Applied ${recs.demand_tier}: ${normalized.jitterMinSeconds}-${normalized.jitterMaxSeconds}s, ±${normalized.timeWindowMinutes}m, auto-rebook=${normalized.autoRebookOnExpire}`;
+    });
 
     els.region.addEventListener("change", () => {
       const regionVal = els.region.value;
@@ -308,7 +481,7 @@
     });
 
     els.startBtn.addEventListener("click", async () => {
-      const { raw, normalized } = await persistConfig({ syncTopicField: true });
+      const { raw, normalized } = await persistConfig({ syncTopicField: true, syncPinField: true });
       const err = validateConfig(raw, normalized);
       if (err) {
         showInlineValidationError(err);
@@ -330,7 +503,7 @@
     });
 
     els.testAlarmBtn.addEventListener("click", async () => {
-      const { normalized } = await persistConfig({ syncTopicField: true });
+      const { normalized } = await persistConfig({ syncTopicField: true, syncPinField: true });
       if (!normalized.ntfyTopic) {
         showInlineValidationError("Enter an ntfy.sh topic name before testing alarm.");
         return;
@@ -353,10 +526,20 @@
       renderLogs([]);
     });
 
-    browser.storage.onChanged.addListener((changes, area) => {
+    browser.storage.onChanged.addListener(async (changes, area) => {
       if (area !== "local") return;
       if (changes.watcherState) renderState(changes.watcherState.newValue);
+      if (changes.remoteState) renderRemoteState(changes.remoteState.newValue, currentConfig);
       if (changes.watcherLogs) renderLogs(changes.watcherLogs.newValue);
+      if (changes.patternInsights || changes.patternHistory || changes.patternEvents) {
+        const latestPattern = await browser.storage.local.get(["patternInsights", "patternHistory", "patternEvents"]);
+        renderPatternInsights(
+          latestPattern.patternInsights,
+          latestPattern.patternHistory,
+          latestPattern.patternEvents,
+          currentConfig
+        );
+      }
     });
 
     setInterval(updateCountdown, 1000);

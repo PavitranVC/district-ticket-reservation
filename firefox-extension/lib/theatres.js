@@ -150,9 +150,36 @@
     jitterMaxSeconds: 60,
     seatHoldMinutes: 8,
     autoRebookOnExpire: true,
+    patternWatchEnabled: false,
+    remoteControlEnabled: true,
+    remotePin: "",
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert"
   };
+
+  function generateRemotePin() {
+    let num;
+    if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      const arr = new Uint32Array(1);
+      globalThis.crypto.getRandomValues(arr);
+      num = arr[0] % 1000000;
+    } else {
+      num = Math.floor(Math.random() * 1000000);
+    }
+    return String(num).padStart(6, "0");
+  }
+
+  function parseBooleanFlag(rawVal, fallback) {
+    if (typeof rawVal === "string") {
+      const cleanedFlag = rawVal.trim().toLowerCase();
+      if (!cleanedFlag) return fallback;
+      return !["false", "0", "no", "off"].includes(cleanedFlag);
+    }
+    if (rawVal === undefined || rawVal === null) {
+      return fallback;
+    }
+    return Boolean(rawVal);
+  }
 
   function sanitizeNtfyTopic(raw) {
     return String(raw || "")
@@ -203,15 +230,25 @@
     merged.seatHoldMinutes = parseBoundedInt(merged.seatHoldMinutes, DEFAULT_CONFIG.seatHoldMinutes, 1, 60);
 
     const hasAutoRebook = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "autoRebookOnExpire");
-    const rawAutoRebook = hasAutoRebook ? rawConfig.autoRebookOnExpire : DEFAULT_CONFIG.autoRebookOnExpire;
-    if (typeof rawAutoRebook === "string") {
-      const cleanedFlag = rawAutoRebook.trim().toLowerCase();
-      merged.autoRebookOnExpire = !["false", "0", "no", "off"].includes(cleanedFlag);
-    } else if (rawAutoRebook === undefined || rawAutoRebook === null) {
-      merged.autoRebookOnExpire = DEFAULT_CONFIG.autoRebookOnExpire;
-    } else {
-      merged.autoRebookOnExpire = Boolean(rawAutoRebook);
-    }
+    merged.autoRebookOnExpire = parseBooleanFlag(
+      hasAutoRebook ? rawConfig.autoRebookOnExpire : DEFAULT_CONFIG.autoRebookOnExpire,
+      DEFAULT_CONFIG.autoRebookOnExpire
+    );
+
+    const hasPatternWatch = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "patternWatchEnabled");
+    merged.patternWatchEnabled = parseBooleanFlag(
+      hasPatternWatch ? rawConfig.patternWatchEnabled : DEFAULT_CONFIG.patternWatchEnabled,
+      DEFAULT_CONFIG.patternWatchEnabled
+    );
+
+    const hasRemoteControl = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "remoteControlEnabled");
+    merged.remoteControlEnabled = parseBooleanFlag(
+      hasRemoteControl ? rawConfig.remoteControlEnabled : DEFAULT_CONFIG.remoteControlEnabled,
+      DEFAULT_CONFIG.remoteControlEnabled
+    );
+
+    const rawPin = String(merged.remotePin ?? "").trim();
+    merged.remotePin = rawPin || generateRemotePin();
 
     merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
@@ -283,6 +320,7 @@
   return {
     PRESET_THEATRES,
     DEFAULT_CONFIG,
+    generateRemotePin,
     sanitizeNtfyTopic,
     normalizeConfig,
     getTheatresByRegion,

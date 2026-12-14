@@ -10,6 +10,7 @@ object AlarmPreferences {
     private const val KEY_STATUS = "listener_status"
     private const val KEY_STATUS_DETAIL = "listener_status_detail"
     private const val KEY_LAST_EVENT = "last_event_summary"
+    private const val KEY_REMOTE_PIN = "remote_pin"
 
     const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
     const val DEFAULT_SERVER = "https://ntfy.sh"
@@ -57,4 +58,15 @@ object AlarmPreferences {
     fun setLastEvent(context: Context, summary: String) {
         prefs(context).edit().putString(KEY_LAST_EVENT, summary).apply()
     }
+
+    fun getRemotePin(context: Context): String =
+        (prefs(context).getString(KEY_REMOTE_PIN, "") ?: "").trim()
+
+    fun setRemotePin(context: Context, pin: String): String {
+        val cleaned = pin.trim()
+        prefs(context).edit().putString(KEY_REMOTE_PIN, cleaned).apply()
+        return cleaned
+    }
+
+    fun getCommandTopic(context: Context): String = "${getTopic(context)}-cmd"
 }

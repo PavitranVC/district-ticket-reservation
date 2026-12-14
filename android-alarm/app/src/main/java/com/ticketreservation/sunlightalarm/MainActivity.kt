@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Log
 import android.widget.Button
 import android.widget.EditText
@@ -37,9 +39,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var permissionsSummary: TextView
     private lateinit var fixFullScreenBtn: Button
     private lateinit var fixBatteryBtn: Button
+    private lateinit var remoteTopicHint: TextView
+    private lateinit var remotePinInput: EditText
+    private lateinit var remoteStopBtn: Button
+    private lateinit var remotePauseBtn: Button
+    private lateinit var remoteResumeBtn: Button
+    private lateinit var remoteStatusBtn: Button
+    private lateinit var remoteFeedbackText: TextView
 
     private var updatingSwitchUi = false
+    private var updatingPinUi = false
     private var statusReceiverRegistered = false
+    private var remoteReqSeq = 0L
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -78,8 +89,41 @@ class MainActivity : AppCompatActivity() {
         permissionsSummary = findViewById(R.id.permissionsSummary)
         fixFullScreenBtn = findViewById(R.id.fixFullScreenBtn)
         fixBatteryBtn = findViewById(R.id.fixBatteryBtn)
+        remoteTopicHint = findViewById(R.id.remoteTopicHint)
+        remotePinInput = findViewById(R.id.remotePinInput)
+        remoteStopBtn = findViewById(R.id.remoteStopBtn)
+        remotePauseBtn = findViewById(R.id.remotePauseBtn)
+        remoteResumeBtn = findViewById(R.id.remoteResumeBtn)
+        remoteStatusBtn = findViewById(R.id.remoteStatusBtn)
+        remoteFeedbackText = findViewById(R.id.remoteFeedbackText)
 
         topicInput.setText(AlarmPreferences.getTopic(this))
+        updatingPinUi = true
+        remotePinInput.setText(AlarmPreferences.getRemotePin(this))
+        updatingPinUi = false
+
+        topicInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val previewTopic = AlarmPreferences.sanitizeTopic(s?.toString().orEmpty())
+                remoteTopicHint.text = "Command topic: ${previewTopic}-cmd"
+            }
+        })
+
+        remotePinInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                if (updatingPinUi) return
+                AlarmPreferences.setRemotePin(this@MainActivity, s?.toString().orEmpty())
+            }
+        })
+
+        remoteStopBtn.setOnClickListener { sendRemoteCommand("STOP") }
+        remotePauseBtn.setOnClickListener { sendRemoteCommand("PAUSE") }
+        remoteResumeBtn.setOnClickListener { sendRemoteCommand("RESUME") }
+        remoteStatusBtn.setOnClickListener { sendRemoteCommand("STATUS") }
 
         listenerSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (updatingSwitchUi) return@setOnCheckedChangeListener
@@ -93,6 +137,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.testAlarmButton).setOnClickListener {
             val sanitizedTopic = saveTopicInputToPrefs()
+            saveRemotePinInputToPrefs()
             val testIntent = AlarmActivity.createIntent(
                 context = this,
                 title = "TEST: SEAT LOCKED - Dune: Part Three (E7)",
@@ -189,6 +234,52 @@ class MainActivity : AppCompatActivity() {
         return sanitized
     }
 
+    private fun saveRemotePinInputToPrefs(): String {
+        val cleaned = AlarmPreferences.setRemotePin(this, remotePinInput.text.toString())
+        if (remotePinInput.text.toString() != cleaned) {
+            updatingPinUi = true
+            remotePinInput.setText(cleaned)
+            remotePinInput.setSelection(cleaned.length)
+            updatingPinUi = false
+        }
+        return cleaned
+    }
+
+    private fun sendRemoteCommand(cmd: String) {
+        saveTopicInputToPrefs()
+        val pin = saveRemotePinInputToPrefs()
+        val commandTopic = AlarmPreferences.getCommandTopic(this)
+        remoteTopicHint.text = "Command topic: $commandTopic"
+
+        if (pin.isEmpty()) {
+            remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
+            remoteFeedbackText.text = "Enter Remote PIN first"
+            return
+        }
+
+        val reqId = ++remoteReqSeq
+        remoteFeedbackText.setTextColor(Color.parseColor("#FFD54F"))
+        remoteFeedbackText.text = "Sending $cmd to $commandTopic..."
+
+        RemoteCommandSender.sendCommandAsync(
+            server = AlarmPreferences.DEFAULT_SERVER,
+            commandTopic = commandTopic,
+            cmd = cmd,
+            pin = pin
+        ) { result ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed || reqId != remoteReqSeq) return@runOnUiThread
+                if (result.success) {
+                    remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
+                    remoteFeedbackText.text = "Sent ${result.command} to ${result.commandTopic}"
+                } else {
+                    remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
+                    remoteFeedbackText.text = "Failed (${result.command}): ${result.message}"
+                }
+            }
+        }
+    }
+
     private fun ensureNotificationsAndStart() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -205,6 +296,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveTopicAndStart() {
         saveTopicInputToPrefs()
+        saveRemotePinInputToPrefs()
         NtfyListenerService.startService(this)
         refreshUi()
     }
@@ -230,6 +322,7 @@ class MainActivity : AppCompatActivity() {
         )
         statusDetail.text = detail
         lastEventText.text = AlarmPreferences.getLastEvent(this)
+        remoteTopicHint.text = "Command topic: ${AlarmPreferences.getCommandTopic(this)}"
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

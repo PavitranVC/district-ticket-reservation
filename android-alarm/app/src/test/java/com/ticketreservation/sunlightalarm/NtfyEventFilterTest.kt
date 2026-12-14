@@ -74,4 +74,43 @@ class NtfyEventFilterTest {
         assertEquals("SEAT LOCKED!", parsed.message)
         assertNull(parsed.clickUrl)
     }
+
+    @Test
+    fun ignoresRemoteCommandTopicAndCommandPayloads() {
+        val cmdTopicMsg = """
+            {
+              "id": "c1",
+              "event": "message",
+              "topic": "district-palazzo-dune3-chennai-alert-cmd",
+              "priority": 5,
+              "title": "Remote STOP",
+              "message": "{\"cmd\":\"STOP\",\"pin\":\"123456\",\"source\":\"android\"}"
+            }
+        """.trimIndent()
+        assertNull(NtfyEventFilter.parseAndFilter(cmdTopicMsg))
+
+        val cmdPayloadOnMainTopic = """
+            {
+              "id": "c2",
+              "event": "message",
+              "topic": "district-palazzo-dune3-chennai-alert",
+              "priority": 5,
+              "message": "{\"cmd\":\"PAUSE\",\"pin\":\"654321\",\"source\":\"android\"}"
+            }
+        """.trimIndent()
+        assertNull(NtfyEventFilter.parseAndFilter(cmdPayloadOnMainTopic))
+
+        val remoteStatusReply = """
+            {
+              "id": "c3",
+              "event": "message",
+              "topic": "district-palazzo-dune3-chennai-alert",
+              "priority": 3,
+              "title": "Bot Status: WATCHING",
+              "tags": ["remote-status", "information_source"],
+              "message": "Movie: Dune: Part Three\nState: WATCHING"
+            }
+        """.trimIndent()
+        assertNull(NtfyEventFilter.parseAndFilter(remoteStatusReply))
+    }
 }

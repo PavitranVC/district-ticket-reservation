@@ -226,8 +226,8 @@ describe("triangular jitter bounds and exponential backoff", () => {
   });
 });
 
-describe("popup UI wiring for hold wait and auto-rebook", () => {
-  it("contains seatHoldMinutes and autoRebookOnExpire controls in popup.html and popup.js", () => {
+describe("popup UI wiring for hold wait, pattern insights, and remote control", () => {
+  it("contains hold, pattern insights, and remote control elements in popup.html and popup.js", () => {
     const fs = require("node:fs");
     const path = require("node:path");
     const html = fs.readFileSync(path.join(__dirname, "../popup.html"), "utf8");
@@ -236,8 +236,88 @@ describe("popup UI wiring for hold wait and auto-rebook", () => {
     assert.match(html, /Hold Wait \(min\)/);
     assert.match(html, /id="autoRebookOnExpire"/);
     assert.match(html, /Auto-Rebook on Expiry/);
+    assert.match(html, /id="patternWatchEnabled"/);
+    assert.match(html, /id="applyRecommendedBtn"/);
+    assert.match(html, /id="remoteControlEnabled"/);
+    assert.match(html, /id="remotePin"/);
+    assert.match(html, /id="remoteCmdTopicText"/);
     assert.match(js, /seatHoldMinutes/);
     assert.match(js, /autoRebookOnExpire/);
     assert.match(js, /HOLD_MONITORING/);
+    assert.match(js, /patternWatchEnabled/);
+    assert.match(js, /applyRecommendedBtn/);
+    assert.match(js, /remoteControlEnabled/);
+    assert.match(js, /remotePin/);
+  });
+});
+
+describe("remote command PIN validation and status summary formatting", () => {
+  it("derives <topic>-cmd without double suffixing", () => {
+    assert.equal(holdHygiene.getCommandTopic("my-topic"), "my-topic-cmd");
+    assert.equal(holdHygiene.getCommandTopic("/my-topic/"), "my-topic-cmd");
+    assert.equal(holdHygiene.getCommandTopic("my-topic-cmd"), "my-topic-cmd");
+    assert.equal(holdHygiene.getCommandTopic(""), "");
+  });
+
+  it("strictly validates PIN and command inside ntfy SSE envelopes and direct payloads", () => {
+    const validSse = JSON.stringify({
+      id: "m1",
+      time: 1700000000,
+      event: "message",
+      topic: "dune-cmd",
+      message: JSON.stringify({ cmd: "stop", pin: " 482910 ", source: "android" })
+    });
+    const parsed = holdHygiene.parseAndValidateRemoteCommand(validSse, "482910");
+    assert.equal(parsed.valid, true);
+    assert.equal(parsed.cmd, "STOP");
+    assert.equal(parsed.source, "android");
+
+    for (const cmd of ["PAUSE", "RESUME", "STATUS"]) {
+      const ok = holdHygiene.parseAndValidateRemoteCommand(
+        JSON.stringify({ cmd, pin: "482910" }),
+        "482910"
+      );
+      assert.equal(ok.valid, true);
+      assert.equal(ok.cmd, cmd);
+    }
+
+    // Rejects missing, blank, numeric-coerced, or wrong PIN
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP" }), "482910").valid, false);
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "" }), "482910").valid, false);
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: 482910 }), "482910").valid, false);
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "999999" }), "482910").valid, false);
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "482910" }), "").valid, false);
+    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "KILL", pin: "482910" }), "482910").valid, false);
+
+    // Ignores ntfy open/keepalive events cleanly
+    const keepalive = holdHygiene.parseAndValidateRemoteCommand(
+      JSON.stringify({ id: "k1", event: "keepalive" }),
+      "482910"
+    );
+    assert.equal(keepalive.valid, false);
+    assert.equal(keepalive.ignore, true);
+  });
+
+  it("formats concise status summary with state, hold timer, open dates, and demand tier", () => {
+    const text = holdHygiene.formatRemoteStatusSummary({
+      state: {
+        status: "HOLD_MONITORING",
+        statusText: "HOLDING E7",
+        pollCount: 12,
+        holdDeadlineAt: 1000 + 245000,
+        lockedMeta: { seatSummary: "E7, E8" }
+      },
+      latestSnapshot: {
+        open_dates: ["20 Sun", "21 Mon"],
+        target_format_open: false
+      },
+      velocity: { demand_tier: "FAST" },
+      prediction: { has_prediction: true, message: "Expected Dec 20 around 10:00 IST" },
+      nowMs: 1000
+    });
+    assert.match(text, /State: HOLD_MONITORING/);
+    assert.match(text, /Hold Timer: 04:05 left \(E7, E8\)/);
+    assert.match(text, /Open Dates: 20 Sun, 21 Mon/);
+    assert.match(text, /Demand Tier: FAST/);
   });
 });

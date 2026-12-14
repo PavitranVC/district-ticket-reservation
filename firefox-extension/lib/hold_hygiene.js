@@ -22,6 +22,11 @@
   const EXTRA_PAUSE_CHANCE = 0.15;
   const EXTRA_PAUSE_MIN_SECONDS = 12;
   const EXTRA_PAUSE_MAX_SECONDS = 28;
+  const PATTERN_WATCH_MIN_SECONDS = 300;
+  const PATTERN_WATCH_MAX_SECONDS = 420;
+  const ALLOWED_REMOTE_COMMANDS = ["STOP", "PAUSE", "RESUME", "STATUS"];
+  const REMOTE_SSE_BACKOFF_INITIAL_MS = 2000;
+  const REMOTE_SSE_BACKOFF_MAX_MS = 60000;
 
   const TIMER_KEYWORD_RE = /\b(time|timer|mins?|minutes?|secs?|seconds?|hold|expire[sd]?|expiring|left|complete|remaining|countdown)\b/gi;
   const MMSS_CANDIDATE_RE = /(?<![\d:])(\d{1,2}):([0-5]\d)(?![\d:])/g;
@@ -266,6 +271,136 @@
     return `${mm}:${ss}`;
   }
 
+  function getCommandTopic(ntfyTopic) {
+    const clean = String(ntfyTopic || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!clean) return "";
+    return clean.endsWith("-cmd") ? clean : `${clean}-cmd`;
+  }
+
+  function parseAndValidateRemoteCommand(rawSseData, expectedPin) {
+    const cleanExpected = typeof expectedPin === "string" ? expectedPin.trim() : "";
+    if (!cleanExpected) {
+      return { valid: false, reason: "Remote PIN is not configured" };
+    }
+
+    let envelope = rawSseData;
+    if (typeof rawSseData === "string") {
+      const trimmed = rawSseData.trim();
+      if (!trimmed.startsWith("{")) {
+        return { valid: false, reason: "Non-JSON SSE message" };
+      }
+      try {
+        envelope = JSON.parse(trimmed);
+      } catch (_) {
+        return { valid: false, reason: "Malformed JSON envelope" };
+      }
+    }
+
+    if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+      return { valid: false, reason: "Invalid command envelope" };
+    }
+
+    let payload = envelope;
+    if (Object.prototype.hasOwnProperty.call(envelope, "event")) {
+      if (envelope.event !== "message") {
+        return { valid: false, ignore: true, reason: `Ignored ntfy event "${envelope.event}"` };
+      }
+      if (typeof envelope.message !== "string") {
+        return { valid: false, reason: "Missing ntfy message payload" };
+      }
+      const innerTrimmed = envelope.message.trim();
+      if (!innerTrimmed.startsWith("{")) {
+        return { valid: false, reason: "Non-JSON command message body" };
+      }
+      try {
+        payload = JSON.parse(innerTrimmed);
+      } catch (_) {
+        return { valid: false, reason: "Malformed JSON command body" };
+      }
+    }
+
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return { valid: false, reason: "Invalid command payload object" };
+    }
+
+    if (typeof payload.pin !== "string" || payload.pin.trim() === "") {
+      return { valid: false, reason: "Missing remote PIN" };
+    }
+    if (payload.pin.trim() !== cleanExpected) {
+      return { valid: false, reason: "Mismatched remote PIN" };
+    }
+
+    if (typeof payload.cmd !== "string") {
+      return { valid: false, reason: "Missing remote command" };
+    }
+    const normalizedCmd = payload.cmd.trim().toUpperCase();
+    if (!ALLOWED_REMOTE_COMMANDS.includes(normalizedCmd)) {
+      return { valid: false, reason: `Unsupported command "${payload.cmd}"` };
+    }
+
+    return {
+      valid: true,
+      cmd: normalizedCmd,
+      id: typeof envelope.id === "string" ? envelope.id : "",
+      time: typeof envelope.time === "number" ? envelope.time : null,
+      source: typeof payload.source === "string" ? payload.source.trim() : ""
+    };
+  }
+
+  function formatRemoteStatusSummary({
+    state = {},
+    latestSnapshot = null,
+    velocity = null,
+    prediction = null,
+    nowMs = Date.now()
+  } = {}) {
+    const status = String(state.status || "IDLE").toUpperCase();
+    const statusText = String(state.statusText || "Ready");
+    const pollCount = Number(state.pollCount || 0);
+
+    let holdLine = "Hold Timer: None";
+    if (state.holdDeadlineAt && Number.isFinite(Number(state.holdDeadlineAt))) {
+      const remSec = Math.max(0, Math.ceil((Number(state.holdDeadlineAt) - nowMs) / 1000));
+      const seat = state.lockedMeta && state.lockedMeta.seatSummary ? ` (${state.lockedMeta.seatSummary})` : "";
+      holdLine = `Hold Timer: ${formatDurationMMSS(remSec)} left${seat}`;
+    }
+
+    let nextPollLine = "";
+    if ((status === "WATCHING" || status === "COOLING_DOWN") && state.nextPollAt) {
+      const remSec = Math.max(0, Math.ceil((Number(state.nextPollAt) - nowMs) / 1000));
+      nextPollLine = `Next Poll: in ${remSec}s`;
+    }
+
+    const openDates = latestSnapshot && Array.isArray(latestSnapshot.open_dates) && latestSnapshot.open_dates.length > 0
+      ? latestSnapshot.open_dates.join(", ")
+      : "None recorded yet";
+
+    let targetLine = "Target Status: Awaiting snapshot";
+    if (latestSnapshot) {
+      const isOpen = Boolean(latestSnapshot.target_format_open || latestSnapshot.palazzo_imax_open);
+      const avail = Number(latestSnapshot.target_available_count ?? latestSnapshot.palazzo_available_count ?? 0);
+      const total = Number(latestSnapshot.target_total_count ?? latestSnapshot.palazzo_total_count ?? 0);
+      targetLine = isOpen
+        ? `Target Status: OPEN (${avail}/${total} available slots)`
+        : "Target Status: Not open yet";
+    }
+
+    const demandTier = (velocity && velocity.demand_tier) || "LOW";
+    const lines = [
+      `State: ${status} — ${statusText}`,
+      `Polls: ${pollCount}`,
+      holdLine
+    ];
+    if (nextPollLine) lines.push(nextPollLine);
+    lines.push(`Open Dates: ${openDates}`);
+    lines.push(targetLine);
+    lines.push(`Demand Tier: ${demandTier}`);
+    if (prediction && prediction.has_prediction && prediction.message) {
+      lines.push(`Prediction: ${prediction.message}`);
+    }
+    return lines.join("\n");
+  }
+
   return {
     DEFAULT_SEAT_HOLD_MINUTES,
     HOLD_DEADLINE_BUFFER_SECONDS,
@@ -277,6 +412,11 @@
     REBOOK_COOLDOWN_MAX_SECONDS,
     BACKOFF_FACTOR,
     BACKOFF_MAX_SECONDS,
+    PATTERN_WATCH_MIN_SECONDS,
+    PATTERN_WATCH_MAX_SECONDS,
+    ALLOWED_REMOTE_COMMANDS,
+    REMOTE_SSE_BACKOFF_INITIAL_MS,
+    REMOTE_SSE_BACKOFF_MAX_MS,
     parseHoldCountdownSeconds,
     computeHoldDeadlineSeconds,
     isDistrictOrLocalUrl,
@@ -285,6 +425,9 @@
     computeBackoffDelaySeconds,
     computeHoldCheckIntervalSeconds,
     computeRebookCooldownSeconds,
-    formatDurationMMSS
+    formatDurationMMSS,
+    getCommandTopic,
+    parseAndValidateRemoteCommand,
+    formatRemoteStatusSummary
   };
 }));

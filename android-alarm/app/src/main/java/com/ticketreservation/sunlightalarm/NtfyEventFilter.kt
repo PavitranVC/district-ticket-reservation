@@ -33,10 +33,23 @@ object NtfyEventFilter {
         val eventType = obj.optNonNullString("event")
         if (eventType != "message") return null
 
+        val topic = obj.optNonNullString("topic").trim()
+        if (topic.endsWith("-cmd", ignoreCase = true)) return null
+
+        val rawMessage = obj.optNonNullString("message").trim()
+        if (rawMessage.startsWith("{")) {
+            try {
+                val cmdObj = JSONObject(rawMessage)
+                if (cmdObj.has("cmd") && cmdObj.has("pin")) return null
+            } catch (_: JSONException) {
+                // Normal non-command message
+            }
+        }
+
         val id = obj.optNonNullString("id")
         val priority = if (obj.isNull("priority")) 3 else obj.optInt("priority", 3)
         val title = obj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
-        val message = obj.optNonNullString("message").trim().ifBlank { title }
+        val message = rawMessage.ifBlank { title }
 
         val tagsList = mutableListOf<String>()
         val tagsArr: JSONArray? = obj.optJSONArray("tags")
@@ -47,6 +60,10 @@ object NtfyEventFilter {
                     if (tag.isNotEmpty()) tagsList.add(tag)
                 }
             }
+        }
+
+        if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
+            return null
         }
 
         val combinedText = buildString {

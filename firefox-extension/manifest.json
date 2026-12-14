@@ -29,6 +29,7 @@
       "lib/matcher.js",
       "lib/seat_scorer.js",
       "lib/hold_hygiene.js",
+      "lib/pattern_tracker.js",
       "background.js"
     ],
     "persistent": true
