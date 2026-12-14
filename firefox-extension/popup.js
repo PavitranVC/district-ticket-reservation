@@ -53,7 +53,11 @@
       seatCount: Math.max(1, Math.min(6, parseInt(els.seatCount.value, 10) || 1)),
       jitterMinSeconds: Math.max(5, parseInt(els.jitterMinSeconds.value, 10) || 45),
       jitterMaxSeconds: Math.max(5, parseInt(els.jitterMaxSeconds.value, 10) || 60),
-      ntfyTopic: els.ntfyTopic.value.trim(),
+      ntfyTopic: els.ntfyTopic.value
+        .trim()
+        .replace(/^\/+/, "")
+        .replace(/\s+/g, "-")
+        .replace(/[^A-Za-z0-9_-]/g, ""),
       ntfyServer: (els.ntfyServer.value.trim() || "https://ntfy.sh").replace(/\/+$/, "")
     });
   }

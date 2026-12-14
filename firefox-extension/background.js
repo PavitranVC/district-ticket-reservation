@@ -58,7 +58,11 @@
   }
 
   async function sendNtfy(config, { title, body, priority = "urgent", tags = "rotating_light,ticket", clickUrl = "" }) {
-    const topic = String((config && config.ntfyTopic) || "").trim().replace(/^\/+/, "");
+    const topic = String((config && config.ntfyTopic) || "")
+      .trim()
+      .replace(/^\/+/, "")
+      .replace(/\s+/g, "-")
+      .replace(/[^A-Za-z0-9_-]/g, "");
     const server = String((config && config.ntfyServer) || "https://ntfy.sh").trim().replace(/\/+$/, "");
     if (!topic) {
       throw new Error("ntfy topic is empty.");

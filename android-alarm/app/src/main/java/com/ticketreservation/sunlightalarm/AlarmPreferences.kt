@@ -17,13 +17,21 @@ object AlarmPreferences {
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    fun sanitizeTopic(raw: String): String {
+        val cleaned = raw.trim()
+            .trimStart('/')
+            .replace(Regex("\\s+"), "-")
+            .replace(Regex("[^A-Za-z0-9_-]"), "")
+        return cleaned.ifEmpty { DEFAULT_TOPIC }
+    }
+
     fun getTopic(context: Context): String {
         val raw = prefs(context).getString(KEY_TOPIC, DEFAULT_TOPIC) ?: DEFAULT_TOPIC
-        return raw.trim().trimStart('/').ifEmpty { DEFAULT_TOPIC }
+        return sanitizeTopic(raw)
     }
 
     fun setTopic(context: Context, topic: String) {
-        val cleaned = topic.trim().trimStart('/').ifEmpty { DEFAULT_TOPIC }
+        val cleaned = sanitizeTopic(topic)
         prefs(context).edit().putString(KEY_TOPIC, cleaned).apply()
     }
 
