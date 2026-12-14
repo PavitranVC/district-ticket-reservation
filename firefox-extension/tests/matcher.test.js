@@ -1,0 +1,145 @@
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+
+const theatres = require("../lib/theatres.js");
+const matcher = require("../lib/matcher.js");
+
+describe("theatres presets", () => {
+  it("contains all expected Chennai and Vellore theatres", () => {
+    const chennai = theatres.getTheatresByRegion("Chennai");
+    const vellore = theatres.getTheatresByRegion("Vellore");
+    assert.equal(chennai.length, 10);
+    assert.equal(vellore.length, 5);
+    assert.equal(theatres.getTheatresByRegion("Chennai + Vellore").length, 15);
+  });
+});
+
+describe("matchMovieTitle", () => {
+  it("matches comma-separated variants and rejects unrelated titles", () => {
+    const names = "Dune: Part Three, Dune 3, Dune Messiah";
+    assert.equal(matcher.matchMovieTitle("Dune: Part Three (IMAX 2D)", names), true);
+    assert.equal(matcher.matchMovieTitle("Dune 3", names), true);
+    assert.equal(matcher.matchMovieTitle("Dune Messiah", names), true);
+    assert.equal(matcher.matchMovieTitle("Dunebuggy Racing", "Dune"), false);
+    assert.equal(matcher.matchMovieTitle("Dune: Part Three (Tamil)", names, "Tamil"), false);
+  });
+});
+
+describe("matchTheatre", () => {
+  it("matches selected Chennai and Vellore presets strictly without cross-matching", () => {
+    const opts = {
+      selectedTheatreIds: ["pvr-palazzo-nexus-vijaya", "pvr-velocity-silk-mill"],
+      customTheatreKeywords: ""
+    };
+
+    assert.equal(matcher.matchTheatre("PVR Palazzo, The Nexus Vijaya Mall, Vadapalani", opts), true);
+    assert.equal(matcher.matchTheatre("PVR Velocity, Silk Mill, Vellore", opts), true);
+    assert.equal(matcher.matchTheatre("PVR VR Mall, Anna Nagar", opts), false);
+    assert.equal(matcher.matchTheatre("PVR Grand Galada, Pallavaram", opts), false);
+    assert.equal(matcher.matchTheatre("INOX National, Arcot Road", opts), false);
+  });
+
+  it("matches AGS variants, INOX, Cinepolis, and custom keywords", () => {
+    assert.equal(
+      matcher.matchTheatre("AGS Cinemas OMR, Navallur", {
+        selectedTheatreIds: ["ags-cinemas-chennai"],
+        customTheatreKeywords: ""
+      }),
+      true
+    );
+    assert.equal(
+      matcher.matchTheatre("INOX: National, Virugambakkam, Arcot Road", {
+        selectedTheatreIds: ["inox-national-arcot-road"],
+        customTheatreKeywords: ""
+      }),
+      true
+    );
+    assert.equal(
+      matcher.matchTheatre("Cinepolis: BSR Mall, Thoraipakkam", {
+        selectedTheatreIds: ["cinepolis-bsr-mall"],
+        customTheatreKeywords: ""
+      }),
+      true
+    );
+    assert.equal(
+      matcher.matchTheatre("Rohini Silver Screens, Koyambedu", {
+        selectedTheatreIds: [],
+        customTheatreKeywords: "rohini, broadway"
+      }),
+      true
+    );
+  });
+});
+
+describe("matchFormat", () => {
+  it("strictly validates IMAX 2D, 2D, 3D, 4DX, ICE, and Any", () => {
+    assert.equal(matcher.matchFormat("IMAX 2D", "IMAX 2D"), true);
+    assert.equal(matcher.matchFormat("IMAX 3D", "IMAX 2D"), false);
+    assert.equal(matcher.matchFormat("2D", "IMAX 2D"), false);
+    assert.equal(matcher.matchFormat("IMAX 2D", "2D"), false);
+    assert.equal(matcher.matchFormat("2D Dolby Atmos", "2D"), false);
+    assert.equal(matcher.matchFormat("2D", "2D"), true);
+    assert.equal(matcher.matchFormat("3D", "3D"), true);
+    assert.equal(matcher.matchFormat("4DX 3D", "4DX"), true);
+    assert.equal(matcher.matchFormat("ICE", "ICE"), true);
+    assert.equal(matcher.matchFormat("IMAX 2D", "Any"), true);
+  });
+});
+
+describe("matchDateLabel and matchAndRankShowtimes", () => {
+  it("matches target dates while ignoring clock times", () => {
+    assert.equal(matcher.matchDateLabel("Sun 27 Dec", "27", "Dec"), true);
+    assert.equal(matcher.matchDateLabel("2026-12-27", "27", "Dec"), true);
+    assert.equal(matcher.matchDateLabel("Sun 27 Nov", "27", "Dec"), false);
+    assert.equal(matcher.matchDateLabel("1:27 PM", "27", "Dec"), false);
+  });
+
+  it("ranks exact time matches first within ± window and skips sold out", () => {
+    const candidates = [
+      {
+        dom_index: 0,
+        theatre_name: "PVR Palazzo, Nexus Vijaya Mall",
+        time_text: "12:55 PM",
+        format_text: "IMAX 2D",
+        status_text: "12:55 PM IMAX 2D",
+        is_available: true
+      },
+      {
+        dom_index: 1,
+        theatre_name: "PVR Palazzo, Nexus Vijaya Mall",
+        time_text: "1:05 PM",
+        format_text: "IMAX 2D",
+        status_text: "1:05 PM IMAX 2D Sold Out",
+        is_available: true
+      },
+      {
+        dom_index: 2,
+        theatre_name: "PVR Palazzo, Nexus Vijaya Mall",
+        time_text: "1:10 PM",
+        format_text: "IMAX 2D",
+        status_text: "1:10 PM IMAX 2D",
+        is_available: true
+      },
+      {
+        dom_index: 3,
+        theatre_name: "PVR Palazzo, Nexus Vijaya Mall",
+        time_text: "2:00 PM",
+        format_text: "IMAX 2D",
+        status_text: "2:00 PM IMAX 2D",
+        is_available: true
+      }
+    ];
+
+    const ranked = matcher.matchAndRankShowtimes(candidates, {
+      selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+      customTheatreKeywords: "",
+      showFormat: "IMAX 2D",
+      preferredTime: "1:05 PM",
+      timeWindowMinutes: 15
+    });
+
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].candidate.time_text, "1:10 PM");
+    assert.equal(ranked[1].candidate.time_text, "12:55 PM");
+  });
+});

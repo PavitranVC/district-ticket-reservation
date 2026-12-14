@@ -1,0 +1,94 @@
+{
+  "mode": "demo",
+  "target": {
+    "movie_names": [
+      "Dune: Part Three",
+      "Dune 3",
+      "Dune Messiah",
+      "Dune"
+    ],
+    "city": "Chennai",
+    "theatre_required_all": [
+      "palazzo"
+    ],
+    "theatre_required_any": [
+      "pvr",
+      "nexus",
+      "vijaya"
+    ],
+    "theatre_exclude": [
+      "vr mall",
+      "anna nagar",
+      "grand galada",
+      "aerohub",
+      "ampa",
+      "heritage",
+      "velachery",
+      "phoenix",
+      "inox",
+      "cinepolis",
+      "ags",
+      "sathyam",
+      "escape",
+      "luxe",
+      "sangam"
+    ],
+    "format_strict": "IMAX 2D",
+    "target_date": "20",
+    "target_month_hint": "Dec",
+    "preferred_time": "11:00 PM",
+    "time_window_minutes_before": 15,
+    "time_window_minutes_after": 15,
+    "seat_count": 1,
+    "direct_movie_url": "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332",
+    "direct_cinema_url": "https://www.district.in/movies/pvr-palazzo-the-nexus-vijaya-mall-chennai-CD1022274",
+    "movie_exclude_keywords": []
+  },
+  "polling": {
+    "min_interval_seconds": 12.0,
+    "max_interval_seconds": 18.0,
+    "max_attempts": 5,
+    "navigation_timeout_ms": 25000,
+    "action_timeout_ms": 8000,
+    "zero_sleep_on_match": true
+  },
+  "seat_selection": {
+    "excluded_tiers": [
+      "Box",
+      "VIP",
+      "Recliner"
+    ],
+    "middle_row_min_ratio": 0.4,
+    "middle_row_max_ratio": 0.7,
+    "ideal_row_ratio": 0.55,
+    "center_col_min_ratio": 0.3,
+    "center_col_max_ratio": 0.7,
+    "adjacent_row_min_ratio": 0.25,
+    "adjacent_row_max_ratio": 0.85,
+    "non_wing_min_ratio": 0.25,
+    "non_wing_max_ratio": 0.75,
+    "outer_wall_exclude_ratio": 0.15,
+    "allow_extreme_wall_fallback": false
+  },
+  "browser": {
+    "profile_dir": "./ff_profile",
+    "headless": false,
+    "base_url": "https://www.district.in",
+    "slow_mo_ms": 0,
+    "viewport_width": 1440,
+    "viewport_height": 920
+  },
+  "notifications": {
+    "ntfy_server": "https://ntfy.sh",
+    "ntfy_topic": "district-palazzo-dune3-chennai-alert",
+    "ntfy_token": null,
+    "seat_hold_minutes": 10,
+    "notify_on_captcha": true,
+    "notify_on_start": false
+  },
+  "safety": {
+    "stop_at_checkout": true,
+    "save_screenshots": true,
+    "screenshot_dir": "./screenshots"
+  }
+}

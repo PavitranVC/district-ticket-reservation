@@ -1,0 +1,26 @@
+# Python / venv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Browser persistent session & runtime artifacts
+ff_profile/
+logs/
+screenshots/
+*.log
+
+# Local secrets / overrides
+.env
+config.local.json
+
+# Firefox extension build / deps
+firefox-extension/node_modules/
+firefox-extension/web-ext-artifacts/
+
+# Android Gradle build / local SDK path
+android-alarm/.gradle/
+android-alarm/app/build/
+android-alarm/build/
+android-alarm/local.properties

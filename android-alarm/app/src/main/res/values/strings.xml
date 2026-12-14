@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">District Sunlight Alarm</string>
+    <string name="default_ntfy_topic">district-palazzo-dune3-chennai-alert</string>
+</resources>

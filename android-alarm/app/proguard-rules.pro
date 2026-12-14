@@ -1,0 +1,1 @@
+# Keep app classes intact

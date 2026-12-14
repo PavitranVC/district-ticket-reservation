@@ -1,0 +1,56 @@
+{
+  "manifest_version": 2,
+  "name": "District Ticket Watcher",
+  "version": "1.0.0",
+  "description": "Reusable District.in ticket watcher with multi-theatre filtering, anti-parallelogram adjacent seat scoring (1-6 seats), and urgent ntfy.sh alerts.",
+  "icons": {
+    "48": "icons/icon.svg",
+    "96": "icons/icon.svg"
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "notifications",
+    "https://www.district.in/*",
+    "https://district.in/*",
+    "https://ntfy.sh/*"
+  ],
+  "browser_action": {
+    "default_title": "District Ticket Watcher",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "48": "icons/icon.svg",
+      "96": "icons/icon.svg"
+    }
+  },
+  "background": {
+    "scripts": [
+      "lib/theatres.js",
+      "lib/matcher.js",
+      "lib/seat_scorer.js",
+      "background.js"
+    ],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.district.in/*",
+        "https://district.in/*"
+      ],
+      "js": [
+        "lib/theatres.js",
+        "lib/matcher.js",
+        "lib/seat_scorer.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "district-ticket-watcher@ticket-reservation.local",
+      "strict_min_version": "128.0"
+    }
+  }
+}

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>District Ticket Watcher</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>District Ticket Watcher</h1>
+          <p id="statusDetail" class="substatus">Ready — configure target and start watcher</p>
+        </div>
+      </div>
+      <div class="status-wrap">
+        <span id="statusBadge" class="badge badge-idle">IDLE</span>
+        <span id="countdownText" class="countdown"></span>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="card">
+        <div class="section-title">Movie &amp; Target URL</div>
+        <label class="field">
+          <span>Movie Title(s) <small>(comma-separated)</small></span>
+          <input id="movieNames" type="text" placeholder="Dune: Part Three, Dune 3, Dune Messiah">
+        </label>
+        <label class="field">
+          <span>Direct District Movie URL <small>(optional)</small></span>
+          <input id="directMovieUrl" type="url" placeholder="https://www.district.in/movies/...">
+        </label>
+      </section>
+
+      <section class="card">
+        <div class="section-header-row">
+          <div class="section-title">Region &amp; Theatres</div>
+          <span id="selectedTheatreCount" class="pill">0 selected</span>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Region Filter</span>
+            <select id="region">
+              <option value="Chennai">Chennai</option>
+              <option value="Vellore">Vellore</option>
+              <option value="Chennai + Vellore">Chennai + Vellore</option>
+              <option value="Custom">Custom</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Search Theatres</span>
+            <input id="theatreSearch" type="search" placeholder="Filter list...">
+          </label>
+        </div>
+
+        <div class="theatre-actions">
+          <button id="selectVisibleBtn" type="button" class="btn-mini">Select Visible</button>
+          <button id="clearTheatresBtn" type="button" class="btn-mini">Clear Selected</button>
+        </div>
+
+        <div id="theatreList" class="theatre-list" role="group" aria-label="Theatres"></div>
+
+        <label class="field">
+          <span>Custom Theatre Keyword(s) <small>(comma-separated)</small></span>
+          <input id="customTheatreKeywords" type="text" placeholder="e.g. Rohini, Broadway, Sangam">
+        </label>
+      </section>
+
+      <section class="card">
+        <div class="section-title">Showtime &amp; Seat Rules</div>
+        <div class="grid-3">
+          <label class="field">
+            <span>Show Format</span>
+            <select id="showFormat">
+              <option value="IMAX 2D">IMAX 2D</option>
+              <option value="2D">2D</option>
+              <option value="3D">3D</option>
+              <option value="4DX">4DX</option>
+              <option value="ICE">ICE</option>
+              <option value="Any">Any</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Target Date</span>
+            <input id="targetDate" type="text" placeholder="27">
+          </label>
+          <label class="field">
+            <span>Month Hint</span>
+            <input id="targetMonthHint" type="text" placeholder="Dec">
+          </label>
+        </div>
+
+        <div class="grid-3">
+          <label class="field">
+            <span>Preferred Time</span>
+            <input id="preferredTime" type="text" placeholder="1:05 PM">
+          </label>
+          <label class="field">
+            <span>± Window (min)</span>
+            <input id="timeWindowMinutes" type="number" min="0" max="180" step="5">
+          </label>
+          <label class="field">
+            <span>Seats (Same Row)</span>
+            <select id="seatCount">
+              <option value="1">1 Seat</option>
+              <option value="2">2 Adjacent</option>
+              <option value="3">3 Adjacent</option>
+              <option value="4">4 Adjacent</option>
+              <option value="5">5 Adjacent</option>
+              <option value="6">6 Adjacent</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="rule-note">
+          Excludes <strong>Box, VIP, Recliner</strong>. Priority: Middle rows (40%–70%) &amp; center cols &rarr; adjacent non-wing center &rarr; front/back fallback excluding outer 15% wall columns.
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Jitter Min (sec)</span>
+            <input id="jitterMinSeconds" type="number" min="5" max="600" step="1">
+          </label>
+          <label class="field">
+            <span>Jitter Max (sec)</span>
+            <input id="jitterMaxSeconds" type="number" min="5" max="600" step="1">
+          </label>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-title">ntfy.sh Alert &amp; Controls</div>
+        <div class="grid-2">
+          <label class="field">
+            <span>ntfy.sh Topic</span>
+            <input id="ntfyTopic" type="text" placeholder="district-palazzo-dune3-chennai-alert">
+          </label>
+          <label class="field">
+            <span>ntfy Server</span>
+            <input id="ntfyServer" type="url" placeholder="https://ntfy.sh">
+          </label>
+        </div>
+
+        <div class="controls-row">
+          <button id="startBtn" type="button" class="btn btn-primary">Start Watcher</button>
+          <button id="stopBtn" type="button" class="btn btn-danger">Stop</button>
+          <button id="testAlarmBtn" type="button" class="btn btn-sun">Test Alarm</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-header-row">
+          <div class="section-title">Recent Logs</div>
+          <button id="clearLogsBtn" type="button" class="btn-mini">Clear Logs</button>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="lib/theatres.js"></script>
+  <script src="lib/matcher.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

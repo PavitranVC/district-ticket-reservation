@@ -1,0 +1,129 @@
+# District.in Low-Latency Ticket Monitor & Seat Reservation Bot
+
+A low-latency, production-grade Playwright (Firefox persistent profile) ticket monitoring and single-seat reservation tool for **District by Zomato (`district.in`)**, engineered for **Dune 3 (`IMAX 2D`) at PVR Palazzo, The Nexus Vijaya Mall, Chennai** with a live **Demo** mode, strict **anti-parallelogram seat scoring**, and instant **ntfy.sh + MacroDroid** Android silent sunlight alarms.
+
+---
+
+## Key Features
+
+- **Isolated Persistent Firefox Session (`./ff_profile`)**: Uses `playwright.async_api` `firefox.launch_persistent_context` so your District OTP login persists across runs without touching your daily Firefox browser.
+- **Production & Demo Modes**:
+  - **Production (`--mode prod` / `config.prod.json`)**: Monitors **Dune: Part Three** (and variants `Dune 3`, `Dune Messiah`, `Dune`) in **Chennai**, strictly matching **PVR Palazzo / The Nexus Vijaya Mall** and **`IMAX 2D`**, for **Dec 27, 2026**, targeting **`1:05 PM`** (within `12:50 PM – 1:20 PM`). Polls every **45–60s** with random jitter while waiting, then executes with **zero artificial sleep** the instant the showtime opens.
+  - **Demo (`--mode demo` / `config.demo.json`)**: Targets the live **Dune: Part Three (`IMAX 2D`)** booking currently open at **PVR Palazzo, The Nexus Vijaya Mall, Chennai** on **Dec 20, 2026 (`11:00 PM`)** *(Dec 17–20 shows at `09:40 AM`, `01:05 PM`, `04:30 PM`, `07:45 PM`, `11:00 PM` are also active)* so you can test end-to-end matching, seat selection, checkout holding, and your phone alarm right now.
+- **Single-Pass Geometric Anti-Parallelogram Seat Selection (1 Seat)**:
+  - Scans the entire auditorium DOM in **one single `page.evaluate(...)` pass** (~45ms for 440+ seats, zero per-seat Playwright round trips).
+  - Completely excludes **`Box`**, **`VIP`**, and **`Recliner`** tiers.
+  - Correctly detects screen orientation (`SCREEN THIS WAY` at top or bottom — PVR Palazzo places it at the bottom).
+  - Priority hierarchy:
+    1. **Middle rows (~40%–70% back from screen) & dead-center columns**
+    2. **Adjacent rows/columns near middle-center** (never left/right wings)
+    3. **Last-resort front/rear center fallback**, still **excluding extreme outer 15% wall columns** on both sides to prevent parallelogram screen distortion.
+- **Hard Checkout Safety Guardrail**: Always stops at the checkout/payment screen (`stop_at_checkout: true`) — never submits payment automatically.
+- **Instant Phone Sync (`ntfy.sh` + `MacroDroid`)**: Fires a `Priority: urgent` push notification with movie, theatre, showtime, seat, and hold-timer warning the instant the seat locks at checkout, plus a distinct urgent alert if a CAPTCHA/verification pause occurs.
+- **Strict Anti-Bot Policy**: Never attempts to solve, click through, or bypass CAPTCHAs or Cloudflare/EdgeSuite challenges — immediately alerts via `ntfy.sh` and pauses for manual resolution in Firefox.
+
+---
+
+## 1. Environment Setup (Windows)
+
+```powershell
+cd c:\Projects\Ticket-Reservation
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\playwright.exe install firefox
+```
+
+---
+
+## 2. Configure Your Private `ntfy.sh` Topic & Phone Alarm
+
+1. Pick a private, hard-to-guess topic name (e.g., `district-palazzo-dune3-9482`).
+2. Update `"ntfy_topic"` in [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) and [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) (or set `$env:DISTRICT_NTFY_TOPIC="your-topic"`).
+3. Follow [ANDROID_ALARM_SETUP.md](file:///c:/Projects/Ticket-Reservation/ANDROID_ALARM_SETUP.md) to configure **ntfy** + **MacroDroid** for a **silent**, **100% brightness**, **full-screen sunlight yellow/orange overlay** with **heavy vibration**.
+4. Test your phone alarm immediately:
+   ```powershell
+   .\.venv\Scripts\python.exe main.py --mode demo --test-ntfy
+   ```
+
+---
+
+## 3. One-Time District.in Login (`./ff_profile`)
+
+Run either command to open `https://www.district.in` in the isolated Firefox profile:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --login
+# or standalone wrapper:
+.\.venv\Scripts\python.exe setup_login.py
+```
+
+1. Click **Login** in Firefox and complete your **+91 Phone + OTP** sign-in.
+2. Return to the terminal and press **Enter** — the script reloads and re-opens `./ff_profile` to verify your session persists cleanly on disk.
+
+---
+
+## 4. Running Demo Mode (Safe Verification)
+
+### A. Dry-Run (Selects Best Seat Without Holding at Checkout)
+```powershell
+.\.venv\Scripts\python.exe main.py --mode demo --dry-run --once
+```
+
+### B. Full Demo Run (Seat Lock at Checkout + Urgent Phone Alarm — Stops Before Payment)
+```powershell
+.\.venv\Scripts\python.exe main.py --mode demo
+```
+The bot discovers the live show at PVR Palazzo, selects the highest-scoring available seat, clicks **Proceed**, stops at the checkout/payment screen, saves a screenshot in `./screenshots/`, and fires your urgent `ntfy.sh` phone alarm.
+
+*(Note: After testing Demo checkout hold, remember to cancel/let the 10-minute lock expire if you don't wish to purchase the demo ticket.)*
+
+---
+
+## 5. Running Production Mode (Dune 3 — Dec 27, 1:05 PM IMAX 2D)
+
+```powershell
+.\.venv\Scripts\python.exe main.py --mode prod
+```
+
+- Polls every **45–60 seconds** with random jitter until **Dec 27** and **PVR Palazzo `IMAX 2D`** (`1:05 PM` preferred, `12:50 PM – 1:20 PM` window) appear.
+- Executes seat extraction, anti-parallelogram scoring, and checkout lock with **zero artificial delay** once detected.
+- Leaves Firefox open at the Checkout/Payment screen and immediately triggers your phone alarm.
+
+### Useful CLI Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--mode prod \| demo` | Selects `config.prod.json` or `config.demo.json` (default: `demo`) |
+| `--config PATH` | Load a custom JSON config file |
+| `--login` | Launch interactive login & session persistence verifier |
+| `--dry-run` | Select optimal seat on screen and stop before clicking Proceed |
+| `--once` | Execute a single polling pass instead of looping |
+| `--headless` | Run Firefox headless (cannot be used with `--login`) |
+| `--no-wait` | Exit after checkout lock + notification instead of waiting for Enter |
+| `--ntfy-topic TOPIC` | Override the configured `ntfy_topic` at runtime |
+| `--test-ntfy` | Send an urgent sample `SEAT LOCKED` push to test your Android alarm |
+
+---
+
+## 6. Running Automated Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+---
+
+## Project Structure
+
+- [main.py](file:///c:/Projects/Ticket-Reservation/main.py) — Unified CLI entry point (`--mode prod|demo`, `--login`, `--dry-run`, `--test-ntfy`)
+- [setup_login.py](file:///c:/Projects/Ticket-Reservation/setup_login.py) — Standalone login helper delegating to `--login`
+- [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) — Production target (Dune 3, Chennai, PVR Palazzo, IMAX 2D, Dec 27, 1:05 PM)
+- [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) — Live Demo target (Dune: Part Three, PVR Palazzo, IMAX 2D, Dec 20, 11:00 PM)
+- [src/config.py](file:///c:/Projects/Ticket-Reservation/src/config.py) — Typed configuration dataclasses, validation, and env/CLI overrides
+- [src/matcher.py](file:///c:/Projects/Ticket-Reservation/src/matcher.py) — Movie alias, strict theatre, strict format, date, and showtime window matching
+- [src/seat_scorer.py](file:///c:/Projects/Ticket-Reservation/src/seat_scorer.py) — Single-pass DOM seat extractor + anti-parallelogram scoring engine
+- [src/notifier.py](file:///c:/Projects/Ticket-Reservation/src/notifier.py) — Async `httpx` `ntfy.sh` alert builder and sender
+- [src/district_bot.py](file:///c:/Projects/Ticket-Reservation/src/district_bot.py) — Playwright Firefox persistent-context automation & polling engine
+- [src/logging_utils.py](file:///c:/Projects/Ticket-Reservation/src/logging_utils.py) — Millisecond-precision file and console logging
+- [tests/](file:///c:/Projects/Ticket-Reservation/tests) — Unit and Playwright DOM integration test suites

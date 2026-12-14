@@ -1,0 +1,232 @@
+"""Typed configuration models and JSON loader for Production and Demo modes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(slots=True)
+class TargetConfig:
+    """Movie, theatre, format, date, and showtime matching target."""
+
+    movie_names: list[str]
+    city: str = "Chennai"
+    theatre_required_all: list[str] = field(default_factory=lambda: ["palazzo"])
+    theatre_required_any: list[str] = field(default_factory=lambda: ["pvr", "nexus", "vijaya"])
+    theatre_exclude: list[str] = field(
+        default_factory=lambda: [
+            "vr mall",
+            "anna nagar",
+            "grand galada",
+            "aerohub",
+            "ampa",
+            "heritage",
+            "velachery",
+            "phoenix",
+            "inox",
+            "cinepolis",
+            "ags",
+            "sathyam",
+            "escape",
+            "luxe",
+            "sangam",
+        ]
+    )
+    format_strict: str | None = "IMAX 2D"
+    target_date: str = "27"
+    target_month_hint: str | None = "Dec"
+    preferred_time: str = "1:05 PM"
+    time_window_minutes_before: int = 15
+    time_window_minutes_after: int = 15
+    seat_count: int = 1
+    direct_movie_url: str | None = None
+    direct_cinema_url: str | None = None
+    movie_exclude_keywords: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class PollingConfig:
+    """Polling cadence and timeout configuration."""
+
+    min_interval_seconds: float = 45.0
+    max_interval_seconds: float = 60.0
+    max_attempts: int | None = None
+    navigation_timeout_ms: int = 25000
+    action_timeout_ms: int = 8000
+    zero_sleep_on_match: bool = True
+
+
+@dataclass(slots=True)
+class SeatSelectionConfig:
+    """Anti-parallelogram single-seat geometric scoring configuration."""
+
+    excluded_tiers: list[str] = field(default_factory=lambda: ["Box", "VIP", "Recliner"])
+    middle_row_min_ratio: float = 0.40
+    middle_row_max_ratio: float = 0.70
+    ideal_row_ratio: float = 0.55
+    center_col_min_ratio: float = 0.30
+    center_col_max_ratio: float = 0.70
+    adjacent_row_min_ratio: float = 0.25
+    adjacent_row_max_ratio: float = 0.85
+    non_wing_min_ratio: float = 0.25
+    non_wing_max_ratio: float = 0.75
+    outer_wall_exclude_ratio: float = 0.15
+    allow_extreme_wall_fallback: bool = False
+
+
+@dataclass(slots=True)
+class BrowserConfig:
+    """Firefox persistent context browser settings."""
+
+    profile_dir: str = "./ff_profile"
+    headless: bool = False
+    base_url: str = "https://www.district.in"
+    slow_mo_ms: int = 0
+    viewport_width: int = 1440
+    viewport_height: int = 920
+
+
+@dataclass(slots=True)
+class NotificationConfig:
+    """ntfy.sh push notification settings."""
+
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str = "district-palazzo-ticket-alert"
+    ntfy_token: str | None = None
+    seat_hold_minutes: int = 10
+    notify_on_captcha: bool = True
+    notify_on_start: bool = False
+
+
+@dataclass(slots=True)
+class SafetyConfig:
+    """Hard safety guardrails (never submit payment automatically)."""
+
+    stop_at_checkout: bool = True
+    save_screenshots: bool = True
+    screenshot_dir: str = "./screenshots"
+
+
+@dataclass(slots=True)
+class BotConfig:
+    """Top-level configuration for District ticket reservation & monitoring."""
+
+    mode: str
+    target: TargetConfig
+    polling: PollingConfig = field(default_factory=PollingConfig)
+    seat_selection: SeatSelectionConfig = field(default_factory=SeatSelectionConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
+    notifications: NotificationConfig = field(default_factory=NotificationConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
+
+    def resolve_path(self, raw_path: str | Path, base_dir: Path | None = None) -> Path:
+        """Resolve relative paths against ``PROJECT_ROOT`` (or ``base_dir``)."""
+        path = Path(raw_path)
+        if path.is_absolute():
+            return path
+        anchor = base_dir if base_dir is not None else PROJECT_ROOT
+        return (anchor / path).resolve()
+
+
+def _merge_dataclass(cls: type[Any], data: dict[str, Any] | None) -> Any:
+    if not data:
+        return cls()
+    valid_keys = {f.name for f in cls.__dataclass_fields__.values()}  # type: ignore[attr-defined]
+    filtered = {k: v for k, v in data.items() if k in valid_keys}
+    return cls(**filtered)
+
+
+def validate_config(cfg: BotConfig) -> BotConfig:
+    """Validate critical invariants across Production and Demo configurations."""
+    if cfg.mode not in {"prod", "demo"}:
+        raise ValueError(f"Unsupported mode {cfg.mode!r}; expected 'prod' or 'demo'.")
+    if not cfg.target.movie_names:
+        raise ValueError("target.movie_names must contain at least one movie name or alias.")
+    if cfg.target.seat_count != 1:
+        raise ValueError(f"target.seat_count must be 1 for single-seat lock mode, got {cfg.target.seat_count}.")
+    if cfg.polling.min_interval_seconds <= 0 or cfg.polling.max_interval_seconds < cfg.polling.min_interval_seconds:
+        raise ValueError("polling interval bounds must satisfy 0 < min_interval_seconds <= max_interval_seconds.")
+    if cfg.target.time_window_minutes_before < 0 or cfg.target.time_window_minutes_after < 0:
+        raise ValueError("Showtime window minutes must be non-negative.")
+    if not (0.0 <= cfg.seat_selection.outer_wall_exclude_ratio < 0.40):
+        raise ValueError("outer_wall_exclude_ratio must be in [0.0, 0.40).")
+    if not cfg.safety.stop_at_checkout:
+        raise ValueError("safety.stop_at_checkout must remain True; automated payment submission is prohibited.")
+    if not cfg.notifications.ntfy_topic.strip():
+        raise ValueError("notifications.ntfy_topic cannot be empty.")
+    return cfg
+
+
+def default_config_path(mode: str) -> Path:
+    """Return the default config JSON path for ``prod`` or ``demo`` mode."""
+    normalized = mode.strip().lower()
+    if normalized == "prod":
+        return PROJECT_ROOT / "config.prod.json"
+    if normalized == "demo":
+        return PROJECT_ROOT / "config.demo.json"
+    raise ValueError(f"Unknown mode {mode!r}; expected 'prod' or 'demo'.")
+
+
+def load_config(
+    path: str | Path | None = None,
+    *,
+    mode: str | None = None,
+    headless_override: bool | None = None,
+    ntfy_topic_override: str | None = None,
+) -> BotConfig:
+    """Load, apply env/CLI overrides, and validate a ``BotConfig`` from JSON."""
+    if path is None:
+        selected_mode = mode or "demo"
+        config_path = default_config_path(selected_mode)
+    else:
+        config_path = Path(path)
+        if not config_path.is_absolute():
+            config_path = (PROJECT_ROOT / config_path).resolve()
+
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+
+    raw: dict[str, Any] = json.loads(config_path.read_text(encoding="utf-8"))
+
+    target = _merge_dataclass(TargetConfig, raw.get("target"))
+    polling = _merge_dataclass(PollingConfig, raw.get("polling"))
+    seat_selection = _merge_dataclass(SeatSelectionConfig, raw.get("seat_selection"))
+    browser = _merge_dataclass(BrowserConfig, raw.get("browser"))
+    notifications = _merge_dataclass(NotificationConfig, raw.get("notifications"))
+    safety = _merge_dataclass(SafetyConfig, raw.get("safety"))
+
+    resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
+
+    # Optional environment overrides for secrets / topic
+    env_topic = os.environ.get("DISTRICT_NTFY_TOPIC") or os.environ.get("NTFY_TOPIC")
+    if env_topic:
+        notifications.ntfy_topic = env_topic.strip()
+    env_token = os.environ.get("DISTRICT_NTFY_TOKEN") or os.environ.get("NTFY_TOKEN")
+    if env_token:
+        notifications.ntfy_token = env_token.strip()
+    env_server = os.environ.get("NTFY_SERVER")
+    if env_server:
+        notifications.ntfy_server = env_server.strip()
+
+    if ntfy_topic_override:
+        notifications.ntfy_topic = ntfy_topic_override.strip()
+    if headless_override is not None:
+        browser.headless = headless_override
+
+    cfg = BotConfig(
+        mode=resolved_mode,
+        target=target,
+        polling=polling,
+        seat_selection=seat_selection,
+        browser=browser,
+        notifications=notifications,
+        safety=safety,
+    )
+    return validate_config(cfg)

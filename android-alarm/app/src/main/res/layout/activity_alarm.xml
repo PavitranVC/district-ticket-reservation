@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/alarmRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#FFD54F"
+    android:gravity="center_horizontal"
+    android:orientation="vertical"
+    android:paddingHorizontal="24dp"
+    android:paddingVertical="36dp">
+
+    <TextView
+        android:id="@+id/alarmBadge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="#111827"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="8dp"
+        android:text="SILENT SUNLIGHT ALARM"
+        android:textColor="#FFD54F"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/alarmTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:gravity="center"
+        android:text="SEAT LOCKED!"
+        android:textColor="#111111"
+        android:textSize="28sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/alarmTimer"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="Vibrating silently • 100% Brightness"
+        android:textColor="#262626"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="22dp"
+        android:layout_marginBottom="22dp"
+        android:layout_weight="1"
+        android:background="#40FFFFFF"
+        android:padding="18dp">
+
+        <TextView
+            android:id="@+id/alarmMessage"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:lineSpacingExtra="4dp"
+            android:text="Ticket alert details..."
+            android:textColor="#111111"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+    </ScrollView>
+
+    <Button
+        android:id="@+id/openDistrictBtn"
+        android:layout_width="match_parent"
+        android:layout_height="62dp"
+        android:background="@drawable/bg_btn_dark"
+        android:text="Open District"
+        android:textAllCaps="false"
+        android:textColor="#FFD54F"
+        android:textSize="19sp"
+        android:textStyle="bold" />
+
+    <Button
+        android:id="@+id/dismissAlarmBtn"
+        android:layout_width="match_parent"
+        android:layout_height="54dp"
+        android:layout_marginTop="14dp"
+        android:background="@drawable/bg_btn_dismiss"
+        android:text="Dismiss"
+        android:textAllCaps="false"
+        android:textColor="#111827"
+        android:textSize="17sp"
+        android:textStyle="bold" />
+
+</LinearLayout>

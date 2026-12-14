@@ -1,0 +1,14 @@
+{
+  "name": "district-ticket-watcher",
+  "version": "1.0.0",
+  "description": "Reusable Firefox WebExtension for District.in showtime monitoring, multi-seat anti-parallelogram selection, and urgent ntfy.sh alerts.",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "lint": "web-ext lint --source-dir . --ignore-files package.json package-lock.json node_modules tests web-ext-artifacts",
+    "build": "web-ext build --source-dir . --artifacts-dir web-ext-artifacts --overwrite-dest --ignore-files package.json package-lock.json node_modules tests web-ext-artifacts"
+  },
+  "devDependencies": {
+    "web-ext": "^8.3.0"
+  }
+}
