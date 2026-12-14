@@ -94,6 +94,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         fixFullScreenBtn.setOnClickListener {
+            if (!Settings.canDrawOverlays(this)) {
+                val overlayIntent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                runCatching { startActivity(overlayIntent) }
+                return@setOnClickListener
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val intent = Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
                     data = Uri.fromParts("package", packageName, null)
@@ -191,13 +199,15 @@ class MainActivity : AppCompatActivity() {
         } else {
             true
         }
+        val overlayOk = Settings.canDrawOverlays(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
 
         permissionsSummary.text = buildString {
             append("Notifications: ").append(if (notifOk) "OK" else "GRANT REQUIRED")
-            append(" • Lockscreen Overlay: ").append(if (fullScreenOk) "OK" else "ENABLE BELOW")
-            append(" • Battery Unrestricted: ").append(if (batteryOk) "OK" else "RECOMMENDED")
+            append(" • Display Over Apps: ").append(if (overlayOk) "OK" else "ENABLE BELOW")
+            append(" • Lockscreen: ").append(if (fullScreenOk) "OK" else "ENABLE BELOW")
+            append(" • Battery: ").append(if (batteryOk) "OK" else "RECOMMENDED")
         }
     }
 }

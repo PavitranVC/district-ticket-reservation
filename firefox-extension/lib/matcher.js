@@ -26,10 +26,8 @@
     "4dx",
     "screenx",
     "mx4d",
-    "dolby atmos",
     "ms infinity",
     "infinity vision",
-    "insignia",
     "p[xl]",
     "pxl",
     "ice"
@@ -150,10 +148,10 @@
     }
 
     const normCand = normalizeText(formatText);
-    if (!normCand) return false;
-    const candTokens = normCand.split(" ");
+    const candTokens = normCand ? normCand.split(" ") : [];
 
     if (normReq === "imax 2d") {
+      if (!normCand) return false;
       const hasImax = candTokens.includes("imax");
       const has2d = candTokens.includes("2d");
       const has3d = candTokens.includes("3d");
@@ -171,9 +169,16 @@
         if (KNOWN_OTHER_FORMATS.some((other) => normCand.includes(other)) || candTokens.includes("imax")) {
           return false;
         }
+        // District often omits "2D" on standard 2D showtime buttons (e.g. "1:05 PM" or "1:05 PM DOLBY ATMOS")
+        if (tok === "2d" && !candTokens.includes("3d")) {
+          return true;
+        }
       }
+      if (!normCand) return false;
       return candTokens.includes(tok);
     }
+
+    if (!normCand) return false;
 
     if (reqTokens.includes("2d") && candTokens.includes("3d")) return false;
     if (reqTokens.includes("3d") && candTokens.includes("2d")) return false;

@@ -104,7 +104,7 @@
 
     let rows = Array.from(document.querySelectorAll('li[class*="movieSessions" i]'));
     if (rows.length === 0) {
-      rows = Array.from(document.querySelectorAll("li, section, div")).filter((el) => {
+      const rawRows = Array.from(document.querySelectorAll("li, section, div")).filter((el) => {
         const txt = el.innerText || "";
         return (
           txt.length > 15 &&
@@ -113,7 +113,17 @@
           /pvr|inox|cinepolis|ags|palazzo|sathyam|escape|luxe|galaxy|venus|vishnu|apsara|mall/i.test(txt)
         );
       });
+      // Keep only leaf containers so outer wrappers never merge multiple theatres
+      rows = rawRows.filter((el) => !rawRows.some((other) => other !== el && el.contains(other)));
     }
+
+    const activeFormatPill = Array.from(
+      document.querySelectorAll('[aria-selected="true"], [class*="active" i]')
+    )
+      .map((el) => (el.innerText || "").replace(/\s+/g, " ").trim())
+      .find((t) => /^(imax\s*2d|imax\s*3d|2d|3d|4dx|mx4d|screenx|ice)$/i.test(t)) || "";
+
+    const seenBlocks = new WeakSet();
 
     for (const row of rows) {
       const theatreLinks = Array.from(
@@ -133,12 +143,22 @@
       }
 
       for (const block of timeBlocks) {
+        if (seenBlocks.has(block)) continue;
+        seenBlocks.add(block);
+
         const rawText = (block.innerText || "").replace(/\s+/g, " ").trim();
         const timeMatch = rawText.match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i);
         if (!timeMatch) continue;
 
         const timeText = timeMatch[1].toUpperCase();
-        const formatText = rawText.replace(timeMatch[0], "").replace(/\s+/g, " ").trim();
+        let formatText = rawText.replace(timeMatch[0], "").replace(/\s+/g, " ").trim();
+        if (!formatText) {
+          formatText =
+            block.getAttribute("data-format") ||
+            block.getAttribute("aria-label")?.replace(timeMatch[0], "").trim() ||
+            activeFormatPill ||
+            "";
+        }
         const cls = typeof block.className === "string" ? block.className : "";
         const style = window.getComputedStyle(block);
         const disabled =

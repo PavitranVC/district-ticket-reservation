@@ -38,7 +38,7 @@
       region: "Chennai",
       label: "PVR Luxe - Phoenix MarketCity",
       requiredAll: [],
-      requiredAny: ["luxe", "phoenix marketcity", "phoenix market city"],
+      requiredAny: ["luxe", "phoenix marketcity", "phoenix market city", "phoenix", "velachery"],
       exclude: []
     },
     {
@@ -78,7 +78,7 @@
       region: "Chennai",
       label: "AGS Cinemas - T. Nagar / Navallur / Villivakkam",
       requiredAll: ["ags"],
-      requiredAny: ["t nagar", "tnagar", "navallur", "navaloor", "villivakkam"],
+      requiredAny: [],
       exclude: []
     },
     {

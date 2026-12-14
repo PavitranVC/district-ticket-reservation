@@ -77,7 +77,9 @@ describe("matchFormat", () => {
     assert.equal(matcher.matchFormat("IMAX 3D", "IMAX 2D"), false);
     assert.equal(matcher.matchFormat("2D", "IMAX 2D"), false);
     assert.equal(matcher.matchFormat("IMAX 2D", "2D"), false);
-    assert.equal(matcher.matchFormat("2D Dolby Atmos", "2D"), false);
+    assert.equal(matcher.matchFormat("4DX", "2D"), false);
+    assert.equal(matcher.matchFormat("2D Dolby Atmos", "2D"), true);
+    assert.equal(matcher.matchFormat("", "2D"), true);
     assert.equal(matcher.matchFormat("2D", "2D"), true);
     assert.equal(matcher.matchFormat("3D", "3D"), true);
     assert.equal(matcher.matchFormat("4DX 3D", "4DX"), true);
