@@ -243,8 +243,17 @@ class NtfyListenerService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIFICATION_ID_ALARM, notification)
 
-        // Direct start works immediately when screen is unlocked / app has activity launch exemption
-        runCatching { startActivity(alarmIntent) }
+        // Draw real TYPE_APPLICATION_OVERLAY window so it pops over ANY app when unlocked
+        if (SunlightOverlayManager.canShowOverlay(this)) {
+            SunlightOverlayManager.show(
+                context = this,
+                title = payload.title,
+                message = payload.message,
+                checkoutUrl = payload.clickUrl
+            )
+        } else {
+            runCatching { startActivity(alarmIntent) }
+        }
     }
 
     private fun createNotificationChannels() {
