@@ -98,7 +98,10 @@ body {
 .badge-watching { background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); }
 .badge-checking { background: rgba(59, 130, 246, 0.2); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.45); }
 .badge-captcha_paused, .badge-login_required { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.55); }
-.badge-locked { background: #ffb300; color: #111827; }
+.badge-locked, .badge-hold_monitoring { background: #ffb300; color: #111827; }
+.badge-cooling_down { background: rgba(245, 158, 11, 0.22); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.55); }
+.badge-booked { background: rgba(16, 185, 129, 0.28); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.7); }
+.badge-expired { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5); }
 .badge-error { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5); }
 
 .countdown {
@@ -200,6 +203,32 @@ input:focus, select:focus {
 
 .grid-2 .field, .grid-3 .field {
   margin-bottom: 0;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 29px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid #2d3748;
+  background: var(--input-bg);
+  cursor: pointer;
+  user-select: none;
+}
+
+.toggle-row input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--sun);
+  flex-shrink: 0;
+}
+
+.toggle-row span {
+  font-size: 11.5px;
+  color: var(--text);
 }
 
 .theatre-actions {

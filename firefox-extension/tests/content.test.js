@@ -282,8 +282,98 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
 
     assert.equal(res.status, "SEAT_LOCKED");
     assert.equal(res.seats.length, 3);
+    assert.equal(res.detectedHoldSeconds, 599);
     // Only the first seat needed to be clicked; seats 2 & 3 were auto-selected and NOT toggled off!
     assert.equal(seatClicks.length, 1);
+  });
+
+  it("extracts visible MM:SS checkout countdown and ignores hidden timers", () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/checkout/order-99" });
+    const content = require("../content.js");
+
+    const hiddenTimer = new FakeElement("div", {}, "Time Left 02:30");
+    hiddenTimer._style.display = "none";
+    body.appendChild(hiddenTimer);
+
+    const timerBox = new FakeElement("div", { class: "hold-timer" }, "Complete booking in 07:54");
+    body.appendChild(timerBox);
+
+    assert.equal(content.extractCheckoutHoldSeconds(), 474);
+  });
+
+  it("evaluates passive checkout hold state (BOOKED, EXPIRED, CAPTCHA)", () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/checkout/order-99",
+      bodyText: "Order Summary — Time Left 07:54"
+    });
+    const content = require("../content.js");
+
+    assert.equal(
+      content.checkCheckoutHoldState({ holdDeadlineAtMs: Date.now() + 300000 }).state,
+      "ACTIVE"
+    );
+
+    body.innerText = "Booking Confirmed! Your tickets are ready.";
+    assert.equal(
+      content.checkCheckoutHoldState({ holdDeadlineAtMs: Date.now() + 300000 }).state,
+      "BOOKED"
+    );
+
+    body.innerText = "Session expired — seats released";
+    assert.equal(
+      content.checkCheckoutHoldState({ holdDeadlineAtMs: Date.now() + 300000 }).state,
+      "EXPIRED"
+    );
+
+    body.innerText = "Verify you are human";
+    globalThis.document.title = "Just a moment...";
+    assert.equal(
+      content.checkCheckoutHoldState({ holdDeadlineAtMs: Date.now() + 300000 }).state,
+      "CAPTCHA"
+    );
+  });
+
+  it("performs soft in-page date-tab re-click on alternate polls and flags 429 rate-limit as TRANSIENT_ERROR", async () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    });
+    const content = require("../content.js");
+
+    let dateClicks = 0;
+    const dateBtn = new FakeElement("button", { "data-date": "27", class: "active" }, "Sun 27 Dec");
+    dateBtn._clickHandlers.push(() => {
+      dateClicks += 1;
+    });
+    body.appendChild(dateBtn);
+
+    const stepRes = await content.runPollStep(
+      {
+        movieNames: "Dune 3",
+        region: "Chennai",
+        selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+        customTheatreKeywords: "",
+        showFormat: "IMAX 2D",
+        targetDate: "27",
+        targetMonthHint: "Dec",
+        preferredTime: "1:05 PM",
+        timeWindowMinutes: 15
+      },
+      "chennai",
+      { softRefresh: true }
+    );
+
+    assert.equal(stepRes.status, "NOT_OPEN_YET");
+    assert.equal(stepRes.usedSoftRefresh, true);
+    assert.equal(dateClicks, 1);
+
+    const rateDom = setupFakeDom({
+      url: "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332",
+      bodyText: "429 Too Many Requests — Please slow down"
+    });
+    assert.ok(rateDom.body);
+    const rateRes = await content.runPollStep({ movieNames: "Dune 3" }, "chennai");
+    assert.equal(rateRes.status, "TRANSIENT_ERROR");
+    assert.equal(rateRes.isRateLimit, true);
   });
 
   it("fails fast with clear message when District shows single-vacant-seat error after Proceed", async () => {

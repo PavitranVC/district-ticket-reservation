@@ -3,16 +3,18 @@
     module.exports = factory(
       require("./lib/theatres.js"),
       require("./lib/matcher.js"),
-      require("./lib/seat_scorer.js")
+      require("./lib/seat_scorer.js"),
+      require("./lib/hold_hygiene.js")
     );
   } else {
     root.DistrictContent = factory(
       root.DistrictTheatres,
       root.DistrictMatcher,
-      root.DistrictSeatScorer
+      root.DistrictSeatScorer,
+      root.DistrictHoldHygiene
     );
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, scorer) {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, scorer, holdHygiene) {
   "use strict";
 
   const rewriteMovieUrlForCity = theatresMod.rewriteMovieUrlForCity;
@@ -93,6 +95,88 @@
     return null;
   }
 
+  function detectTransientPageError() {
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
+    const title = cleanSpace(document.title || "").toLowerCase();
+    const combined = `${title} ${bodyText}`.trim();
+    if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
+      return {
+        reason: "Rate-limit / HTTP 403/429 page detected",
+        isRateLimit: true,
+        isEmptyHydration: false
+      };
+    }
+
+    const hasInteractiveOrContent = Boolean(
+      document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}, a[href*="-MV"], h1, h2, button, a`)
+    );
+    if (!hasInteractiveOrContent && bodyText.length < 30) {
+      return {
+        reason: "Empty or incomplete page hydration",
+        isRateLimit: false,
+        isEmptyHydration: true
+      };
+    }
+    return null;
+  }
+
+  function extractCheckoutHoldSeconds() {
+    const candidates = [];
+    const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const text = cleanSpace(el.innerText || el.textContent);
+      if (!text || text.length > 200) continue;
+      candidates.push({ el, text });
+    }
+    candidates.sort((a, b) => a.text.length - b.text.length);
+
+    for (const item of candidates) {
+      const secs = holdHygiene.parseHoldCountdownSeconds(item.text);
+      if (secs !== null) {
+        return secs;
+      }
+    }
+
+    if (document.body) {
+      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
+      if (bodyText) {
+        return holdHygiene.parseHoldCountdownSeconds(bodyText);
+      }
+    }
+    return null;
+  }
+
+  function checkCheckoutHoldState(options = {}) {
+    const captcha = detectCaptchaOrBlock();
+    if (captcha) {
+      return {
+        state: "CAPTCHA",
+        reason: captcha,
+        url: window.location.href || "",
+        detectedHoldSeconds: null
+      };
+    }
+
+    const url = window.location.href || "";
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
+    const detectedHoldSeconds = extractCheckoutHoldSeconds();
+    const evaluated = holdHygiene.evaluateCheckoutHoldState({
+      url,
+      bodyText,
+      nowMs: Date.now(),
+      holdDeadlineAtMs: options.holdDeadlineAtMs ?? null,
+      initialCheckoutUrl: options.initialCheckoutUrl || ""
+    });
+
+    return {
+      state: evaluated.state,
+      reason: evaluated.reason,
+      url,
+      detectedHoldSeconds
+    };
+  }
+
   function discoverMovieUrl(config, overrideCitySlug) {
     const citySlug = overrideCitySlug || getCitySlugForRegion(config.region);
     const links = Array.from(document.querySelectorAll('a[href*="/movies/"]'));
@@ -112,6 +196,88 @@
       }
     }
     return null;
+  }
+
+  function detectTransientPageError() {
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
+    const title = cleanSpace(document.title || "").toLowerCase();
+    const combined = `${title} ${bodyText}`.trim();
+    if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
+      return {
+        reason: "Rate-limit / HTTP 403/429 page detected",
+        isRateLimit: true,
+        isEmptyHydration: false
+      };
+    }
+
+    const hasInteractiveOrContent = Boolean(
+      document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}, a[href*="-MV"], h1, h2, button, a`)
+    );
+    if (!hasInteractiveOrContent && bodyText.length < 30) {
+      return {
+        reason: "Empty or incomplete page hydration",
+        isRateLimit: false,
+        isEmptyHydration: true
+      };
+    }
+    return null;
+  }
+
+  function extractCheckoutHoldSeconds() {
+    const candidates = [];
+    const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const text = cleanSpace(el.innerText || el.textContent);
+      if (!text || text.length > 200) continue;
+      candidates.push({ el, text });
+    }
+    candidates.sort((a, b) => a.text.length - b.text.length);
+
+    for (const item of candidates) {
+      const secs = holdHygiene.parseHoldCountdownSeconds(item.text);
+      if (secs !== null) {
+        return secs;
+      }
+    }
+
+    if (document.body) {
+      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
+      if (bodyText) {
+        return holdHygiene.parseHoldCountdownSeconds(bodyText);
+      }
+    }
+    return null;
+  }
+
+  function checkCheckoutHoldState(options = {}) {
+    const captcha = detectCaptchaOrBlock();
+    if (captcha) {
+      return {
+        state: "CAPTCHA",
+        reason: captcha,
+        url: window.location.href || "",
+        detectedHoldSeconds: null
+      };
+    }
+
+    const url = window.location.href || "";
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
+    const detectedHoldSeconds = extractCheckoutHoldSeconds();
+    const evaluated = holdHygiene.evaluateCheckoutHoldState({
+      url,
+      bodyText,
+      nowMs: Date.now(),
+      holdDeadlineAtMs: options.holdDeadlineAtMs ?? null,
+      initialCheckoutUrl: options.initialCheckoutUrl || ""
+    });
+
+    return {
+      state: evaluated.state,
+      reason: evaluated.reason,
+      url,
+      detectedHoldSeconds
+    };
   }
 
   function extractDates() {
@@ -625,6 +791,88 @@
     return null;
   }
 
+  function detectTransientPageError() {
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
+    const title = cleanSpace(document.title || "").toLowerCase();
+    const combined = `${title} ${bodyText}`.trim();
+    if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
+      return {
+        reason: "Rate-limit / HTTP 403/429 page detected",
+        isRateLimit: true,
+        isEmptyHydration: false
+      };
+    }
+
+    const hasInteractiveOrContent = Boolean(
+      document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}, a[href*="-MV"], h1, h2, button, a`)
+    );
+    if (!hasInteractiveOrContent && bodyText.length < 30) {
+      return {
+        reason: "Empty or incomplete page hydration",
+        isRateLimit: false,
+        isEmptyHydration: true
+      };
+    }
+    return null;
+  }
+
+  function extractCheckoutHoldSeconds() {
+    const candidates = [];
+    const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      const text = cleanSpace(el.innerText || el.textContent);
+      if (!text || text.length > 200) continue;
+      candidates.push({ el, text });
+    }
+    candidates.sort((a, b) => a.text.length - b.text.length);
+
+    for (const item of candidates) {
+      const secs = holdHygiene.parseHoldCountdownSeconds(item.text);
+      if (secs !== null) {
+        return secs;
+      }
+    }
+
+    if (document.body) {
+      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
+      if (bodyText) {
+        return holdHygiene.parseHoldCountdownSeconds(bodyText);
+      }
+    }
+    return null;
+  }
+
+  function checkCheckoutHoldState(options = {}) {
+    const captcha = detectCaptchaOrBlock();
+    if (captcha) {
+      return {
+        state: "CAPTCHA",
+        reason: captcha,
+        url: window.location.href || "",
+        detectedHoldSeconds: null
+      };
+    }
+
+    const url = window.location.href || "";
+    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
+    const detectedHoldSeconds = extractCheckoutHoldSeconds();
+    const evaluated = holdHygiene.evaluateCheckoutHoldState({
+      url,
+      bodyText,
+      nowMs: Date.now(),
+      holdDeadlineAtMs: options.holdDeadlineAtMs ?? null,
+      initialCheckoutUrl: options.initialCheckoutUrl || ""
+    });
+
+    return {
+      state: evaluated.state,
+      reason: evaluated.reason,
+      url,
+      detectedHoldSeconds
+    };
+  }
+
   async function handleOptionalSeatCountPrompt(seatCount) {
     const scope = findSeatCountModal();
     if (!scope) return false;
@@ -822,6 +1070,7 @@
       return { status: "NOT_OPEN_YET", detail: checkoutOutcome.reason };
     }
 
+    const detectedHoldSeconds = extractCheckoutHoldSeconds();
     return {
       status: "SEAT_LOCKED",
       movie: showMeta.movie || "",
@@ -833,7 +1082,8 @@
       seatLabel: seatRes.winner.labelSummary,
       tierLabel: seatRes.winner.tierLabel,
       zone: seatRes.winner.zoneName,
-      checkoutUrl: checkoutOutcome.checkoutUrl || window.location.href
+      checkoutUrl: checkoutOutcome.checkoutUrl || window.location.href,
+      detectedHoldSeconds
     };
   }
 
@@ -865,7 +1115,8 @@
     return true;
   }
 
-  async function runPollStep(config, targetCitySlug) {
+  async function runPollStep(config, targetCitySlug, options = {}) {
+    const softRefresh = Boolean(options && options.softRefresh);
     const captchaInitial = detectCaptchaOrBlock();
     if (captchaInitial) {
       return { status: "CAPTCHA", reason: captchaInitial, url: window.location.href };
@@ -874,6 +1125,8 @@
     // Wait briefly for District SPA hydration
     await waitFor(() => {
       if (detectCaptchaOrBlock()) return true;
+      const transientNow = detectTransientPageError();
+      if (transientNow && transientNow.isRateLimit) return true;
       if (document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}`)) {
         return true;
       }
@@ -881,18 +1134,32 @@
         return true;
       }
       return false;
-    }, 7500, 150);
+    }, softRefresh ? 2500 : 7500, 150);
 
     const captchaPostHydrate = detectCaptchaOrBlock();
     if (captchaPostHydrate) {
       return { status: "CAPTCHA", reason: captchaPostHydrate, url: window.location.href };
     }
 
-    const isMovieDetailUrl = /-MV\d+/i.test(window.location.href);
+    const transientErr = detectTransientPageError();
+    if (transientErr) {
+      return {
+        status: "TRANSIENT_ERROR",
+        reason: transientErr.reason,
+        isRateLimit: transientErr.isRateLimit,
+        isEmptyHydration: transientErr.isEmptyHydration,
+        url: window.location.href
+      };
+    }
+
+    const isMovieDetailUrl = /-MV\d+/i.test(window.location.href) && !/\/seat-layout\//i.test(window.location.href);
     const hasDatesOrSessions = Boolean(
       document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}`)
     );
     if (!isMovieDetailUrl && !hasDatesOrSessions) {
+      if (softRefresh) {
+        return { status: "SOFT_REFRESH_UNAVAILABLE", detail: "Not on movie detail page for soft refresh" };
+      }
       const discovered = discoverMovieUrl(config, targetCitySlug);
       if (discovered && discovered !== window.location.href) {
         return { status: "NAVIGATE", url: discovered, detail: "Discovered matching movie page" };
@@ -901,20 +1168,48 @@
     }
 
     const h1Text = cleanSpace(document.querySelector("h1")?.innerText || document.title || "");
-    const dates = extractDates();
+    let dates = extractDates();
     if (dates.length === 0) {
+      if (softRefresh) {
+        return { status: "SOFT_REFRESH_UNAVAILABLE", detail: "No date tabs visible for soft refresh" };
+      }
       return { status: "NOT_OPEN_YET", detail: "Bookings/date tabs not open yet" };
     }
 
-    const matchedDate = dates.find(
+    let matchedDate = dates.find(
       (p) =>
         matcher.matchDateLabel(p.text, config.targetDate, config.targetMonthHint) ||
         (p.href && matcher.matchDateLabel(p.href, config.targetDate, config.targetMonthHint))
     );
 
+    if (softRefresh && (!matchedDate || matchedDate.is_active || !(matchedDate.href && matchedDate.href.includes("fromdate=")))) {
+      const targetTab = matchedDate || dates.find((d) => d.is_active) || dates[dates.length - 1];
+      const tabEl = targetTab ? document.querySelector(`[data-ext-date-idx="${targetTab.dom_idx}"]`) : null;
+      if (tabEl) {
+        tabEl.click();
+        await sleep(350);
+        await waitFor(
+          () => detectCaptchaOrBlock() || document.querySelector(`${SESSION_ROW_SELECTOR}, [data-time-selection]`),
+          3500,
+          150
+        );
+        const captchaAfterSoft = detectCaptchaOrBlock();
+        if (captchaAfterSoft) {
+          return { status: "CAPTCHA", reason: captchaAfterSoft, url: window.location.href };
+        }
+        dates = extractDates();
+        matchedDate = dates.find(
+          (p) =>
+            matcher.matchDateLabel(p.text, config.targetDate, config.targetMonthHint) ||
+            (p.href && matcher.matchDateLabel(p.href, config.targetDate, config.targetMonthHint))
+        );
+      }
+    }
+
     if (!matchedDate) {
       return {
         status: "NOT_OPEN_YET",
+        usedSoftRefresh: softRefresh,
         detail: `Date ${config.targetDate} not open yet (visible: ${dates.slice(0, 5).map((d) => d.text).join(", ")})`
       };
     }
@@ -954,12 +1249,17 @@
     }
 
     if (candidates.length === 0) {
-      return { status: "NOT_OPEN_YET", detail: `Date ${matchedDate.text} open, no showtimes listed yet` };
+      return {
+        status: "NOT_OPEN_YET",
+        usedSoftRefresh: softRefresh,
+        detail: `Date ${matchedDate.text} open, no showtimes listed yet`
+      };
     }
 
     if (ranked.length === 0) {
       return {
         status: "NOT_OPEN_YET",
+        usedSoftRefresh: softRefresh,
         detail: `Date ${matchedDate.text} open (${candidates.length} slots), no match for selected theatre/${config.showFormat}/${config.preferredTime}`
       };
     }
@@ -1014,10 +1314,10 @@
       if (message.type === "RUN_POLL_STEP") {
         if (stepBusy) return Promise.resolve({ status: "NOT_OPEN_YET", detail: "Step already in progress" });
         stepBusy = true;
-        return runPollStep(message.config, message.citySlug)
+        return runPollStep(message.config, message.citySlug, { softRefresh: Boolean(message.softRefresh) })
           .catch((err) => {
             console.error("[DistrictWatcher] RUN_POLL_STEP error:", err);
-            return { status: "NOT_OPEN_YET", detail: `Page scan error: ${err.message || err}` };
+            return { status: "TRANSIENT_ERROR", reason: `Page scan error: ${err.message || err}` };
           })
           .finally(() => {
             stepBusy = false;
@@ -1030,11 +1330,24 @@
         return completeSeatSelectionAndCheckout(message.config, message.showMeta || {})
           .catch((err) => {
             console.error("[DistrictWatcher] RUN_SEAT_STEP error:", err);
-            return { status: "NOT_OPEN_YET", detail: `Seat step error: ${err.message || err}` };
+            return { status: "TRANSIENT_ERROR", reason: `Seat step error: ${err.message || err}` };
           })
           .finally(() => {
             stepBusy = false;
           });
+      }
+
+      if (message.type === "CHECK_HOLD_STATE") {
+        try {
+          return Promise.resolve(checkCheckoutHoldState(message));
+        } catch (err) {
+          return Promise.resolve({
+            state: "ACTIVE",
+            reason: `Passive hold check error: ${err.message || err}`,
+            url: window.location.href || "",
+            detectedHoldSeconds: null
+          });
+        }
       }
 
       return undefined;
@@ -1043,6 +1356,9 @@
 
   return {
     detectCaptchaOrBlock,
+    detectTransientPageError,
+    extractCheckoutHoldSeconds,
+    checkCheckoutHoldState,
     discoverMovieUrl,
     extractDates,
     extractSessions,

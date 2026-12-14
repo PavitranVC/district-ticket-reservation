@@ -50,7 +50,8 @@
     "max_attempts": null,
     "navigation_timeout_ms": 25000,
     "action_timeout_ms": 8000,
-    "zero_sleep_on_match": true
+    "zero_sleep_on_match": true,
+    "auto_rebook_on_expire": true
   },
   "seat_selection": {
     "excluded_tiers": [
@@ -82,7 +83,7 @@
     "ntfy_server": "https://ntfy.sh",
     "ntfy_topic": "district-palazzo-dune3-chennai-alert",
     "ntfy_token": null,
-    "seat_hold_minutes": 10,
+    "seat_hold_minutes": 8,
     "notify_on_captcha": true,
     "notify_on_start": false
   },

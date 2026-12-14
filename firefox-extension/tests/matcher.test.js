@@ -13,19 +13,42 @@ describe("theatres presets and config normalization", () => {
     assert.equal(theatres.getTheatresByRegion("Chennai + Vellore").length, 15);
   });
 
-  it("normalizes invalid jitter bounds, seatCount, zero window, and ntfyTopic", () => {
+  it("normalizes invalid jitter bounds, seatCount, zero window, hold wait, autoRebookOnExpire, and ntfyTopic", () => {
+    const defaults = theatres.normalizeConfig({});
+    assert.equal(defaults.seatHoldMinutes, 8);
+    assert.equal(defaults.autoRebookOnExpire, true);
+
     const cfg = theatres.normalizeConfig({
       jitterMinSeconds: 90,
       jitterMaxSeconds: 20,
       seatCount: 99,
       timeWindowMinutes: 0,
+      seatHoldMinutes: 0,
+      autoRebookOnExpire: false,
       ntfyTopic: " ///my secret topic!! "
     });
     assert.equal(cfg.jitterMinSeconds, 90);
     assert.equal(cfg.jitterMaxSeconds, 90);
     assert.equal(cfg.seatCount, 6);
     assert.equal(cfg.timeWindowMinutes, 0);
+    assert.equal(cfg.seatHoldMinutes, 1);
+    assert.equal(cfg.autoRebookOnExpire, false);
     assert.equal(cfg.ntfyTopic, "my-secret-topic");
+
+    const cfgUpper = theatres.normalizeConfig({
+      seatHoldMinutes: 120,
+      autoRebookOnExpire: "false"
+    });
+    assert.equal(cfgUpper.seatHoldMinutes, 60);
+    assert.equal(cfgUpper.autoRebookOnExpire, false);
+
+    const cfgUndefinedRebook = theatres.normalizeConfig({
+      seatHoldMinutes: "12",
+      autoRebookOnExpire: undefined
+    });
+    assert.equal(cfgUndefinedRebook.seatHoldMinutes, 12);
+    assert.equal(cfgUndefinedRebook.autoRebookOnExpire, true);
+
     assert.equal(theatres.sanitizeNtfyTopic("   /// !!!   "), "");
     assert.equal(theatres.sanitizeNtfyTopic("/my / topic!!"), "my-topic");
   });

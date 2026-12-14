@@ -28,6 +28,7 @@
       "lib/theatres.js",
       "lib/matcher.js",
       "lib/seat_scorer.js",
+      "lib/hold_hygiene.js",
       "background.js"
     ],
     "persistent": true
@@ -42,6 +43,7 @@
         "lib/theatres.js",
         "lib/matcher.js",
         "lib/seat_scorer.js",
+        "lib/hold_hygiene.js",
         "content.js"
       ],
       "run_at": "document_idle"

@@ -11,6 +11,7 @@
     getCitySlugForRegion
   } = globalThis.DistrictTheatres;
   const matcher = globalThis.DistrictMatcher;
+  const holdHygiene = globalThis.DistrictHoldHygiene;
 
   const els = {
     statusBadge: document.getElementById("statusBadge"),
@@ -33,6 +34,8 @@
     seatCount: document.getElementById("seatCount"),
     jitterMinSeconds: document.getElementById("jitterMinSeconds"),
     jitterMaxSeconds: document.getElementById("jitterMaxSeconds"),
+    seatHoldMinutes: document.getElementById("seatHoldMinutes"),
+    autoRebookOnExpire: document.getElementById("autoRebookOnExpire"),
     ntfyTopic: document.getElementById("ntfyTopic"),
     ntfyServer: document.getElementById("ntfyServer"),
     startBtn: document.getElementById("startBtn"),
@@ -50,6 +53,7 @@
     const rawMax = parseInt(els.jitterMaxSeconds.value, 10);
     const rawWindow = parseInt(els.timeWindowMinutes.value, 10);
     const rawSeats = parseInt(els.seatCount.value, 10);
+    const rawHold = parseInt(els.seatHoldMinutes.value, 10);
 
     return {
       movieNames: els.movieNames.value.trim(),
@@ -65,6 +69,8 @@
       seatCount: Number.isFinite(rawSeats) ? Math.max(1, Math.min(6, rawSeats)) : DEFAULT_CONFIG.seatCount,
       jitterMinSeconds: Number.isFinite(rawMin) ? Math.max(5, rawMin) : DEFAULT_CONFIG.jitterMinSeconds,
       jitterMaxSeconds: Number.isFinite(rawMax) ? Math.max(5, rawMax) : DEFAULT_CONFIG.jitterMaxSeconds,
+      seatHoldMinutes: Number.isFinite(rawHold) ? Math.max(1, Math.min(60, rawHold)) : DEFAULT_CONFIG.seatHoldMinutes,
+      autoRebookOnExpire: Boolean(els.autoRebookOnExpire.checked),
       ntfyTopic: sanitizeNtfyTopic(els.ntfyTopic.value),
       ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
     };
@@ -84,6 +90,8 @@
     els.seatCount.value = String(currentConfig.seatCount);
     els.jitterMinSeconds.value = String(currentConfig.jitterMinSeconds);
     els.jitterMaxSeconds.value = String(currentConfig.jitterMaxSeconds);
+    els.seatHoldMinutes.value = String(currentConfig.seatHoldMinutes);
+    els.autoRebookOnExpire.checked = Boolean(currentConfig.autoRebookOnExpire);
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
     renderTheatreList();
@@ -189,21 +197,27 @@
   function renderState(state) {
     currentState = state || { status: "IDLE", statusText: "Ready" };
     const status = String(currentState.status || "IDLE").toUpperCase();
-    els.statusBadge.textContent = status.replace("_", " ");
+    els.statusBadge.textContent = status.replace(/_/g, " ");
     els.statusBadge.className = `badge badge-${status.toLowerCase()}`;
     els.statusDetail.textContent = currentState.statusText || "Ready";
 
-    const isRunning = status === "WATCHING" || status === "CHECKING";
+    const isRunning = ["WATCHING", "CHECKING", "HOLD_MONITORING", "COOLING_DOWN"].includes(status);
     els.startBtn.disabled = isRunning;
     els.stopBtn.disabled = !isRunning;
     updateCountdown();
   }
 
   function updateCountdown() {
-    if (currentState && currentState.status === "WATCHING" && currentState.nextPollAt) {
+    const status = String((currentState && currentState.status) || "").toUpperCase();
+    if (status === "HOLD_MONITORING" && currentState.holdDeadlineAt) {
+      const remSec = Math.max(0, Math.ceil((currentState.holdDeadlineAt - Date.now()) / 1000));
+      els.countdownText.textContent = `Hold left: ${holdHygiene.formatDurationMMSS(remSec)}`;
+    } else if ((status === "WATCHING" || status === "COOLING_DOWN") && currentState.nextPollAt) {
       const remSec = Math.max(0, Math.ceil((currentState.nextPollAt - Date.now()) / 1000));
-      els.countdownText.textContent = `Next check: ${remSec}s`;
-    } else if (currentState && currentState.pollCount > 0 && currentState.status === "CHECKING") {
+      els.countdownText.textContent = status === "COOLING_DOWN"
+        ? `Rebook in: ${remSec}s`
+        : `Next check: ${remSec}s`;
+    } else if (currentState && currentState.pollCount > 0 && status === "CHECKING") {
       els.countdownText.textContent = `Poll #${currentState.pollCount}`;
     } else {
       els.countdownText.textContent = "";
@@ -252,6 +266,8 @@
       els.seatCount,
       els.jitterMinSeconds,
       els.jitterMaxSeconds,
+      els.seatHoldMinutes,
+      els.autoRebookOnExpire,
       els.ntfyTopic,
       els.ntfyServer
     ];

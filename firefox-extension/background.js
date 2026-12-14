@@ -9,6 +9,7 @@
     rewriteMovieUrlForCity
   } = globalThis.DistrictTheatres;
   const matcher = globalThis.DistrictMatcher;
+  const holdHygiene = globalThis.DistrictHoldHygiene;
 
   let pollTimerId = null;
   let activeCycleToken = 0;
@@ -19,8 +20,13 @@
     tabId: null,
     pollCount: 0,
     nextPollAt: null,
+    holdDeadlineAt: null,
+    lockedMeta: null,
     pendingShowMeta: null,
-    activeConfig: null
+    activeConfig: null,
+    consecutiveErrors: 0,
+    lastSoftEligible: false,
+    lastWasSoftRefresh: false
   };
 
   function formatTimeStamp(date = new Date()) {
@@ -50,7 +56,8 @@
         statusText: runtimeState.statusText,
         tabId: runtimeState.tabId,
         pollCount: runtimeState.pollCount,
-        nextPollAt: runtimeState.nextPollAt
+        nextPollAt: runtimeState.nextPollAt,
+        holdDeadlineAt: runtimeState.holdDeadlineAt
       }
     });
   }
@@ -245,20 +252,42 @@
     }));
   }
 
-  function scheduleNextPoll(config, cycleToken, note) {
+  function isMovieDetailUrl(url) {
+    const raw = String(url || "");
+    return /-MV\d+/i.test(raw) && !/\/seat-layout\//i.test(raw) && !/\/checkout/i.test(raw);
+  }
+
+  function scheduleNextPoll(config, cycleToken, note, { backoffLevel = 0 } = {}) {
     if (cycleToken !== activeCycleToken) return;
     const norm = normalizeConfig(config);
     const minS = norm.jitterMinSeconds;
     const maxS = norm.jitterMaxSeconds;
-    const delayMs = Math.round((minS + Math.random() * (maxS - minS)) * 1000);
+    const jitter = holdHygiene.computeTriangularJitterSeconds(minS, maxS, {
+      pollCount: runtimeState.pollCount
+    });
+    const delaySeconds = backoffLevel > 0
+      ? holdHygiene.computeBackoffDelaySeconds(jitter.seconds, backoffLevel)
+      : jitter.seconds;
+    const delayMs = Math.round(delaySeconds * 1000);
     const nextPollAt = Date.now() + delayMs;
+
+    const pauseTag = jitter.extraPauseSeconds > 0
+      ? ` +${jitter.extraPauseSeconds.toFixed(1)}s human pause`
+      : "";
+    const backoffTag = backoffLevel > 0
+      ? ` | backoff x1.5^${backoffLevel} (cap ${holdHygiene.BACKOFF_MAX_SECONDS}s)`
+      : "";
 
     syncState({
       status: "WATCHING",
       statusText: `${note} — next check in ${Math.round(delayMs / 1000)}s`,
-      nextPollAt
+      nextPollAt,
+      holdDeadlineAt: null
     });
-    appendLog(`${note} Sleeping ${(delayMs / 1000).toFixed(1)}s (jitter ${minS}-${maxS}s).`, "info");
+    appendLog(
+      `${note} Sleeping ${(delayMs / 1000).toFixed(1)}s (triangular jitter ${minS}-${maxS}s${pauseTag}${backoffTag}).`,
+      backoffLevel > 0 ? "warn" : "info"
+    );
 
     clearPollTimer();
     pollTimerId = setTimeout(() => {
@@ -266,6 +295,283 @@
         runPollCycle(cycleToken);
       }
     }, delayMs);
+  }
+
+  function scheduleHoldCheck(config, cycleToken) {
+    if (cycleToken !== activeCycleToken) return;
+    const checkSeconds = holdHygiene.computeHoldCheckIntervalSeconds();
+    const delayMs = Math.round(checkSeconds * 1000);
+    clearPollTimer();
+    pollTimerId = setTimeout(() => {
+      if (cycleToken === activeCycleToken) {
+        runHoldCheck(cycleToken);
+      }
+    }, delayMs);
+  }
+
+  async function handleHoldExpired(config, cycleToken, reason) {
+    if (cycleToken !== activeCycleToken) return;
+    const norm = normalizeConfig(config);
+    const meta = runtimeState.lockedMeta || {};
+    const seatSummary = meta.seatSummary || "Selected";
+    runtimeState.holdDeadlineAt = null;
+    runtimeState.lockedMeta = null;
+
+    if (norm.autoRebookOnExpire) {
+      await appendLog(`Hold expired or payment failed — cooling down before auto-rebook (${reason})`, "warn");
+      await trySendNtfyAndLog(
+        norm,
+        {
+          title: "HOLD EXPIRED — Re-booking...",
+          priority: "urgent",
+          tags: "warning,rotating_light,ticket",
+          clickUrl: norm.directMovieUrl || meta.checkoutUrl || "",
+          body: [
+            `Movie: ${meta.movie || ""}`,
+            `Theatre: ${meta.theatre || ""}`,
+            `Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
+            `Seats: ${seatSummary}`,
+            `Reason: ${reason}`,
+            "Cooling down briefly, then resuming watcher to re-book automatically."
+          ].filter(Boolean).join("\n")
+        },
+        "Sent HOLD EXPIRED — Re-booking alert to ntfy.sh.",
+        "warn",
+        "Failed to send hold expiry ntfy alert"
+      );
+      showDesktopNotification("HOLD EXPIRED — Re-booking...", `${seatSummary} — resuming watcher after cooldown`);
+
+      const cooldownSec = holdHygiene.computeRebookCooldownSeconds();
+      const cooldownMs = Math.round(cooldownSec * 1000);
+      await syncState({
+        status: "COOLING_DOWN",
+        statusText: `Hold expired — cooling down ${Math.round(cooldownSec)}s before auto-rebook`,
+        nextPollAt: Date.now() + cooldownMs,
+        holdDeadlineAt: null
+      });
+      await appendLog(`Auto-rebook cooldown: waiting ${cooldownSec.toFixed(1)}s before resuming polling.`, "info");
+
+      clearPollTimer();
+      pollTimerId = setTimeout(() => {
+        if (cycleToken === activeCycleToken) {
+          runtimeState.lastSoftEligible = false;
+          runtimeState.lastWasSoftRefresh = false;
+          runPollCycle(cycleToken);
+        }
+      }, cooldownMs);
+      return;
+    }
+
+    await syncState({
+      status: "EXPIRED",
+      statusText: "Hold expired or payment failed — stopped (auto-rebook disabled)",
+      nextPollAt: null,
+      holdDeadlineAt: null
+    });
+    await appendLog(`Hold expired or payment failed — stopped cleanly (${reason}).`, "warn");
+    showDesktopNotification("Hold Expired", "Auto-rebook disabled — watcher stopped.");
+  }
+
+  async function runHoldCheck(cycleToken) {
+    if (cycleToken !== activeCycleToken) return;
+    const config = normalizeConfig(runtimeState.activeConfig || DEFAULT_CONFIG);
+    const meta = runtimeState.lockedMeta || {};
+    const tabId = runtimeState.tabId;
+
+    if (tabId === null || tabId === undefined) {
+      await handleHoldExpired(config, cycleToken, "Watcher tab reference lost");
+      return;
+    }
+
+    let tab;
+    try {
+      tab = await browser.tabs.get(tabId);
+    } catch (_) {
+      await handleHoldExpired(config, cycleToken, "Checkout tab was closed");
+      return;
+    }
+    if (cycleToken !== activeCycleToken) return;
+
+    const currentUrl = (tab && tab.url) || "";
+    let holdResult = null;
+
+    if (holdHygiene.isDistrictOrLocalUrl(currentUrl)) {
+      try {
+        holdResult = await browser.tabs.sendMessage(tabId, {
+          type: "CHECK_HOLD_STATE",
+          holdDeadlineAtMs: runtimeState.holdDeadlineAt,
+          initialCheckoutUrl: meta.initialCheckoutUrl || ""
+        });
+      } catch (_) {
+        // Tab may be transitioning between checkout and confirmation; fall back passively to URL + deadline check
+        holdResult = holdHygiene.evaluateCheckoutHoldState({
+          url: currentUrl,
+          bodyText: "",
+          nowMs: Date.now(),
+          holdDeadlineAtMs: runtimeState.holdDeadlineAt,
+          initialCheckoutUrl: meta.initialCheckoutUrl || ""
+        });
+      }
+    } else {
+      holdResult = holdHygiene.evaluateCheckoutHoldState({
+        url: currentUrl,
+        bodyText: "",
+        nowMs: Date.now(),
+        holdDeadlineAtMs: runtimeState.holdDeadlineAt,
+        initialCheckoutUrl: meta.initialCheckoutUrl || ""
+      });
+    }
+
+    if (cycleToken !== activeCycleToken) return;
+
+    if (holdResult && holdResult.state === "CAPTCHA") {
+      clearPollTimer();
+      runtimeState.holdDeadlineAt = null;
+      await syncState({
+        status: "CAPTCHA_PAUSED",
+        statusText: `CAPTCHA detected: ${holdResult.reason}`,
+        nextPollAt: null,
+        holdDeadlineAt: null
+      });
+      await appendLog(`CAPTCHA / Verification pause during hold: ${holdResult.reason}.`, "warn");
+      await focusTab(tabId);
+      await trySendNtfyAndLog(
+        config,
+        {
+          title: "CAPTCHA / Verification needed (Extension)",
+          priority: "urgent",
+          tags: "warning,shield,lock",
+          clickUrl: holdResult.url || currentUrl,
+          body: `CAPTCHA detected while holding seat(s): ${holdResult.reason}. Solve manually in Firefox.`
+        },
+        "Sent urgent CAPTCHA alert to ntfy.sh.",
+        "warn",
+        "Failed to send CAPTCHA ntfy alert"
+      );
+      showDesktopNotification("CAPTCHA Detected", `${holdResult.reason} — solve in Firefox`);
+      return;
+    }
+
+    if (holdResult && holdResult.state === "BOOKED") {
+      clearPollTimer();
+      const seatSummary = meta.seatSummary || "Selected";
+      runtimeState.holdDeadlineAt = null;
+      runtimeState.lockedMeta = null;
+      await syncState({
+        status: "BOOKED",
+        statusText: `BOOKED: ${seatSummary} @ ${meta.showtime || ""}`,
+        nextPollAt: null,
+        holdDeadlineAt: null
+      });
+      await appendLog(
+        `BOOKING CONFIRMED! ${meta.movie || ""} | ${meta.theatre || ""} | ${meta.showtime || ""} | Seats: ${seatSummary}`,
+        "success"
+      );
+      await trySendNtfyAndLog(
+        config,
+        {
+          title: `BOOKING CONFIRMED: ${meta.movie || "Ticket"} (${seatSummary})`,
+          priority: "high",
+          tags: "white_check_mark,ticket,cinema",
+          clickUrl: holdResult.url || currentUrl,
+          body: [
+            `Movie: ${meta.movie || ""}` + (meta.format ? ` (${meta.format})` : ""),
+            `Theatre: ${meta.theatre || ""}`,
+            `Date/Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
+            `Seats: ${seatSummary}` + (meta.tierLabel ? ` [${meta.tierLabel}]` : ""),
+            "Payment confirmed on District.in — watcher stopped."
+          ].filter(Boolean).join("\n")
+        },
+        "Sent BOOKING CONFIRMED notification to ntfy.sh!",
+        "success",
+        "Booking confirmed, but ntfy push failed"
+      );
+      showDesktopNotification("BOOKING CONFIRMED!", `${seatSummary} — ${meta.theatre || ""}`);
+      return;
+    }
+
+    if (holdResult && holdResult.state === "EXPIRED") {
+      await handleHoldExpired(config, cycleToken, holdResult.reason || "Hold expired");
+      return;
+    }
+
+    const remSec = runtimeState.holdDeadlineAt
+      ? Math.max(0, Math.ceil((runtimeState.holdDeadlineAt - Date.now()) / 1000))
+      : 0;
+    const seatSummary = meta.seatSummary || "Selected";
+    const extNote = holdResult && holdResult.state === "EXTERNAL_PAYMENT" ? " (payment gateway)" : "";
+    await syncState({
+      status: "HOLD_MONITORING",
+      statusText: `HOLDING: ${seatSummary} — ${holdHygiene.formatDurationMMSS(remSec)} left${extNote}`,
+      nextPollAt: null
+    });
+    scheduleHoldCheck(config, cycleToken);
+  }
+
+  async function enterHoldMonitoring(res, config, tabId, cycleToken) {
+    clearPollTimer();
+    runtimeState.pendingShowMeta = null;
+    runtimeState.consecutiveErrors = 0;
+    runtimeState.lastSoftEligible = false;
+    runtimeState.lastWasSoftRefresh = false;
+
+    const norm = normalizeConfig(config);
+    const deadlineInfo = holdHygiene.computeHoldDeadlineSeconds(res.detectedHoldSeconds, norm.seatHoldMinutes);
+    const holdDeadlineAt = Date.now() + deadlineInfo.totalSeconds * 1000;
+    const seatSummary = res.seatLabel || (Array.isArray(res.seats) ? res.seats.join(", ") : "Selected");
+    const approxHoldMins = Math.max(1, Math.round(deadlineInfo.totalSeconds / 60));
+
+    runtimeState.holdDeadlineAt = holdDeadlineAt;
+    runtimeState.lockedMeta = {
+      movie: res.movie || "",
+      theatre: res.theatre || "",
+      dateLabel: res.dateLabel || "",
+      showtime: res.showtime || "",
+      format: res.format || norm.showFormat,
+      seatSummary,
+      tierLabel: res.tierLabel || "STANDARD",
+      checkoutUrl: res.checkoutUrl || "",
+      initialCheckoutUrl: res.checkoutUrl || ""
+    };
+
+    const timerSourceMsg = deadlineInfo.usedFallback
+      ? `Hold timer fallback: ${norm.seatHoldMinutes}m + 15s buffer (${deadlineInfo.totalSeconds}s)`
+      : `Live hold timer detected: ${holdHygiene.formatDurationMMSS(deadlineInfo.detectedSeconds)} + 15s buffer (${deadlineInfo.totalSeconds}s)`;
+
+    await syncState({
+      status: "HOLD_MONITORING",
+      statusText: `HOLDING: ${seatSummary} @ ${res.showtime || ""} — ${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)} left`,
+      nextPollAt: null,
+      holdDeadlineAt
+    });
+    await appendLog(
+      `SEAT LOCKED AT CHECKOUT! ${res.movie || ""} | ${res.theatre || ""} | ${res.showtime || ""} | Seats: ${seatSummary} [${res.tierLabel || "STANDARD"}] | ${timerSourceMsg}`,
+      "success"
+    );
+    await focusTab(tabId);
+    await trySendNtfyAndLog(
+      norm,
+      {
+        title: `SEAT LOCKED: ${res.movie || "Ticket"} (${seatSummary})`,
+        priority: "urgent",
+        tags: "rotating_light,ticket,cinema",
+        clickUrl: res.checkoutUrl || "",
+        body: [
+          `Movie: ${res.movie || ""}` + (res.format ? ` (${res.format})` : ""),
+          `Theatre: ${res.theatre || ""}`,
+          `Date/Showtime: ${res.dateLabel || ""} ${res.showtime || ""}`.trim(),
+          `Seats: ${seatSummary}` + (res.tierLabel ? ` [${res.tierLabel}]` : ""),
+          `HOLD TIMER: Complete payment within ~${approxHoldMins} min (${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)}) before hold expires!`,
+          res.checkoutUrl ? `Checkout URL: ${res.checkoutUrl}` : ""
+        ].filter(Boolean).join("\n")
+      },
+      "Urgent SEAT LOCKED alert sent to ntfy.sh!",
+      "success",
+      "Seat locked, but ntfy push failed"
+    );
+    showDesktopNotification("SEAT LOCKED AT CHECKOUT!", `${seatSummary} — ${res.theatre || ""} (${res.showtime || ""})`);
+
+    scheduleHoldCheck(norm, cycleToken);
   }
 
   async function handleContentResult(res, config, tabId, cycleToken, citySlug, depth = 0) {
@@ -316,10 +622,14 @@
     if (res.status === "CAPTCHA") {
       clearPollTimer();
       runtimeState.pendingShowMeta = null;
+      runtimeState.consecutiveErrors = 0;
+      runtimeState.lastSoftEligible = false;
+      runtimeState.lastWasSoftRefresh = false;
       await syncState({
         status: "CAPTCHA_PAUSED",
         statusText: `CAPTCHA detected: ${res.reason}`,
-        nextPollAt: null
+        nextPollAt: null,
+        holdDeadlineAt: null
       });
       await appendLog(`CAPTCHA / Verification pause: ${res.reason}. Solve manually in Firefox then click Start Watcher.`, "warn");
       await focusTab(tabId);
@@ -348,10 +658,14 @@
     if (res.status === "LOGIN_REQUIRED") {
       clearPollTimer();
       runtimeState.pendingShowMeta = null;
+      runtimeState.consecutiveErrors = 0;
+      runtimeState.lastSoftEligible = false;
+      runtimeState.lastWasSoftRefresh = false;
       await syncState({
         status: "LOGIN_REQUIRED",
         statusText: "District requested OTP login at Proceed — sign in and restart",
-        nextPollAt: null
+        nextPollAt: null,
+        holdDeadlineAt: null
       });
       await appendLog("District requested login at checkout. Log in on district.in in Firefox and restart watcher.", "warn");
       await focusTab(tabId);
@@ -373,53 +687,67 @@
     }
 
     if (res.status === "SEAT_LOCKED") {
-      clearPollTimer();
-      runtimeState.pendingShowMeta = null;
-      const seatSummary = res.seatLabel || (Array.isArray(res.seats) ? res.seats.join(", ") : "Selected");
-      await syncState({
-        status: "LOCKED",
-        statusText: `LOCKED: ${seatSummary} @ ${res.showtime || ""}`,
-        nextPollAt: null
-      });
-      await appendLog(
-        `SEAT LOCKED AT CHECKOUT! ${res.movie || ""} | ${res.theatre || ""} | ${res.showtime || ""} | Seats: ${seatSummary} [${res.tierLabel || "STANDARD"}]`,
-        "success"
-      );
-      await focusTab(tabId);
-      await trySendNtfyAndLog(
-        config,
-        {
-          title: `SEAT LOCKED: ${res.movie || "Ticket"} (${seatSummary})`,
-          priority: "urgent",
-          tags: "rotating_light,ticket,cinema",
-          clickUrl: res.checkoutUrl || "",
-          body: [
-            `Movie: ${res.movie || ""}` + (res.format ? ` (${res.format})` : ""),
-            `Theatre: ${res.theatre || ""}`,
-            `Date/Showtime: ${res.dateLabel || ""} ${res.showtime || ""}`.trim(),
-            `Seats: ${seatSummary}` + (res.tierLabel ? ` [${res.tierLabel}]` : ""),
-            "HOLD TIMER: Complete payment before seat hold expires!",
-            res.checkoutUrl ? `Checkout URL: ${res.checkoutUrl}` : ""
-          ].filter(Boolean).join("\n")
-        },
-        "Urgent SEAT LOCKED alert sent to ntfy.sh!",
-        "success",
-        "Seat locked, but ntfy push failed"
-      );
-      showDesktopNotification("SEAT LOCKED AT CHECKOUT!", `${seatSummary} — ${res.theatre || ""} (${res.showtime || ""})`);
+      await enterHoldMonitoring(res, config, tabId, cycleToken);
       return { done: true };
     }
 
-    if (res.status === "NO_ACCEPTABLE_SEATS") {
-      return { done: false, note: res.detail || "Show open, no acceptable adjacent seats" };
+    if (res.status === "TRANSIENT_ERROR") {
+      return {
+        done: false,
+        isTransientError: true,
+        usedSoftRefresh: false,
+        note: res.reason || "Transient page error"
+      };
     }
 
-    return { done: false, note: res.detail || "Show not open yet" };
+    if (res.status === "NO_ACCEPTABLE_SEATS") {
+      return {
+        done: false,
+        usedSoftRefresh: Boolean(res.usedSoftRefresh),
+        note: res.detail || "Show open, no acceptable adjacent seats"
+      };
+    }
+
+    return {
+      done: false,
+      usedSoftRefresh: Boolean(res.usedSoftRefresh),
+      note: res.detail || "Show not open yet"
+    };
   }
 
-  async function pollSingleTarget(config, target, cycleToken) {
+  async function pollSingleTarget(config, target, cycleToken, { softRefresh = false } = {}) {
     if (cycleToken !== activeCycleToken) return { done: true };
     const { citySlug, url } = target;
+
+    let didSoftRefresh = false;
+    let tabId = null;
+
+    if (softRefresh && runtimeState.tabId !== null) {
+      try {
+        const existing = await browser.tabs.get(runtimeState.tabId);
+        if (existing && existing.id !== undefined && isMovieDetailUrl(existing.url)) {
+          tabId = existing.id;
+          didSoftRefresh = true;
+          await syncState({
+            status: "CHECKING",
+            statusText: `Soft-checking District (${citySlug} date-tab re-click)...`,
+            nextPollAt: null
+          });
+          const softRes = await sendTabMessageWithRetry(
+            tabId,
+            { type: "RUN_POLL_STEP", config, citySlug, softRefresh: true },
+            4,
+            () => cycleToken !== activeCycleToken || Boolean(runtimeState.pendingShowMeta)
+          );
+          if (softRes && softRes.status !== "SOFT_REFRESH_UNAVAILABLE") {
+            return await handleContentResult(softRes, config, tabId, cycleToken, citySlug, 0);
+          }
+          didSoftRefresh = false;
+        }
+      } catch (_) {
+        didSoftRefresh = false;
+      }
+    }
 
     await syncState({
       status: "CHECKING",
@@ -427,7 +755,7 @@
       nextPollAt: null
     });
 
-    const tabId = await ensureWatcherTab(url);
+    tabId = await ensureWatcherTab(url);
     if (cycleToken !== activeCycleToken) return { done: true };
     await waitForTabComplete(tabId, 25000);
     if (cycleToken !== activeCycleToken) return { done: true };
@@ -435,7 +763,7 @@
     try {
       const res = await sendTabMessageWithRetry(
         tabId,
-        { type: "RUN_POLL_STEP", config, citySlug },
+        { type: "RUN_POLL_STEP", config, citySlug, softRefresh: didSoftRefresh },
         8,
         () => cycleToken !== activeCycleToken || Boolean(runtimeState.pendingShowMeta)
       );
@@ -469,22 +797,65 @@
     runtimeState.pollCount += 1;
     const targets = resolveInitialTargets(config);
 
+    const useSoftThisCycle =
+      targets.length === 1 &&
+      runtimeState.lastSoftEligible &&
+      !runtimeState.lastWasSoftRefresh &&
+      runtimeState.consecutiveErrors === 0;
+
     try {
       let lastNote = "Show not open yet";
+      let anyTransientError = false;
+      let usedSoftThisCycle = false;
+
       for (const target of targets) {
-        const outcome = await pollSingleTarget(config, target, cycleToken);
+        const outcome = await pollSingleTarget(config, target, cycleToken, {
+          softRefresh: useSoftThisCycle
+        });
         if (outcome.done || cycleToken !== activeCycleToken) {
           return;
         }
+        if (outcome.isTransientError) {
+          anyTransientError = true;
+        }
+        if (outcome.usedSoftRefresh) {
+          usedSoftThisCycle = true;
+        }
         lastNote = targets.length > 1 ? `[${target.citySlug}] ${outcome.note}` : outcome.note;
       }
+
+      if (anyTransientError) {
+        runtimeState.consecutiveErrors += 1;
+        runtimeState.lastSoftEligible = false;
+        runtimeState.lastWasSoftRefresh = false;
+        scheduleNextPoll(config, cycleToken, lastNote, { backoffLevel: runtimeState.consecutiveErrors });
+        return;
+      }
+
+      runtimeState.consecutiveErrors = 0;
+      let tabStillOnMoviePage = false;
+      if (targets.length === 1 && runtimeState.tabId !== null) {
+        try {
+          const tab = await browser.tabs.get(runtimeState.tabId);
+          tabStillOnMoviePage = Boolean(tab && isMovieDetailUrl(tab.url));
+        } catch (_) {
+          tabStillOnMoviePage = false;
+        }
+      }
+      runtimeState.lastSoftEligible = tabStillOnMoviePage;
+      runtimeState.lastWasSoftRefresh = usedSoftThisCycle;
       scheduleNextPoll(config, cycleToken, lastNote);
     } catch (err) {
       if (cycleToken !== activeCycleToken) return;
       runtimeState.pendingShowMeta = null;
+      runtimeState.consecutiveErrors += 1;
+      runtimeState.lastSoftEligible = false;
+      runtimeState.lastWasSoftRefresh = false;
       const msg = err && err.message ? err.message : String(err);
       await appendLog(`Poll #${runtimeState.pollCount} error: ${msg}`, "error");
-      scheduleNextPoll(config, cycleToken, `Recovering from error (${msg})`);
+      scheduleNextPoll(config, cycleToken, `Recovering from error (${msg})`, {
+        backoffLevel: runtimeState.consecutiveErrors
+      });
     }
   }
 
@@ -505,10 +876,15 @@
         runtimeState.activeConfig = cfg;
         runtimeState.pollCount = 0;
         runtimeState.pendingShowMeta = null;
+        runtimeState.holdDeadlineAt = null;
+        runtimeState.lockedMeta = null;
+        runtimeState.consecutiveErrors = 0;
+        runtimeState.lastSoftEligible = false;
+        runtimeState.lastWasSoftRefresh = false;
 
         await browser.storage.local.set({ watcherConfig: cfg });
         await appendLog(
-          `Watcher started: "${cfg.movieNames}" | ${cfg.region} | Date ${cfg.targetDate} ${cfg.targetMonthHint || ""} | ${cfg.preferredTime} (±${cfg.timeWindowMinutes}m) | ${cfg.showFormat} | ${cfg.seatCount} seat(s)`,
+          `Watcher started: "${cfg.movieNames}" | ${cfg.region} | Date ${cfg.targetDate} ${cfg.targetMonthHint || ""} | ${cfg.preferredTime} (±${cfg.timeWindowMinutes}m) | ${cfg.showFormat} | ${cfg.seatCount} seat(s) | Hold ${cfg.seatHoldMinutes}m (auto-rebook=${cfg.autoRebookOnExpire})`,
           "success"
         );
         runPollCycle(cycleToken);
@@ -521,10 +897,16 @@
         clearPollTimer();
         activeCycleToken += 1;
         runtimeState.pendingShowMeta = null;
+        runtimeState.holdDeadlineAt = null;
+        runtimeState.lockedMeta = null;
+        runtimeState.consecutiveErrors = 0;
+        runtimeState.lastSoftEligible = false;
+        runtimeState.lastWasSoftRefresh = false;
         await syncState({
           status: "IDLE",
           statusText: "Stopped by user",
-          nextPollAt: null
+          nextPollAt: null,
+          holdDeadlineAt: null
         });
         await appendLog("Watcher stopped by user.", "warn");
         return { ok: true };
@@ -566,6 +948,7 @@
     statusText: "Ready — configure target and start watcher",
     tabId: null,
     pollCount: 0,
-    nextPollAt: null
+    nextPollAt: null,
+    holdDeadlineAt: null
   });
 }());

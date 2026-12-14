@@ -148,6 +148,8 @@
     excludedTiers: ["Box", "VIP", "Recliner"],
     jitterMinSeconds: 45,
     jitterMaxSeconds: 60,
+    seatHoldMinutes: 8,
+    autoRebookOnExpire: true,
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert"
   };
@@ -198,6 +200,19 @@
       : DEFAULT_CONFIG.excludedTiers.slice();
     merged.jitterMinSeconds = jitterMin;
     merged.jitterMaxSeconds = jitterMax;
+    merged.seatHoldMinutes = parseBoundedInt(merged.seatHoldMinutes, DEFAULT_CONFIG.seatHoldMinutes, 1, 60);
+
+    const hasAutoRebook = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "autoRebookOnExpire");
+    const rawAutoRebook = hasAutoRebook ? rawConfig.autoRebookOnExpire : DEFAULT_CONFIG.autoRebookOnExpire;
+    if (typeof rawAutoRebook === "string") {
+      const cleanedFlag = rawAutoRebook.trim().toLowerCase();
+      merged.autoRebookOnExpire = !["false", "0", "no", "off"].includes(cleanedFlag);
+    } else if (rawAutoRebook === undefined || rawAutoRebook === null) {
+      merged.autoRebookOnExpire = DEFAULT_CONFIG.autoRebookOnExpire;
+    } else {
+      merged.autoRebookOnExpire = Boolean(rawAutoRebook);
+    }
+
     merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
     return merged;

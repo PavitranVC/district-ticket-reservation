@@ -10,6 +10,7 @@ import random
 import re
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from playwright.async_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
@@ -22,7 +23,13 @@ from src.matcher import (
     match_format,
     match_movie_title,
 )
-from src.notifier import build_captcha_payload, build_seat_locked_payload, send_ntfy
+from src.notifier import (
+    build_booking_confirmed_payload,
+    build_captcha_payload,
+    build_hold_expired_payload,
+    build_seat_locked_payload,
+    send_ntfy,
+)
 from src.seat_scorer import (
     SINGLE_PASS_SEAT_EXTRACT_JS,
     RawSeat,
@@ -33,6 +40,276 @@ from src.seat_scorer import (
 
 
 logger = logging.getLogger("ticket_bot.engine")
+
+
+HOLD_DEADLINE_BUFFER_SECONDS = 15
+MIN_DETECTED_HOLD_SECONDS = 60
+MAX_DETECTED_HOLD_SECONDS = 1200
+HOLD_CHECK_MIN_SECONDS = 10.0
+HOLD_CHECK_MAX_SECONDS = 15.0
+REBOOK_COOLDOWN_MIN_SECONDS = 18.0
+REBOOK_COOLDOWN_MAX_SECONDS = 35.0
+BACKOFF_FACTOR = 1.5
+BACKOFF_MAX_SECONDS = 300.0
+EXTRA_PAUSE_CHANCE = 0.15
+EXTRA_PAUSE_MIN_SECONDS = 12.0
+EXTRA_PAUSE_MAX_SECONDS = 28.0
+
+_TIMER_KEYWORD_RE = re.compile(
+    r"\b(time|timer|mins?|minutes?|secs?|seconds?|hold|expire[sd]?|expiring|left|complete|remaining|countdown)\b",
+    re.IGNORECASE,
+)
+_MMSS_CANDIDATE_RE = re.compile(r"(?<![\d:])(\d{1,2}):([0-5]\d)(?![\d:])")
+_CLOCK_OR_DURATION_SUFFIX_RE = re.compile(r"^\s*(?:am|pm|hrs?|hours?)\b", re.IGNORECASE)
+
+_CONFIRMED_URL_RE = re.compile(r"(?:confirmation|booking-confirmed|order-summary|ticket-booked)", re.IGNORECASE)
+_STRONG_CONFIRMED_URL_RE = re.compile(r"(?:confirmation|booking-confirmed|ticket-booked)", re.IGNORECASE)
+_CONFIRMED_DOM_RE = re.compile(r"\b(booking\s+confirmed|tickets?\s+booked|your\s+tickets)\b", re.IGNORECASE)
+_PREPAYMENT_CHECKOUT_UI_RE = re.compile(
+    r"\b(time\s+left|complete\s+(?:your\s+)?booking|payment\s+options|pay\s*₹)\b",
+    re.IGNORECASE,
+)
+_EXPIRY_OR_FAILURE_DOM_RE = re.compile(
+    r"\b(session\s+expired|time\s+expired|timed\s+out|seats?\s+released|payment\s+failed|booking\s+failed)\b",
+    re.IGNORECASE,
+)
+_REVERTED_URL_RE = re.compile(r"/seat-layout/|/movies/[^?#]*-MV", re.IGNORECASE)
+
+
+class _TransientPollError(Exception):
+    """Recoverable transient/network/rate-limit/hydration failure during a poll."""
+
+
+def _rand_float(rng: Any) -> float:
+    if callable(rng):
+        return float(rng())
+    return float(rng.random())
+
+
+def parse_hold_countdown_seconds(text: str) -> int | None:
+    """Extract a valid checkout hold MM:SS countdown (60s..1200s) near timer keywords."""
+    raw = str(text or "")
+    if not raw:
+        return None
+
+    best_seconds: int | None = None
+    best_distance: float = float("inf")
+
+    for match in _MMSS_CANDIDATE_RE.finditer(raw):
+        full_end = match.end()
+        suffix = raw[full_end : full_end + 12]
+        if _CLOCK_OR_DURATION_SUFFIX_RE.match(suffix):
+            continue
+
+        minutes = int(match.group(1))
+        seconds = int(match.group(2))
+        total_seconds = minutes * 60 + seconds
+        if not (MIN_DETECTED_HOLD_SECONDS <= total_seconds <= MAX_DETECTED_HOLD_SECONDS):
+            continue
+
+        win_start = max(0, match.start() - 80)
+        win_end = min(len(raw), full_end + 80)
+        window_text = raw[win_start:win_end]
+        rel_start = match.start() - win_start
+        rel_end = full_end - win_start
+
+        min_dist = float("inf")
+        for kw_match in _TIMER_KEYWORD_RE.finditer(window_text):
+            kw_start, kw_end = kw_match.start(), kw_match.end()
+            if kw_end <= rel_start:
+                dist = rel_start - kw_end
+            elif kw_start >= rel_end:
+                dist = kw_start - rel_end
+            else:
+                dist = 0
+            if dist < min_dist:
+                min_dist = dist
+
+        if min_dist < best_distance:
+            best_distance = min_dist
+            best_seconds = total_seconds
+
+    return best_seconds if best_distance < float("inf") else None
+
+
+def compute_hold_deadline_seconds(detected_seconds: int | None, seat_hold_minutes: int = 8) -> tuple[int, bool]:
+    """Return ``(total_hold_seconds, used_fallback)`` with a +15s buffer."""
+    if detected_seconds is not None and MIN_DETECTED_HOLD_SECONDS <= detected_seconds <= MAX_DETECTED_HOLD_SECONDS:
+        return int(detected_seconds) + HOLD_DEADLINE_BUFFER_SECONDS, False
+    safe_minutes = max(1, min(60, int(seat_hold_minutes)))
+    return safe_minutes * 60 + HOLD_DEADLINE_BUFFER_SECONDS, True
+
+
+def is_district_or_local_url(url: str) -> bool:
+    """Return True for District.in URLs, relative paths, or synthetic about:blank pages."""
+    raw = str(url or "").strip()
+    if not raw or raw == "about:blank":
+        return True
+    parsed = urlparse(raw)
+    if not parsed.scheme:
+        return True
+    host = (parsed.hostname or "").lower()
+    return host == "district.in" or host.endswith(".district.in")
+
+
+def is_movie_detail_url(url: str) -> bool:
+    """Return True when ``url`` points to a movie showtimes page (not seat-layout/checkout)."""
+    raw = str(url or "")
+    return bool(re.search(r"-MV\d+", raw, re.IGNORECASE)) and "/seat-layout/" not in raw.lower() and "/checkout" not in raw.lower()
+
+
+def evaluate_checkout_hold_state(
+    *,
+    url: str = "",
+    body_text: str = "",
+    now_monotonic: float = 0.0,
+    hold_deadline_monotonic: float | None = None,
+    initial_checkout_url: str = "",
+) -> tuple[str, str]:
+    """Classify passive hold monitoring state as BOOKED, EXPIRED, EXTERNAL_PAYMENT, or ACTIVE."""
+    clean_url = str(url or "").strip()
+    text = str(body_text or "")
+    on_district = is_district_or_local_url(clean_url)
+
+    if on_district:
+        exp_match = _EXPIRY_OR_FAILURE_DOM_RE.search(text)
+        if exp_match:
+            return "EXPIRED", f"Checkout expiry/failure detected: {exp_match.group(0)!r}"
+
+        dom_booked = _CONFIRMED_DOM_RE.search(text)
+        if dom_booked:
+            return "BOOKED", f"Booking confirmation detected: {dom_booked.group(0)!r}"
+
+    if _CONFIRMED_URL_RE.search(clean_url):
+        is_order_summary_only = bool(re.search(r"order-summary", clean_url, re.IGNORECASE)) and not bool(
+            _STRONG_CONFIRMED_URL_RE.search(clean_url)
+        )
+        if not (is_order_summary_only and _PREPAYMENT_CHECKOUT_UI_RE.search(text)):
+            return "BOOKED", f"Booking confirmation URL detected: {clean_url}"
+
+    if not on_district:
+        if hold_deadline_monotonic is not None and now_monotonic >= hold_deadline_monotonic:
+            return "EXPIRED", "Hold deadline expired while on external payment page"
+        return "EXTERNAL_PAYMENT", "User on external payment gateway"
+
+    if _REVERTED_URL_RE.search(clean_url):
+        same_as_initial_checkout = bool(
+            initial_checkout_url
+            and clean_url == str(initial_checkout_url).strip()
+            and _PREPAYMENT_CHECKOUT_UI_RE.search(text)
+        )
+        if not same_as_initial_checkout:
+            return "EXPIRED", f"Navigated back to booking page without confirmation ({clean_url})"
+
+    if hold_deadline_monotonic is not None and now_monotonic >= hold_deadline_monotonic:
+        return "EXPIRED", "Seat hold timer deadline expired"
+
+    return "ACTIVE", "Seat hold active at checkout"
+
+
+def compute_triangular_jitter_seconds(
+    min_seconds: float,
+    max_seconds: float,
+    *,
+    poll_count: int = 0,
+    rng: Any = random,
+) -> float:
+    """Sample human-like triangular jitter in [min, max] plus 15% extra 12-28s pause."""
+    min_s = max(1.0, float(min_seconds))
+    max_s = max(min_s, float(max_seconds))
+    tri = (_rand_float(rng) + _rand_float(rng)) / 2.0
+    base = min_s + tri * (max_s - min_s)
+
+    extra_pause = 0.0
+    if _rand_float(rng) < EXTRA_PAUSE_CHANCE:
+        extra_pause = EXTRA_PAUSE_MIN_SECONDS + _rand_float(rng) * (EXTRA_PAUSE_MAX_SECONDS - EXTRA_PAUSE_MIN_SECONDS)
+
+    periodic_variance = 0.0
+    if poll_count > 0 and poll_count % 4 == 0:
+        periodic_variance = (_rand_float(rng) - 0.5) * 3.0
+
+    return max(min_s, min(max_s + EXTRA_PAUSE_MAX_SECONDS, base + extra_pause + periodic_variance))
+
+
+def compute_backoff_delay_seconds(
+    base_seconds: float,
+    consecutive_failures: int,
+    *,
+    factor: float = BACKOFF_FACTOR,
+    cap_seconds: float = BACKOFF_MAX_SECONDS,
+) -> float:
+    """Apply 1.5x exponential backoff per consecutive failure, capped at 300s."""
+    safe_base = max(1.0, float(base_seconds))
+    failures = max(0, int(consecutive_failures))
+    if failures <= 0:
+        return safe_base
+    return min(cap_seconds, safe_base * (factor ** failures))
+
+
+def compute_hold_check_interval_seconds(*, rng: Any = random) -> float:
+    """Return passive hold-monitoring sleep interval in [10, 15] seconds."""
+    tri = (_rand_float(rng) + _rand_float(rng)) / 2.0
+    return HOLD_CHECK_MIN_SECONDS + tri * (HOLD_CHECK_MAX_SECONDS - HOLD_CHECK_MIN_SECONDS)
+
+
+def compute_rebook_cooldown_seconds(*, rng: Any = random) -> float:
+    """Return human cooldown duration in [18, 35] seconds before auto-rebooking."""
+    tri = (_rand_float(rng) + _rand_float(rng)) / 2.0
+    return REBOOK_COOLDOWN_MIN_SECONDS + tri * (REBOOK_COOLDOWN_MAX_SECONDS - REBOOK_COOLDOWN_MIN_SECONDS)
+
+
+def format_duration_mmss(total_seconds: float) -> str:
+    """Format seconds as MM:SS for status logs."""
+    secs = max(0, int(-(-total_seconds // 1)))
+    mm, ss = divmod(secs, 60)
+    return f"{mm:02d}:{ss:02d}"
+
+
+_EXTRACT_HOLD_CANDIDATES_JS = r"""
+() => {
+  const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
+  };
+  const items = [];
+  for (const el of document.querySelectorAll('div, span, p, time, strong, b, small, label, h1, h2, h3, h4')) {
+    if (!isVisible(el)) continue;
+    const txt = cleanSpace(el.innerText || el.textContent);
+    if (txt && txt.length <= 200) {
+      items.push(txt);
+    }
+  }
+  items.sort((a, b) => a.length - b.length);
+  const bodyTxt = cleanSpace(document.body?.innerText || document.body?.textContent || '');
+  if (bodyTxt) items.push(bodyTxt);
+  return items;
+}
+"""
+
+
+_PROBE_TRANSIENT_PAGE_JS = r"""
+() => {
+  const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const title = cleanSpace(document.title || '').toLowerCase();
+  const bodyText = cleanSpace(document.body?.innerText || document.body?.textContent || '').toLowerCase();
+  const combined = `${title} ${bodyText}`.trim();
+  const rateLimit = /\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined);
+  const hasContent = Boolean(document.querySelector(
+    'a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [data-date], ' +
+    'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i], a[href*="-MV"], h1, h2, button, a'
+  ));
+  return {
+    rate_limit: rateLimit,
+    empty_hydration: !hasContent && bodyText.length < 30,
+  };
+}
+"""
 
 
 _CAPTCHA_DETECT_JS = r"""
@@ -381,6 +658,120 @@ async def _save_screenshot(page: Page, cfg: BotConfig, tag: str) -> str | None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to capture screenshot %s: %s", path, exc)
         return None
+
+
+async def extract_checkout_hold_seconds(page: Page) -> int | None:
+    """Scan checkout DOM for a visible MM:SS hold countdown (60s..1200s)."""
+    try:
+        candidates = await page.evaluate(_EXTRACT_HOLD_CANDIDATES_JS)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Checkout hold countdown scan failed: %s", exc)
+        return None
+
+    if isinstance(candidates, int):
+        return candidates if MIN_DETECTED_HOLD_SECONDS <= candidates <= MAX_DETECTED_HOLD_SECONDS else None
+    if isinstance(candidates, str):
+        return parse_hold_countdown_seconds(candidates)
+    if not isinstance(candidates, list):
+        return None
+
+    for snippet in candidates:
+        secs = parse_hold_countdown_seconds(str(snippet))
+        if secs is not None:
+            return secs
+    return None
+
+
+async def _soft_refresh_movie_page(page: Page, cfg: BotConfig) -> bool:
+    """Attempt an in-page date-tab re-click instead of full page.goto reload."""
+    if not is_movie_detail_url(page.url or ""):
+        return False
+    try:
+        date_pills: list[dict[str, Any]] = await page.evaluate(_EXTRACT_DATES_JS)
+    except Exception:  # noqa: BLE001
+        return False
+
+    if not date_pills:
+        return False
+
+    matched: dict[str, Any] | None = None
+    for pill in date_pills:
+        if match_date_label(pill["text"], cfg.target.target_date, cfg.target.target_month_hint) or (
+            pill["href"] and match_date_label(pill["href"], cfg.target.target_date, cfg.target.target_month_hint)
+        ):
+            matched = pill
+            break
+
+    if matched is not None and not matched["is_active"] and "fromdate=" in (matched.get("href") or ""):
+        return False
+
+    target_pill = matched or next((p for p in date_pills if p.get("is_active")), date_pills[-1])
+    try:
+        await page.locator(f'[data-bot-date-idx="{target_pill["dom_idx"]}"]').first.click()
+        await page.wait_for_timeout(350)
+        try:
+            await page.wait_for_selector(
+                'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]',
+                timeout=3500,
+            )
+        except PlaywrightTimeoutError:
+            pass
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Soft date-tab re-click fallback to full load: %s", exc)
+        return False
+
+
+async def _monitor_checkout_hold(
+    page: Page,
+    cfg: BotConfig,
+    *,
+    initial_checkout_url: str,
+    hold_deadline_seconds: int,
+    meta: dict[str, str],
+) -> tuple[str, str, str]:
+    """Passively monitor checkout for booking confirmation or hold expiry/failure (NO page reloads)."""
+    deadline_mono = time.monotonic() + max(1, int(hold_deadline_seconds))
+    logger.info(
+        "[HOLD_MONITORING] Monitoring %s (%s) — %s hold window (passive checks every 10-15s, no reloads).",
+        meta.get("seat_label", ""),
+        meta.get("showtime", ""),
+        format_duration_mmss(hold_deadline_seconds),
+    )
+
+    while True:
+        rem = deadline_mono - time.monotonic()
+        if rem <= 0:
+            return "EXPIRED", "Seat hold timer deadline expired", page.url
+
+        await asyncio.sleep(min(rem, compute_hold_check_interval_seconds()))
+        current_url = page.url or ""
+        body_text = ""
+
+        if is_district_or_local_url(current_url):
+            await _handle_captcha_if_present(page, cfg)
+            try:
+                body_text = str(await page.evaluate("() => (document.body?.innerText || document.body?.textContent || '')"))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Hold check body read skipped during transition: %s", exc)
+
+        state, reason = evaluate_checkout_hold_state(
+            url=current_url,
+            body_text=body_text,
+            now_monotonic=time.monotonic(),
+            hold_deadline_monotonic=deadline_mono,
+            initial_checkout_url=initial_checkout_url,
+        )
+        if state in {"BOOKED", "EXPIRED"}:
+            return state, reason, current_url
+
+        rem_now = max(0.0, deadline_mono - time.monotonic())
+        logger.info(
+            "[HOLD_MONITORING] Remaining hold time: %s | state=%s | url=%s",
+            format_duration_mmss(rem_now),
+            state,
+            current_url,
+        )
 
 
 async def detect_captcha_or_block(page: Page) -> str | None:
@@ -835,137 +1226,313 @@ async def run_booking_loop(
 
             attempt = 0
             max_attempts = 1 if once else cfg.polling.max_attempts
+            consecutive_errors = 0
+            last_poll_movie_non_match = False
+            last_was_soft_refresh = False
 
             while True:
                 attempt += 1
                 cycle_t0 = time.perf_counter()
-                logger.info("[%s] Poll attempt #%d -> %s", cfg.mode.upper(), attempt, movie_url)
-
-                resp = await page.goto(movie_url, wait_until="domcontentloaded")
-                if resp and resp.status == 404 and cfg.target.direct_movie_url:
-                    logger.warning("Direct movie URL returned 404; attempting dynamic discovery...")
-                    discovered_url = await _discover_movie_url(page, cfg, ignore_direct_url=True)
-                    if discovered_url and discovered_url != movie_url:
-                        movie_url = discovered_url
-                        resp = await page.goto(movie_url, wait_until="domcontentloaded")
-
-                await _handle_captcha_if_present(page, cfg, http_status=resp.status if resp else None)
-
-                h1_text = await page.evaluate(
-                    "() => (document.querySelector('h1')?.innerText || document.title || '').trim()"
+                use_soft_refresh = (
+                    last_poll_movie_non_match
+                    and not last_was_soft_refresh
+                    and consecutive_errors == 0
+                    and is_movie_detail_url(page.url or "")
                 )
-                if h1_text and not match_movie_title(h1_text, cfg.target) and "district" not in h1_text.lower():
-                    logger.warning("Movie heading %r did not match target %s", h1_text, cfg.target.movie_names)
 
-                date_open, date_label = await _ensure_target_date_selected(page, cfg)
-                if date_open:
-                    ranked_shows = await _find_matching_showtimes(page, cfg)
-                    if ranked_shows:
-                        best_show = ranked_shows[0]
-                        cand = best_show.candidate
-                        detect_ms = (time.perf_counter() - cycle_t0) * 1000.0
-                        logger.info(
-                            "MATCH FOUND in %.1fms! Theatre=%r | Date=%r | Time=%r (delta=%dm) | Format=%r",
-                            detect_ms,
-                            cand.theatre_name,
-                            date_label,
-                            cand.time_text,
-                            best_show.delta_minutes,
-                            cand.format_text,
-                        )
-                        await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
-                        await _handle_captcha_if_present(page, cfg)
+                try:
+                    resp = None
+                    if use_soft_refresh:
+                        logger.info("[%s] Poll attempt #%d (soft in-page date re-click) -> %s", cfg.mode.upper(), attempt, page.url)
+                        soft_ok = await _soft_refresh_movie_page(page, cfg)
+                        if not soft_ok:
+                            use_soft_refresh = False
+                    if not use_soft_refresh:
+                        logger.info("[%s] Poll attempt #%d -> %s", cfg.mode.upper(), attempt, movie_url)
+                        resp = await page.goto(movie_url, wait_until="domcontentloaded")
+                        if resp and resp.status == 404 and cfg.target.direct_movie_url:
+                            logger.warning("Direct movie URL returned 404; attempting dynamic discovery...")
+                            discovered_url = await _discover_movie_url(page, cfg, ignore_direct_url=True)
+                            if discovered_url and discovered_url != movie_url:
+                                movie_url = discovered_url
+                                resp = await page.goto(movie_url, wait_until="domcontentloaded")
 
-                        seat_res = await _extract_and_score_seats(page, cfg)
-                        if seat_res.winner is None:
-                            reason = (
-                                f"Showtime {cand.time_text} matched, but no acceptable seats remain "
-                                f"(avail={seat_res.available_seats_seen}, excluded_tier={seat_res.excluded_tier_count}, "
-                                f"excluded_wall={seat_res.excluded_wall_count})."
+                    # Strict CAPTCHA / Turnstile / EdgeSuite check: never bypass — pause & alert immediately
+                    await _handle_captcha_if_present(page, cfg)
+
+                    http_status = resp.status if resp else None
+                    if http_status in (403, 429) or (http_status is not None and http_status >= 500):
+                        raise _TransientPollError(f"HTTP {http_status} response from District")
+
+                    probe = await page.evaluate(_PROBE_TRANSIENT_PAGE_JS)
+                    if isinstance(probe, dict) and probe.get("rate_limit"):
+                        raise _TransientPollError("Rate-limit / HTTP 403/429 page detected")
+
+                    h1_text = await page.evaluate(
+                        "() => (document.querySelector('h1')?.innerText || document.title || '').trim()"
+                    )
+                    if h1_text and not match_movie_title(h1_text, cfg.target) and "district" not in h1_text.lower():
+                        logger.warning("Movie heading %r did not match target %s", h1_text, cfg.target.movie_names)
+
+                    date_open, date_label = await _ensure_target_date_selected(page, cfg)
+                    if not date_open:
+                        post_wait_probe = await page.evaluate(_PROBE_TRANSIENT_PAGE_JS)
+                        if isinstance(post_wait_probe, dict) and (
+                            post_wait_probe.get("rate_limit") or post_wait_probe.get("empty_hydration")
+                        ):
+                            raise _TransientPollError("Empty or incomplete page hydration after wait")
+
+                    if date_open:
+                        ranked_shows = await _find_matching_showtimes(page, cfg)
+                        if ranked_shows:
+                            best_show = ranked_shows[0]
+                            cand = best_show.candidate
+                            detect_ms = (time.perf_counter() - cycle_t0) * 1000.0
+                            logger.info(
+                                "MATCH FOUND in %.1fms! Theatre=%r | Date=%r | Time=%r (delta=%dm) | Format=%r",
+                                detect_ms,
+                                cand.theatre_name,
+                                date_label,
+                                cand.time_text,
+                                best_show.delta_minutes,
+                                cand.format_text,
                             )
-                            logger.warning(reason)
-                            shot = await _save_screenshot(page, cfg, "no_acceptable_seat")
-                            if once or (max_attempts is not None and attempt >= max_attempts):
+                            await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
+                            await _handle_captcha_if_present(page, cfg)
+
+                            seat_res = await _extract_and_score_seats(page, cfg)
+                            if seat_res.winner is None:
+                                consecutive_errors = 0
+                                reason = (
+                                    f"Showtime {cand.time_text} matched, but no acceptable seats remain "
+                                    f"(avail={seat_res.available_seats_seen}, excluded_tier={seat_res.excluded_tier_count}, "
+                                    f"excluded_wall={seat_res.excluded_wall_count})."
+                                )
+                                logger.warning(reason)
+                                shot = await _save_screenshot(page, cfg, "no_acceptable_seat")
+                                if once or (max_attempts is not None and attempt >= max_attempts):
+                                    return BookingLockResult(
+                                        success=False,
+                                        reason=reason,
+                                        movie=h1_text or cfg.target.movie_names[0],
+                                        theatre=cand.theatre_name,
+                                        date_label=date_label,
+                                        showtime=cand.time_text,
+                                        format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                        screenshot_path=shot,
+                                        dry_run=dry_run,
+                                    )
+                            else:
+                                winner = seat_res.winner
+                                logger.info(
+                                    "WINNING SEAT: %s | Tier=%s | Zone=%s (tier %d) | row_ratio=%.3f | col_ratio=%.3f | score=%.2f",
+                                    winner.seat.label,
+                                    winner.seat.tier_label or "STANDARD",
+                                    winner.zone_name,
+                                    winner.priority_tier,
+                                    winner.row_ratio,
+                                    winner.col_ratio,
+                                    winner.score,
+                                )
+
+                                seat_loc = page.locator(f'[data-bot-seat-id="{winner.seat.dom_id}"]').first
+                                await seat_loc.scroll_into_view_if_needed()
+                                await seat_loc.click()
+
+                                if dry_run:
+                                    shot = await _save_screenshot(page, cfg, "dry_run_seat")
+                                    logger.info("DRY RUN complete: seat %s selected; stopping before Proceed/checkout.", winner.seat.label)
+                                    return BookingLockResult(
+                                        success=True,
+                                        reason="Dry run selected best seat without holding at checkout.",
+                                        movie=h1_text or cfg.target.movie_names[0],
+                                        theatre=cand.theatre_name,
+                                        date_label=date_label,
+                                        showtime=cand.time_text,
+                                        format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                        seat_label=winner.seat.label,
+                                        tier_label=winner.seat.tier_label,
+                                        checkout_url=page.url,
+                                        screenshot_path=shot,
+                                        dry_run=True,
+                                    )
+
+                                locked, checkout_note = await _proceed_to_checkout_stop(page, cfg)
+                                shot = await _save_screenshot(page, cfg, "checkout_locked" if locked else "checkout_issue")
+                                checkout_url = page.url
+
+                                if locked:
+                                    consecutive_errors = 0
+                                    last_poll_movie_non_match = False
+                                    last_was_soft_refresh = False
+
+                                    movie_name = h1_text or cfg.target.movie_names[0]
+                                    fmt_label = cand.format_text or (cfg.target.format_strict or "")
+                                    detected_hold_secs = await extract_checkout_hold_seconds(page)
+                                    hold_total_secs, used_fallback = compute_hold_deadline_seconds(
+                                        detected_hold_secs,
+                                        cfg.notifications.seat_hold_minutes,
+                                    )
+                                    effective_hold_mins = (
+                                        cfg.notifications.seat_hold_minutes
+                                        if used_fallback
+                                        else max(1, round((detected_hold_secs or 0) / 60))
+                                    )
+                                    if used_fallback:
+                                        logger.info(
+                                            "Hold timer fallback: %dm + 15s buffer (%ds)",
+                                            cfg.notifications.seat_hold_minutes,
+                                            hold_total_secs,
+                                        )
+                                    else:
+                                        logger.info(
+                                            "Live checkout hold countdown detected: %s + 15s buffer (%ds)",
+                                            format_duration_mmss(detected_hold_secs or 0),
+                                            hold_total_secs,
+                                        )
+
+                                    payload = build_seat_locked_payload(
+                                        cfg.notifications,
+                                        movie=movie_name,
+                                        theatre=cand.theatre_name,
+                                        showtime=cand.time_text,
+                                        seat_label=winner.seat.label,
+                                        tier_label=winner.seat.tier_label,
+                                        date_label=date_label,
+                                        format_label=fmt_label,
+                                        checkout_url=checkout_url,
+                                        hold_minutes=effective_hold_mins,
+                                    )
+                                    await send_ntfy(payload)
+                                    logger.info("HARD STOP AT CHECKOUT (payment NOT submitted). %s", checkout_note)
+
+                                    if not wait_on_lock:
+                                        return BookingLockResult(
+                                            success=True,
+                                            reason=checkout_note,
+                                            movie=movie_name,
+                                            theatre=cand.theatre_name,
+                                            date_label=date_label,
+                                            showtime=cand.time_text,
+                                            format_label=fmt_label,
+                                            seat_label=winner.seat.label,
+                                            tier_label=winner.seat.tier_label,
+                                            checkout_url=checkout_url,
+                                            screenshot_path=shot,
+                                            dry_run=False,
+                                        )
+
+                                    if not cfg.browser.headless:
+                                        print(
+                                            "\n" + "=" * 72 + "\n"
+                                            f"SEAT LOCKED AT CHECKOUT: {winner.seat.label} ({cand.time_text})\n"
+                                            f"Theatre: {cand.theatre_name}\n"
+                                            f"Checkout URL: {checkout_url}\n"
+                                            f"Hold Monitor Active (~{format_duration_mmss(hold_total_secs)}): "
+                                            "Complete payment manually in Firefox or District app.\n"
+                                            + "=" * 72
+                                        )
+
+                                    hold_state, hold_reason, final_url = await _monitor_checkout_hold(
+                                        page,
+                                        cfg,
+                                        initial_checkout_url=checkout_url,
+                                        hold_deadline_seconds=hold_total_secs,
+                                        meta={
+                                            "movie": movie_name,
+                                            "theatre": cand.theatre_name,
+                                            "showtime": cand.time_text,
+                                            "seat_label": winner.seat.label,
+                                        },
+                                    )
+
+                                    if hold_state == "BOOKED":
+                                        booked_shot = await _save_screenshot(page, cfg, "booking_confirmed")
+                                        await send_ntfy(
+                                            build_booking_confirmed_payload(
+                                                cfg.notifications,
+                                                movie=movie_name,
+                                                theatre=cand.theatre_name,
+                                                showtime=cand.time_text,
+                                                seat_label=winner.seat.label,
+                                                tier_label=winner.seat.tier_label,
+                                                date_label=date_label,
+                                                format_label=fmt_label,
+                                                confirmation_url=final_url,
+                                            )
+                                        )
+                                        logger.info("BOOKED! %s", hold_reason)
+                                        return BookingLockResult(
+                                            success=True,
+                                            reason=f"Booking confirmed ({hold_reason})",
+                                            movie=movie_name,
+                                            theatre=cand.theatre_name,
+                                            date_label=date_label,
+                                            showtime=cand.time_text,
+                                            format_label=fmt_label,
+                                            seat_label=winner.seat.label,
+                                            tier_label=winner.seat.tier_label,
+                                            checkout_url=final_url,
+                                            screenshot_path=booked_shot or shot,
+                                            dry_run=False,
+                                        )
+
+                                    expired_shot = await _save_screenshot(page, cfg, "hold_expired")
+                                    if cfg.polling.auto_rebook_on_expire and not once:
+                                        logger.warning(
+                                            "Hold expired or payment failed — cooling down before auto-rebook (%s)",
+                                            hold_reason,
+                                        )
+                                        cooldown_s = compute_rebook_cooldown_seconds()
+                                        await send_ntfy(
+                                            build_hold_expired_payload(
+                                                cfg.notifications,
+                                                movie=movie_name,
+                                                theatre=cand.theatre_name,
+                                                showtime=cand.time_text,
+                                                seat_label=winner.seat.label,
+                                                reason=hold_reason,
+                                                auto_rebook=True,
+                                                cooldown_seconds=cooldown_s,
+                                                resume_url=movie_url,
+                                            )
+                                        )
+                                        logger.info("Auto-rebook cooldown: sleeping %.1fs before resuming watch loop...", cooldown_s)
+                                        await asyncio.sleep(cooldown_s)
+                                        if max_attempts is not None:
+                                            attempt = 0
+                                        continue
+
+                                    logger.warning(
+                                        "Hold expired or payment failed — stopped (auto_rebook_on_expire=%s): %s",
+                                        cfg.polling.auto_rebook_on_expire,
+                                        hold_reason,
+                                    )
+                                    return BookingLockResult(
+                                        success=False,
+                                        reason=f"Hold expired: {hold_reason}",
+                                        movie=movie_name,
+                                        theatre=cand.theatre_name,
+                                        date_label=date_label,
+                                        showtime=cand.time_text,
+                                        format_label=fmt_label,
+                                        seat_label=winner.seat.label,
+                                        tier_label=winner.seat.tier_label,
+                                        checkout_url=final_url,
+                                        screenshot_path=expired_shot or shot,
+                                        dry_run=False,
+                                    )
+
+                                await send_ntfy(
+                                    build_captcha_payload(
+                                        cfg.notifications,
+                                        reason=checkout_note,
+                                        page_url=checkout_url,
+                                        mode=cfg.mode,
+                                    )
+                                )
                                 return BookingLockResult(
                                     success=False,
-                                    reason=reason,
-                                    movie=h1_text or cfg.target.movie_names[0],
-                                    theatre=cand.theatre_name,
-                                    date_label=date_label,
-                                    showtime=cand.time_text,
-                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                    screenshot_path=shot,
-                                    dry_run=dry_run,
-                                )
-                        else:
-                            winner = seat_res.winner
-                            logger.info(
-                                "WINNING SEAT: %s | Tier=%s | Zone=%s (tier %d) | row_ratio=%.3f | col_ratio=%.3f | score=%.2f",
-                                winner.seat.label,
-                                winner.seat.tier_label or "STANDARD",
-                                winner.zone_name,
-                                winner.priority_tier,
-                                winner.row_ratio,
-                                winner.col_ratio,
-                                winner.score,
-                            )
-
-                            seat_loc = page.locator(f'[data-bot-seat-id="{winner.seat.dom_id}"]').first
-                            await seat_loc.scroll_into_view_if_needed()
-                            await seat_loc.click()
-
-                            if dry_run:
-                                shot = await _save_screenshot(page, cfg, "dry_run_seat")
-                                logger.info("DRY RUN complete: seat %s selected; stopping before Proceed/checkout.", winner.seat.label)
-                                return BookingLockResult(
-                                    success=True,
-                                    reason="Dry run selected best seat without holding at checkout.",
-                                    movie=h1_text or cfg.target.movie_names[0],
-                                    theatre=cand.theatre_name,
-                                    date_label=date_label,
-                                    showtime=cand.time_text,
-                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                    seat_label=winner.seat.label,
-                                    tier_label=winner.seat.tier_label,
-                                    checkout_url=page.url,
-                                    screenshot_path=shot,
-                                    dry_run=True,
-                                )
-
-                            locked, checkout_note = await _proceed_to_checkout_stop(page, cfg)
-                            shot = await _save_screenshot(page, cfg, "checkout_locked" if locked else "checkout_issue")
-                            checkout_url = page.url
-
-                            if locked:
-                                payload = build_seat_locked_payload(
-                                    cfg.notifications,
-                                    movie=h1_text or cfg.target.movie_names[0],
-                                    theatre=cand.theatre_name,
-                                    showtime=cand.time_text,
-                                    seat_label=winner.seat.label,
-                                    tier_label=winner.seat.tier_label,
-                                    date_label=date_label,
-                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                    checkout_url=checkout_url,
-                                )
-                                await send_ntfy(payload)
-                                logger.info("HARD STOP AT CHECKOUT (payment NOT submitted). %s", checkout_note)
-                                if wait_on_lock and not cfg.browser.headless:
-                                    print(
-                                        "\n" + "=" * 72 + "\n"
-                                        f"SEAT LOCKED AT CHECKOUT: {winner.seat.label} ({cand.time_text})\n"
-                                        f"Theatre: {cand.theatre_name}\n"
-                                        f"Checkout URL: {checkout_url}\n"
-                                        "Complete payment manually in Firefox or District app on your phone.\n"
-                                        + "=" * 72
-                                    )
-                                    try:
-                                        await asyncio.to_thread(input, "Press ENTER when finished to close Firefox... ")
-                                    except EOFError:
-                                        pass
-
-                                return BookingLockResult(
-                                    success=True,
                                     reason=checkout_note,
                                     movie=h1_text or cfg.target.movie_names[0],
                                     theatre=cand.theatre_name,
@@ -978,36 +1545,51 @@ async def run_booking_loop(
                                     screenshot_path=shot,
                                     dry_run=False,
                                 )
+                        else:
+                            logger.info(
+                                "Date %r open, but no available %s show at matching target theatre(s) within window around %s.",
+                                date_label,
+                                cfg.target.format_strict or "ANY",
+                                cfg.target.preferred_time,
+                            )
 
-                            await send_ntfy(
-                                build_captcha_payload(
-                                    cfg.notifications,
-                                    reason=checkout_note,
-                                    page_url=checkout_url,
-                                    mode=cfg.mode,
-                                )
-                            )
-                            return BookingLockResult(
-                                success=False,
-                                reason=checkout_note,
-                                movie=h1_text or cfg.target.movie_names[0],
-                                theatre=cand.theatre_name,
-                                date_label=date_label,
-                                showtime=cand.time_text,
-                                format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                seat_label=winner.seat.label,
-                                tier_label=winner.seat.tier_label,
-                                checkout_url=checkout_url,
-                                screenshot_path=shot,
-                                dry_run=False,
-                            )
-                    else:
-                        logger.info(
-                            "Date %r open, but no available %s show at matching target theatre(s) within window around %s.",
-                            date_label,
-                            cfg.target.format_strict or "ANY",
-                            cfg.target.preferred_time,
+                    consecutive_errors = 0
+                    last_poll_movie_non_match = is_movie_detail_url(page.url or "")
+                    last_was_soft_refresh = use_soft_refresh
+
+                except (asyncio.CancelledError, KeyboardInterrupt):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, RuntimeError) and "CAPTCHA / verification detected" in str(exc):
+                        raise
+                    consecutive_errors += 1
+                    last_poll_movie_non_match = False
+                    last_was_soft_refresh = False
+                    logger.warning(
+                        "Poll #%d transient error (consecutive=%d): %s",
+                        attempt,
+                        consecutive_errors,
+                        exc,
+                    )
+                    if max_attempts is not None and attempt >= max_attempts:
+                        return BookingLockResult(
+                            success=False,
+                            reason=f"Stopped after {attempt} polling attempt(s); last error: {exc}",
                         )
+                    base_sleep_s = compute_triangular_jitter_seconds(
+                        cfg.polling.min_interval_seconds,
+                        cfg.polling.max_interval_seconds,
+                        poll_count=attempt,
+                    )
+                    backoff_s = compute_backoff_delay_seconds(base_sleep_s, consecutive_errors)
+                    logger.info(
+                        "Exponential backoff sleeping %.2fs (1.5^%d, cap %.0fs) before retry...",
+                        backoff_s,
+                        consecutive_errors,
+                        BACKOFF_MAX_SECONDS,
+                    )
+                    await asyncio.sleep(backoff_s)
+                    continue
 
                 if max_attempts is not None and attempt >= max_attempts:
                     return BookingLockResult(
@@ -1015,8 +1597,17 @@ async def run_booking_loop(
                         reason=f"Stopped after {attempt} polling attempt(s) without matching showtime.",
                     )
 
-                sleep_s = random.uniform(cfg.polling.min_interval_seconds, cfg.polling.max_interval_seconds)
-                logger.info("Sleeping %.2fs (jitter %.1f-%.1fs) before next poll...", sleep_s, cfg.polling.min_interval_seconds, cfg.polling.max_interval_seconds)
+                sleep_s = compute_triangular_jitter_seconds(
+                    cfg.polling.min_interval_seconds,
+                    cfg.polling.max_interval_seconds,
+                    poll_count=attempt,
+                )
+                logger.info(
+                    "Sleeping %.2fs (triangular jitter %.1f-%.1fs) before next poll...",
+                    sleep_s,
+                    cfg.polling.min_interval_seconds,
+                    cfg.polling.max_interval_seconds,
+                )
                 await asyncio.sleep(sleep_s)
         finally:
             await context.close()

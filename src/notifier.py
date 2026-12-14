@@ -68,6 +68,7 @@ def build_seat_locked_payload(
     date_label: str = "",
     format_label: str = "",
     checkout_url: str | None = None,
+    hold_minutes: int | None = None,
 ) -> NtfyPayload:
     """Build an urgent ntfy.sh payload when a seat is locked at checkout."""
     url = _build_topic_url(cfg)
@@ -79,15 +80,90 @@ def build_seat_locked_payload(
         click_url=checkout_url,
     )
 
+    effective_hold_minutes = cfg.seat_hold_minutes if hold_minutes is None else max(1, int(hold_minutes))
     lines = [
         f"Movie: {movie}" + (f" ({format_label})" if format_label else ""),
         f"Theatre: {theatre}",
         f"Date/Showtime: {date_label} {showtime}".strip(),
         f"Seat: {seat_label}" + (f" [{tier_label}]" if tier_label else ""),
-        f"HOLD TIMER: Complete payment within ~{cfg.seat_hold_minutes} minutes before seat lock expires!",
+        f"HOLD TIMER: Complete payment within ~{effective_hold_minutes} minutes before seat lock expires!",
     ]
     if checkout_url:
         lines.append(f"Checkout URL: {checkout_url}")
+
+    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+
+
+def build_booking_confirmed_payload(
+    cfg: NotificationConfig,
+    *,
+    movie: str,
+    theatre: str,
+    showtime: str,
+    seat_label: str,
+    tier_label: str = "",
+    date_label: str = "",
+    format_label: str = "",
+    confirmation_url: str | None = None,
+) -> NtfyPayload:
+    """Build a high-priority ntfy.sh notification when booking payment succeeds."""
+    url = _build_topic_url(cfg)
+    headers = _base_headers(
+        cfg,
+        title=f"BOOKING CONFIRMED: {movie} ({seat_label})",
+        priority="high",
+        tags="white_check_mark,ticket,cinema",
+        click_url=confirmation_url,
+    )
+
+    lines = [
+        f"Movie: {movie}" + (f" ({format_label})" if format_label else ""),
+        f"Theatre: {theatre}",
+        f"Date/Showtime: {date_label} {showtime}".strip(),
+        f"Seat: {seat_label}" + (f" [{tier_label}]" if tier_label else ""),
+        "Payment confirmed on District.in — monitoring complete.",
+    ]
+    if confirmation_url:
+        lines.append(f"Confirmation URL: {confirmation_url}")
+
+    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+
+
+def build_hold_expired_payload(
+    cfg: NotificationConfig,
+    *,
+    movie: str,
+    theatre: str,
+    showtime: str,
+    seat_label: str,
+    reason: str,
+    auto_rebook: bool = True,
+    cooldown_seconds: float | None = None,
+    resume_url: str | None = None,
+) -> NtfyPayload:
+    """Build an ntfy.sh alert when a locked seat hold expires or payment fails."""
+    url = _build_topic_url(cfg)
+    title = "HOLD EXPIRED — Re-booking..." if auto_rebook else "HOLD EXPIRED — Stopped"
+    headers = _base_headers(
+        cfg,
+        title=title,
+        priority="urgent" if auto_rebook else "high",
+        tags="warning,rotating_light,ticket",
+        click_url=resume_url,
+    )
+
+    lines = [
+        f"Movie: {movie}",
+        f"Theatre: {theatre}",
+        f"Showtime: {showtime}",
+        f"Seat: {seat_label}",
+        f"Reason: {reason}",
+    ]
+    if auto_rebook:
+        cooldown_note = f" (~{round(cooldown_seconds)}s cooldown)" if cooldown_seconds is not None else ""
+        lines.append(f"Auto-rebook enabled: resuming watcher automatically{cooldown_note}.")
+    else:
+        lines.append("Auto-rebook disabled: watcher stopped cleanly.")
 
     return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
 

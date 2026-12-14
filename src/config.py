@@ -73,6 +73,7 @@ class PollingConfig:
     navigation_timeout_ms: int = 25000
     action_timeout_ms: int = 8000
     zero_sleep_on_match: bool = True
+    auto_rebook_on_expire: bool = True
 
 
 @dataclass(slots=True)
@@ -112,7 +113,7 @@ class NotificationConfig:
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = "district-palazzo-ticket-alert"
     ntfy_token: str | None = None
-    seat_hold_minutes: int = 10
+    seat_hold_minutes: int = 8
     notify_on_captcha: bool = True
     notify_on_start: bool = False
 
@@ -171,6 +172,8 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         raise ValueError("outer_wall_exclude_ratio must be in [0.0, 0.40).")
     if not cfg.safety.stop_at_checkout:
         raise ValueError("safety.stop_at_checkout must remain True; automated payment submission is prohibited.")
+    if cfg.notifications.seat_hold_minutes < 1:
+        raise ValueError("notifications.seat_hold_minutes must be >= 1.")
 
     cfg.notifications.ntfy_server = cfg.notifications.ntfy_server.strip().rstrip("/")
     if not re.match(r"^https?://.+", cfg.notifications.ntfy_server, re.IGNORECASE):
@@ -219,6 +222,11 @@ def load_config(
     browser = _merge_dataclass(BrowserConfig, raw.get("browser"))
     notifications = _merge_dataclass(NotificationConfig, raw.get("notifications"))
     safety = _merge_dataclass(SafetyConfig, raw.get("safety"))
+
+    raw_polling = raw.get("polling") or {}
+    raw_notifications = raw.get("notifications") or {}
+    if "auto_rebook_on_expire" not in raw_polling and "auto_rebook_on_expire" in raw_notifications:
+        polling.auto_rebook_on_expire = bool(raw_notifications["auto_rebook_on_expire"])
 
     resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
 

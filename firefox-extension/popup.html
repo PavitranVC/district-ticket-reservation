@@ -130,6 +130,20 @@
             <input id="jitterMaxSeconds" type="number" min="5" max="600" step="1">
           </label>
         </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Hold Wait (min)</span>
+            <input id="seatHoldMinutes" type="number" min="1" max="60" step="1">
+          </label>
+          <div class="field">
+            <span>Auto-Rebook on Expiry</span>
+            <label class="toggle-row">
+              <input id="autoRebookOnExpire" type="checkbox">
+              <span>Resume if hold lapses</span>
+            </label>
+          </div>
+        </div>
       </section>
 
       <section class="card">
@@ -164,6 +178,7 @@
 
   <script src="lib/theatres.js"></script>
   <script src="lib/matcher.js"></script>
+  <script src="lib/hold_hygiene.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
