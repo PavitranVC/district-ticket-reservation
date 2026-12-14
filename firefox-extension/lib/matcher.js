@@ -22,13 +22,12 @@
 
   const KNOWN_OTHER_FORMATS = [
     "imax 3d",
-    "imax-3d",
     "4dx",
     "screenx",
     "mx4d",
     "ms infinity",
     "infinity vision",
-    "p[xl]",
+    "p xl",
     "pxl",
     "ice"
   ];
@@ -40,6 +39,25 @@
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, " ")
       .trim();
+  }
+
+  function hasNormalizedPhrase(normText, candTokens, phrase) {
+    if (!normText || !phrase) return false;
+    const phraseTokens = phrase.split(" ");
+    if (phraseTokens.length === 1) {
+      return candTokens.includes(phraseTokens[0]);
+    }
+    for (let i = 0; i <= candTokens.length - phraseTokens.length; i++) {
+      let matched = true;
+      for (let j = 0; j < phraseTokens.length; j++) {
+        if (candTokens[i + j] !== phraseTokens[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return true;
+    }
+    return false;
   }
 
   function parseCommaList(input) {
@@ -56,31 +74,21 @@
     const normCand = normalizeText(candidateTitle);
     if (!normCand) return false;
 
+    const candTokens = normCand.split(" ");
     const excludes = parseCommaList(excludeKeywords || []);
     for (const bad of excludes) {
       const normBad = normalizeText(bad);
-      if (normBad && normCand.includes(normBad)) {
+      if (normBad && (normCand.includes(normBad) || hasNormalizedPhrase(normCand, candTokens, normBad))) {
         return false;
       }
     }
 
-    const candTokens = normCand.split(" ");
     const aliases = parseCommaList(movieNames);
     for (const alias of aliases) {
       const normAlias = normalizeText(alias);
       if (!normAlias) continue;
-      if (normCand === normAlias) return true;
-      const aliasTokens = normAlias.split(" ");
-      const n = aliasTokens.length;
-      for (let idx = 0; idx <= candTokens.length - n; idx++) {
-        let matched = true;
-        for (let j = 0; j < n; j++) {
-          if (candTokens[idx + j] !== aliasTokens[j]) {
-            matched = false;
-            break;
-          }
-        }
-        if (matched) return true;
+      if (normCand === normAlias || hasNormalizedPhrase(normCand, candTokens, normAlias)) {
+        return true;
       }
     }
     return false;
@@ -157,7 +165,7 @@
       const has3d = candTokens.includes("3d");
       if (!hasImax || !has2d || has3d) return false;
       for (const other of ["4dx", "mx4d", "screenx", "ice"]) {
-        if (normCand.includes(other)) return false;
+        if (hasNormalizedPhrase(normCand, candTokens, other)) return false;
       }
       return true;
     }
@@ -166,7 +174,10 @@
     if (reqTokens.length === 1) {
       const tok = reqTokens[0];
       if (tok === "2d" || tok === "3d") {
-        if (KNOWN_OTHER_FORMATS.some((other) => normCand.includes(other)) || candTokens.includes("imax")) {
+        if (
+          KNOWN_OTHER_FORMATS.some((other) => hasNormalizedPhrase(normCand, candTokens, other)) ||
+          candTokens.includes("imax")
+        ) {
           return false;
         }
         // District often omits "2D" on standard 2D showtime buttons (e.g. "1:05 PM" or "1:05 PM DOLBY ATMOS")
@@ -212,10 +223,17 @@
         }
       }
     }
+    const hintNorm = effectiveMonthHint ? normalizeText(effectiveMonthHint).slice(0, 3) : "";
 
-    const isoMatch = cleaned.match(/\b\d{4}-\d{2}-(\d{2})\b/);
+    const isoMatch = cleaned.match(/\b\d{4}-(\d{2})-(\d{2})\b/);
     if (isoMatch) {
-      return parseInt(isoMatch[1], 10) === targetDayInt;
+      const isoMonthIdx = parseInt(isoMatch[1], 10) - 1;
+      const isoDay = parseInt(isoMatch[2], 10);
+      if (isoDay !== targetDayInt) return false;
+      if (hintNorm && isoMonthIdx >= 0 && isoMonthIdx < 12) {
+        return MONTHS[isoMonthIdx] === hintNorm;
+      }
+      return true;
     }
 
     const scrubbed = cleaned.replace(/\d{1,2}[:.]\d{2}/g, " ");
@@ -225,11 +243,10 @@
       return false;
     }
 
-    if (effectiveMonthHint) {
+    if (hintNorm) {
       const norm = normalizeText(cleaned);
       const tokens = norm.split(" ");
       const foundMonths = MONTHS.filter((m) => tokens.includes(m) || tokens.some((tok) => tok.startsWith(m)));
-      const hintNorm = normalizeText(effectiveMonthHint).slice(0, 3);
       if (foundMonths.length > 0 && !foundMonths.includes(hintNorm)) {
         return false;
       }
@@ -282,7 +299,8 @@
       throw new Error(`Invalid preferredTime: ${config.preferredTime}`);
     }
 
-    const windowMins = Math.max(0, Number(config.timeWindowMinutes ?? 15));
+    const rawWindow = Number(config.timeWindowMinutes);
+    const windowMins = Number.isFinite(rawWindow) ? Math.max(0, rawWindow) : 15;
     const minAllowed = preferredMins - windowMins;
     const maxAllowed = preferredMins + windowMins;
 

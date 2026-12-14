@@ -143,11 +143,12 @@
       }
     }
     const baseStep = median(steps, Math.max(24, medianWidth * 1.2));
-    return Math.max(baseStep * 1.65, medianWidth * 1.85);
+    return Math.max(baseStep * 1.45, medianWidth * 1.6);
   }
 
   function selectBestSeatGroup(seats, seatCountInput, userConfig, screen) {
-    const seatCount = Math.max(1, Math.min(6, parseInt(seatCountInput || 1, 10) || 1));
+    const parsedCount = parseInt(seatCountInput || 1, 10);
+    const seatCount = Math.max(1, Math.min(6, Number.isFinite(parsedCount) ? parsedCount : 1));
     const cfg = Object.assign({}, DEFAULT_SEAT_CONFIG, userConfig || {});
     const totalSeats = (seats || []).length;
 
@@ -186,6 +187,7 @@
 
     const rows = clusterRows(seats, medianHeight);
     const maxAdjacentGap = estimateMaxAdjacentGap(rows, medianWidth);
+    const minAdjacentGap = Math.max(4, medianWidth * 0.4);
     const maxRowDy = Math.max(12, medianHeight * 0.75);
 
     const wallMin = cfg.outerWallExcludeRatio;
@@ -217,7 +219,6 @@
       for (let i = 0; i <= row.length - seatCount; i++) {
         const block = row.slice(i, i + seatCount);
 
-        // Every seat in the contiguous window must be available and not in excluded tier
         let validBlock = true;
         for (let k = 0; k < block.length; k++) {
           const s = block[k];
@@ -229,7 +230,7 @@
             const prev = block[k - 1];
             const dx = seatCenterX(s) - seatCenterX(prev);
             const dy = Math.abs(seatCenterY(s) - seatCenterY(prev));
-            if (dx > maxAdjacentGap || dy > maxRowDy) {
+            if (dx < minAdjacentGap || dx > maxAdjacentGap || dy > maxRowDy) {
               validBlock = false;
               break;
             }
@@ -254,7 +255,6 @@
         const colDist = Math.abs(groupColRatio - 0.5);
         const rowDist = Math.abs(groupRowRatio - cfg.idealRowRatio);
 
-        // Penalize wide multi-seat blocks that creep toward outer wings
         const wingBleed =
           seatCount > 1
             ? Math.max(0, cfg.nonWingMinRatio - minBlockCol) + Math.max(0, maxBlockCol - cfg.nonWingMaxRatio)

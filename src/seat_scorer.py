@@ -330,6 +330,8 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
   const rawNodesSet = new Set();
   const primarySelectors = [
     '[class*="seatDiv" i] > span',
+    '[class*="seatDiv" i] > button',
+    '[class*="seatCell" i]',
     'span.available[role="button"]',
     'span[id="available-seat"]',
     '[aria-label*="seat" i]',
@@ -412,7 +414,7 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
     } else if (
       unavailableRegex.test(ariaLabel) ||
       unavailableRegex.test(dataStatus) ||
-      /disable|unavailable|booked|occupied/i.test(classStr)
+      /disable|unavailable|booked|occupied|sold|blocked|reserved/i.test(classStr)
     ) {
       isAvailable = false;
     } else if (style.pointerEvents === 'none') {
@@ -444,8 +446,8 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
       }
     }
     if (!rowLabel) {
-      const m = (textLabel || dataSeat).match(/^([A-Z]{1,2})[-:]?\d{1,2}$/);
-      if (m) rowLabel = m[1];
+      const m = (textLabel || dataSeat).match(/^([A-Za-z]{1,2})[-:]?\d{1,3}$/);
+      if (m) rowLabel = m[1].toUpperCase();
     }
 
     let tierLabel = dataTier;
@@ -469,10 +471,10 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
 
     // Build readable seat label like "N31" or "A2"
     let displayLabel = textLabel;
-    if (rowLabel && /^\d{1,2}$/.test(textLabel)) {
+    if (rowLabel && /^\d{1,3}$/.test(textLabel)) {
       displayLabel = `${rowLabel}${textLabel}`;
     } else if (!displayLabel) {
-      const colMatch = ariaLabel.match(/\bcolumn\s+(\d{1,2})\b/i);
+      const colMatch = ariaLabel.match(/\bcolumn\s+(\d{1,3})\b/i);
       if (rowLabel && colMatch) {
         displayLabel = `${rowLabel}-col${colMatch[1]}`;
       } else {

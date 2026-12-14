@@ -92,8 +92,15 @@ class TestFormatMatching:
     def test_strict_standard_2d_rejects_imax_and_3d(self) -> None:
         assert match_format("2D", "2D")
         assert match_format("English 2D", "2D")
+        assert match_format("2D Dolby Atmos", "2D")
+        assert match_format("DOLBY ATMOS", "2D")
+        assert match_format("", "2D")
+        assert match_format("2D Price 250", "2D")
         assert not match_format("IMAX 2D", "2D")
         assert not match_format("3D", "2D")
+        assert not match_format("4DX", "2D")
+        assert not match_format("P[XL] 2D", "2D")
+        assert not match_format("ICE", "2D")
 
     def test_none_format_allows_any(self) -> None:
         assert match_format("3D", None)
@@ -106,6 +113,7 @@ class TestDateAndTimeParsing:
         assert match_date_label("Sun\n27\nDEC", "27", "Dec")
         assert match_date_label("27 Dec", "27", "Dec")
         assert match_date_label("2026-12-27", "27", "Dec")
+        assert not match_date_label("2026-11-27", "27", "Dec")
 
         assert not match_date_label("26", "27", "Dec")
         assert not match_date_label("28", "27", "Dec")

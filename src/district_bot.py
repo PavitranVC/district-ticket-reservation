@@ -6,7 +6,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 import logging
-from pathlib import Path
 import random
 import re
 import time
@@ -20,6 +19,7 @@ from src.matcher import (
     ShowtimeCandidate,
     match_and_rank_showtimes,
     match_date_label,
+    match_format,
     match_movie_title,
 )
 from src.notifier import build_captcha_payload, build_seat_locked_payload, send_ntfy
@@ -46,19 +46,26 @@ _CAPTCHA_DETECT_JS = r"""
   }
   if (
     title.includes('just a moment') ||
+    title.includes('attention required') ||
     bodyText.includes('verify you are human') ||
     bodyText.includes('checking your browser') ||
     document.querySelector('#cf-challenge-running, [class*="cf-turnstile"], iframe[src*="challenges.cloudflare.com"]')
   ) {
     return 'Cloudflare / Turnstile verification detected';
   }
-  if (document.querySelector('.g-recaptcha, .h-captcha, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')) {
+  const visibleCaptcha = Array.from(
+    document.querySelectorAll('.g-recaptcha, .h-captcha, iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha"]')
+  ).some(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 60 && r.height > 60;
+  });
+  if (visibleCaptcha) {
     return 'reCAPTCHA / hCaptcha challenge detected';
   }
   if (/unusual traffic|bot verification|complete the security check|enter captcha/.test(bodyText)) {
     return 'Anti-bot verification text detected on page';
   }
-  if (url.includes('/cdn-cgi/challenge')) {
+  if (url.includes('/cdn-cgi/challenge') || url.includes('cf-chl')) {
     return 'Cloudflare challenge URL detected';
   }
   return null;
@@ -68,26 +75,52 @@ _CAPTCHA_DETECT_JS = r"""
 
 _EXTRACT_DATES_JS = r"""
 () => {
+  document.querySelectorAll('[data-bot-date-idx]').forEach(el => el.removeAttribute('data-bot-date-idx'));
+  const candidates = Array.from(
+    document.querySelectorAll('a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [role="button"][data-date], [data-date]')
+  ).filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.width >= 10 && r.height >= 10;
+  });
+
+  const candidateSet = new Set(candidates);
+  const outerNodes = candidates.filter(el => {
+    let cur = el.parentElement;
+    while (cur) {
+      if (candidateSet.has(cur)) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  });
+
   const items = [];
   const seen = new Set();
-  const nodes = document.querySelectorAll(
-    'a[class*="cinemaDates" i], a[href*="fromdate="], [class*="movieDateText" i], [role="button"][data-date]'
-  );
-  nodes.forEach((el, idx) => {
-    const r = el.getBoundingClientRect();
-    if (r.width < 10 || r.height < 10) return;
-    const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const currentUrl = window.location.href || '';
+  outerNodes.forEach((el, idx) => {
+    const text = (el.innerText || el.textContent || el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
     const href = el.getAttribute('href') || '';
     const cls = typeof el.className === 'string' ? el.className : '';
     const key = `${text}::${href}`;
-    if (seen.has(key)) return;
+    if (!text || seen.has(key)) return;
     seen.add(key);
+
+    const fromDateMatch = href.match(/fromdate=([^&]+)/i);
+    const urlHasDate = Boolean(fromDateMatch && currentUrl.includes(`fromdate=${fromDateMatch[1]}`));
+    const isActive =
+      urlHasDate ||
+      /\b(active|selected|current)\b/i.test(cls) ||
+      /active/i.test(cls) ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.getAttribute('aria-current') === 'date' ||
+      el.getAttribute('aria-current') === 'true' ||
+      el.getAttribute('data-active') === 'true';
+
     el.setAttribute('data-bot-date-idx', String(idx));
     items.push({
       dom_idx: idx,
       text,
       href,
-      is_active: /active/i.test(cls) || el.getAttribute('aria-selected') === 'true',
+      is_active: isActive,
     });
   });
   return items;
@@ -98,40 +131,127 @@ _EXTRACT_DATES_JS = r"""
 _EXTRACT_SESSIONS_JS = r"""
 () => {
   document.querySelectorAll('[data-bot-show-idx]').forEach(el => el.removeAttribute('data-bot-show-idx'));
-  const candidates = [];
-  let showIdx = 0;
+  const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const CORE_FORMAT_RE = /\b(imax\s*2d|imax\s*3d|imax|4dx|mx4d|screenx|ice|pxl|p\[xl\]|ms\s*infinity|infinity\s*vision|3d|2d)\b/i;
+  const STATUS_NOISE_RE = /\b(sold\s*out|house\s*full|housefull|filling\s*fast|fast\s*filling|almost\s*full|available|unavailable|disabled|booking\s*closed)\b/gi;
+  const TIME_RE = /\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i;
+  const TIME_GLOBAL_RE = /\b\d{1,2}:\d{2}\s*(?:AM|PM)\b/gi;
 
-  // Primary District structure: li[class*="movieSessions"]
-  let rows = Array.from(document.querySelectorAll('li[class*="movieSessions" i]'));
-  if (rows.length === 0) {
-    rows = Array.from(document.querySelectorAll('li, section, div')).filter(el => {
-      const txt = el.innerText || '';
-      return txt.length > 15 && txt.length < 1500 && /\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt) && /pvr|inox|cinepolis|ags|palazzo|mall/i.test(txt);
+  const rowSelector = 'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i], [data-cinema-id], [data-theatre-id]';
+  let rows = Array.from(document.querySelectorAll(rowSelector));
+  if (rows.length > 0) {
+    const rowSet = new Set(rows);
+    rows = rows.filter(el => {
+      let cur = el.parentElement;
+      while (cur) {
+        if (rowSet.has(cur)) return false;
+        cur = cur.parentElement;
+      }
+      return true;
     });
+  } else {
+    const rawRows = Array.from(document.querySelectorAll('li, section, div')).filter(el => {
+      const txt = el.innerText || '';
+      if (txt.length <= 15 || txt.length >= 2200) return false;
+      if (!TIME_RE.test(txt)) return false;
+      const cinemaLinks = new Set(Array.from(el.querySelectorAll('a[href*="-CD"]')).map(a => a.getAttribute('href') || ''));
+      if (cinemaLinks.size > 1) return false;
+      return Boolean(
+        cinemaLinks.size === 1 ||
+        el.querySelector('h2, h3, h4, [class*="cinema" i], [class*="theatre" i], [class*="venue" i]') ||
+        /pvr|inox|cinepolis|ags|palazzo|sathyam|escape|luxe|galaxy|venus|vishnu|apsara|rohini|broadway|sangam|vettri|kasi|mall|cinemas|theatre/i.test(txt)
+      );
+    });
+    rows = rawRows.filter(el => !rawRows.some(other => other !== el && el.contains(other)));
   }
 
-  for (const row of rows) {
-    const theatreLinks = Array.from(row.querySelectorAll('a[href*="-CD"], [class*="titleFlex" i] a, [class*="details" i] a, h2, h3'));
-    const namedEl = theatreLinks.find(el => (el.innerText || '').replace(/\s+/g, ' ').trim().length > 0);
-    const imgAlt = row.querySelector('img[alt]')?.getAttribute('alt') || '';
-    const theatreName = ((namedEl ? namedEl.innerText : '') || imgAlt || (row.innerText || '').split('\n')[0] || '')
-      .replace(/\s+/g, ' ')
-      .trim();
+  let activeFormatPill = '';
+  for (const el of document.querySelectorAll('[aria-selected="true"], [aria-pressed="true"], [class*="active" i], [class*="selected" i]')) {
+    if (el.closest(rowSelector)) continue;
+    const txt = cleanSpace(el.innerText);
+    if (!txt || txt.length > 40 || TIME_RE.test(txt)) continue;
+    const m = txt.match(CORE_FORMAT_RE);
+    if (m) {
+      activeFormatPill = m[1].toUpperCase().replace(/\s+/g, ' ');
+      break;
+    }
+  }
 
-    let timeBlocks = Array.from(row.querySelectorAll('li[data-time-selection], li[class*="timeblock" i]'));
-    if (timeBlocks.length === 0) {
-      timeBlocks = Array.from(row.querySelectorAll('[role="button"], button, a')).filter(el =>
-        /^\s*\d{1,2}:\d{2}\s*(AM|PM)/i.test((el.innerText || '').trim())
-      );
+  const candidates = [];
+  let showIdx = 0;
+  const seenBlocks = new WeakSet();
+
+  for (const row of rows) {
+    let theatreName = '';
+    const nameSelectors = [
+      'a[href*="-CD"]', '[class*="cinemaName" i]', '[class*="theatreName" i]',
+      '[class*="venueName" i]', '[class*="cinemaTitle" i]', '[class*="titleFlex" i] a',
+      '[class*="details" i] a', 'h2', 'h3', 'h4'
+    ];
+    for (const sel of nameSelectors) {
+      for (const el of row.querySelectorAll(sel)) {
+        if (TIME_RE.test(el.innerText || '')) continue;
+        const txt = cleanSpace(el.innerText);
+        if (txt && !/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
+          theatreName = txt;
+          break;
+        }
+      }
+      if (theatreName) break;
+    }
+    if (!theatreName) {
+      const imgAlt = cleanSpace(row.querySelector('img[alt]')?.getAttribute('alt'));
+      const lines = String(row.innerText || '').split(/\n+/).map(cleanSpace).filter(l => l && !TIME_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
+      theatreName = lines[0] || imgAlt || '';
     }
 
+    let timeBlocks = Array.from(row.querySelectorAll('[data-time-selection], [class*="timeblock" i], [class*="showTime" i], [class*="sessionTime" i]'));
+    if (timeBlocks.length === 0) {
+      timeBlocks = Array.from(row.querySelectorAll('[role="button"], button, a')).filter(el => {
+        const txt = cleanSpace(el.innerText);
+        const matches = txt.match(TIME_GLOBAL_RE) || [];
+        return matches.length === 1 && /^\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt);
+      });
+    }
+    const blockSet = new Set(timeBlocks);
+    timeBlocks = timeBlocks.filter(el => {
+      const matches = cleanSpace(el.innerText).match(TIME_GLOBAL_RE) || [];
+      if (matches.length !== 1) return false;
+      return !Array.from(el.querySelectorAll('*')).some(ch => blockSet.has(ch));
+    });
+
     for (const block of timeBlocks) {
-      const rawText = (block.innerText || '').replace(/\s+/g, ' ').trim();
-      const timeMatch = rawText.match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i);
+      if (seenBlocks.has(block)) continue;
+      seenBlocks.add(block);
+
+      const rawText = cleanSpace(block.innerText);
+      const timeMatch = rawText.match(TIME_RE);
       if (!timeMatch) continue;
 
       const timeText = timeMatch[1].toUpperCase();
-      const formatText = rawText.replace(timeMatch[0], '').replace(/\s+/g, ' ').trim();
+      const rawWithoutTime = cleanSpace(rawText.replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
+      let formatText = rawWithoutTime;
+      if (!CORE_FORMAT_RE.test(rawWithoutTime)) {
+        const ariaWithoutTime = cleanSpace((block.getAttribute('aria-label') || '').replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
+        if (CORE_FORMAT_RE.test(ariaWithoutTime)) {
+          formatText = cleanSpace(`${ariaWithoutTime} ${rawWithoutTime}`);
+        } else {
+          const directAttr = cleanSpace(block.getAttribute('data-format') || block.closest('[data-format]')?.getAttribute('data-format'));
+          let localHeader = '';
+          if (!directAttr) {
+            const headers = Array.from(row.querySelectorAll('[class*="format" i], [class*="dimension" i], [class*="screenType" i], h4, h5, span, div, p'))
+              .filter(el => !el.contains(block) && !TIME_RE.test(el.innerText || '') && cleanSpace(el.innerText).length > 0 && cleanSpace(el.innerText).length <= 32 && CORE_FORMAT_RE.test(cleanSpace(el.innerText)));
+            for (const hdr of headers) {
+              if (hdr.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                localHeader = cleanSpace(hdr.innerText);
+              }
+            }
+          }
+          const ctxFmt = directAttr || localHeader || activeFormatPill;
+          if (ctxFmt) formatText = cleanSpace(`${ctxFmt} ${rawWithoutTime}`);
+        }
+      }
+
       const cls = typeof block.className === 'string' ? block.className : '';
       const style = window.getComputedStyle(block);
       const disabled =
@@ -141,6 +261,7 @@ _EXTRACT_SESSIONS_JS = r"""
         style.pointerEvents === 'none' ||
         style.cursor === 'not-allowed';
 
+      const anchor = block.tagName.toLowerCase() === 'a' ? block : block.querySelector('a[href]');
       block.setAttribute('data-bot-show-idx', String(showIdx));
       candidates.push({
         dom_index: showIdx,
@@ -149,7 +270,7 @@ _EXTRACT_SESSIONS_JS = r"""
         format_text: formatText,
         status_text: rawText,
         is_available: !disabled,
-        href: block.getAttribute('href') || null,
+        href: (anchor && anchor.getAttribute('href')) || block.getAttribute('href') || null,
       });
       showIdx++;
     }
@@ -161,20 +282,37 @@ _EXTRACT_SESSIONS_JS = r"""
 
 _DETECT_LOGIN_STATE_JS = r"""
 () => {
-  const loginButtons = Array.from(document.querySelectorAll('button, a')).filter(el => {
-    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+      return false;
+    }
     const r = el.getBoundingClientRect();
-    return (txt === 'login' || txt === 'log in' || txt === 'sign in') && r.width > 20 && r.height > 15;
+    return r.width > 15 && r.height > 12;
+  };
+  const interactive = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(isVisible);
+  const loginButtons = interactive.filter(el => {
+    const txt = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return /^(login|log in|sign in)(\s*\/\s*(sign up|register))?$/.test(txt);
   });
   const hasLoginBtn = loginButtons.length > 0;
   const hasLoginModal = /log\s*in\s*or\s*sign\s*up/i.test(document.body?.innerText || '');
-  const lsKeys = Object.keys(localStorage || {});
-  const hasAuthStorage = lsKeys.some(k => /token|auth|user|session|profile|phone|zomato/i.test(k) && (localStorage.getItem(k) || '').length > 4);
+  let hasAuthStorage = false;
+  try {
+    const lsKeys = Object.keys(window.localStorage || {});
+    hasAuthStorage = lsKeys.some(k => /token|auth|user|session|profile|phone|zomato/i.test(k) && (window.localStorage.getItem(k) || '').length > 4);
+  } catch (_) {
+    hasAuthStorage = false;
+  }
+  const hasProfileIndicator = interactive.some(el => /profile|account|logout|sign out|my bookings/i.test((el.innerText || el.getAttribute('aria-label') || '').toLowerCase()));
+  const pageHydrated = interactive.length > 0 || hasAuthStorage || hasLoginModal;
   return {
-    logged_in: !hasLoginBtn && !hasLoginModal,
+    logged_in: pageHydrated && !hasLoginBtn && !hasLoginModal && (hasAuthStorage || hasProfileIndicator || interactive.length >= 3),
     has_login_button: hasLoginBtn,
     has_login_modal: hasLoginModal,
     has_auth_storage: hasAuthStorage,
+    page_hydrated: pageHydrated,
   };
 }
 """
@@ -240,18 +378,24 @@ async def _save_screenshot(page: Page, cfg: BotConfig, tag: str) -> str | None:
 
 async def detect_captcha_or_block(page: Page) -> str | None:
     """Return challenge description if a CAPTCHA/anti-bot page is active, else None."""
+    current_url = (page.url or "").lower()
+    if "/cdn-cgi/challenge" in current_url or "cf-chl" in current_url:
+        return "Cloudflare challenge URL detected"
     try:
         return await page.evaluate(_CAPTCHA_DETECT_JS)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("CAPTCHA probe failed on %s: %s", page.url, exc)
         return None
 
 
-async def _handle_captcha_if_present(page: Page, cfg: BotConfig) -> bool:
+async def _handle_captcha_if_present(page: Page, cfg: BotConfig, *, http_status: int | None = None) -> bool:
     """Detect CAPTCHA/anti-bot block, notify via ntfy, and pause for manual resolution.
 
     Never attempts to solve, click through, or bypass any challenge.
     """
     reason = await detect_captcha_or_block(page)
+    if not reason and http_status in (403, 429):
+        reason = f"HTTP {http_status} anti-bot / rate-limit block from District"
     if not reason:
         return False
 
@@ -286,8 +430,15 @@ async def check_login_status(page: Page) -> dict[str, Any]:
     """Inspect current page DOM/storage for active District authentication."""
     try:
         return await page.evaluate(_DETECT_LOGIN_STATE_JS)
-    except Exception:  # noqa: BLE001
-        return {"logged_in": False, "has_login_button": True, "has_login_modal": False, "has_auth_storage": False}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to inspect District login status: %s", exc)
+        return {
+            "logged_in": False,
+            "has_login_button": True,
+            "has_login_modal": False,
+            "has_auth_storage": False,
+            "page_hydrated": False,
+        }
 
 
 async def run_login_flow(cfg: BotConfig) -> bool:
@@ -312,13 +463,21 @@ async def run_login_flow(cfg: BotConfig) -> bool:
                     "2. Confirm your profile icon / logged-in state appears in the top bar.\n"
                 )
 
-            await asyncio.to_thread(input, "Press ENTER here once logged in to verify session persistence... ")
+            try:
+                await asyncio.to_thread(input, "Press ENTER here once logged in to verify session persistence... ")
+            except EOFError:
+                logger.info("EOF received on stdin; proceeding directly to session verification.")
 
-            await page.reload(wait_until="domcontentloaded")
-            await page.wait_for_timeout(1500)
-            state_after_reload = await check_login_status(page)
-            cookies = await context.cookies()
-            logger.info("Reload login state=%s (cookies=%d)", state_after_reload, len(cookies))
+            if not page.is_closed():
+                try:
+                    await page.reload(wait_until="domcontentloaded")
+                    await page.wait_for_timeout(1500)
+                    await _handle_captcha_if_present(page, cfg)
+                    state_after_reload = await check_login_status(page)
+                    cookies = await context.cookies()
+                    logger.info("Reload login state=%s (cookies=%d)", state_after_reload, len(cookies))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Reload check skipped (%s); verifying persisted profile on disk...", exc)
         finally:
             await context.close()
 
@@ -326,38 +485,42 @@ async def run_login_flow(cfg: BotConfig) -> bool:
         verify_context = await _launch_firefox_context(p, cfg, headless_override=True)
         try:
             verify_page = await _get_primary_page(verify_context, cfg)
-            await verify_page.goto(f"{cfg.browser.base_url.rstrip('/')}/movies/", wait_until="domcontentloaded")
+            resp = await verify_page.goto(f"{cfg.browser.base_url.rstrip('/')}/movies/", wait_until="domcontentloaded")
             await verify_page.wait_for_timeout(2000)
+            verify_block = await detect_captcha_or_block(verify_page)
+            if verify_block or (resp and resp.status in (403, 429)):
+                logger.warning("Verification page hit anti-bot challenge (%s); cannot confirm login state.", verify_block or resp.status)
+                return False
             persisted_state = await check_login_status(verify_page)
             cookies_after = await verify_context.cookies()
         finally:
             await verify_context.close()
 
-    if persisted_state.get("logged_in"):
+    if persisted_state.get("logged_in") and (persisted_state.get("has_auth_storage") or len(cookies_after) > 0):
         print(f"\n[VERIFIED] Session persisted cleanly in {profile_path} ({len(cookies_after)} cookies).")
         return True
 
     print(
-        "\n[WARNING] 'Login' button still visible after restarting Firefox profile.\n"
+        "\n[WARNING] 'Login' button still visible (or session unconfirmed) after restarting Firefox profile.\n"
         "If you did not complete OTP login yet, run '--login' again."
     )
     return False
 
 
-async def _discover_movie_url(page: Page, cfg: BotConfig) -> str | None:
-    """Resolve the Chennai movie URL from direct config or District's movies homepage."""
+async def _discover_movie_url(page: Page, cfg: BotConfig, *, ignore_direct_url: bool = False) -> str | None:
+    """Resolve the city-scoped movie URL from direct config or District's movies homepage."""
     city_slug = re.sub(r"[^a-z0-9]+", "-", cfg.target.city.lower()).strip("-")
-    if cfg.target.direct_movie_url:
+    if cfg.target.direct_movie_url and not ignore_direct_url:
         return cfg.target.direct_movie_url
 
     movies_home = f"{cfg.browser.base_url.rstrip('/')}/movies/"
-    await page.goto(movies_home, wait_until="domcontentloaded")
+    resp = await page.goto(movies_home, wait_until="domcontentloaded")
     await page.wait_for_timeout(1200)
-    await _handle_captcha_if_present(page, cfg)
+    await _handle_captcha_if_present(page, cfg, http_status=resp.status if resp else None)
 
     links: list[dict[str, str]] = await page.evaluate(
         """() => Array.from(document.querySelectorAll('a[href*="/movies/"]')).map(a => ({
-            text: (a.innerText || '').replace(/\\s+/g, ' ').trim(),
+            text: [a.innerText, a.getAttribute('aria-label'), a.querySelector('img[alt]')?.getAttribute('alt')].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim(),
             href: a.getAttribute('href') || ''
         }))"""
     )
@@ -367,7 +530,6 @@ async def _discover_movie_url(page: Page, cfg: BotConfig) -> str | None:
             continue
         if match_movie_title(item["text"], cfg.target) or match_movie_title(href.replace("-", " "), cfg.target):
             full = href if href.startswith("http") else f"{cfg.browser.base_url.rstrip('/')}{href}"
-            # Rewrite generic movie URL to city-scoped Chennai URL when needed
             if f"-in-{city_slug}-" not in full and "-movie-tickets-MV" in full:
                 full = full.replace("-movie-tickets-MV", f"-movie-tickets-in-{city_slug}-MV")
             elif f"-in-{city_slug}-" not in full and "-movie-tickets-in-" in full:
@@ -384,7 +546,7 @@ async def _ensure_target_date_selected(page: Page, cfg: BotConfig) -> tuple[bool
     """
     try:
         await page.wait_for_selector(
-            'a[class*="cinemaDates" i], a[href*="fromdate="], [class*="movieDateText" i]',
+            'a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [data-date]',
             timeout=8000,
         )
     except PlaywrightTimeoutError:
@@ -413,39 +575,95 @@ async def _ensure_target_date_selected(page: Page, cfg: BotConfig) -> tuple[bool
         else:
             logger.info("Clicking target date pill %r", matched["text"])
             await page.locator(f'[data-bot-date-idx="{matched["dom_idx"]}"]').first.click()
-        await page.wait_for_selector('li[class*="movieSessions" i], [data-time-selection]', timeout=10000)
+        await page.wait_for_selector('li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]', timeout=10000)
 
     return True, matched["text"]
+
+
+async def _try_activate_format_filter_tab(page: Page, required_format: str | None) -> bool:
+    """Click an inactive page-level format filter pill if District hid non-default formats behind tabs."""
+    if not required_format or required_format.strip().lower() in {"", "any", "all"}:
+        return False
+
+    pills: list[dict[str, Any]] = await page.evaluate(
+        """() => {
+            const rowSel = 'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i]';
+            const timeRe = /\\b\\d{1,2}:\\d{2}\\s*(?:AM|PM)\\b/i;
+            const fmtRe = /\\b(imax\\s*2d|imax\\s*3d|imax|4dx|mx4d|screenx|ice|pxl|p\\[xl\\]|3d|2d)\\b/i;
+            document.querySelectorAll('[data-bot-fmt-idx]').forEach(el => el.removeAttribute('data-bot-fmt-idx'));
+            const out = [];
+            let idx = 0;
+            for (const el of document.querySelectorAll('button, [role="tab"], [role="button"], li, span')) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10 || el.closest(rowSel)) continue;
+                const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (!txt || txt.length > 35 || timeRe.test(txt) || !fmtRe.test(txt)) continue;
+                const cls = typeof el.className === 'string' ? el.className : '';
+                const active = el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true' || /\\b(active|selected)\\b/i.test(cls);
+                if (active) continue;
+                el.setAttribute('data-bot-fmt-idx', String(idx));
+                out.push({ idx, text: txt });
+                idx++;
+            }
+            return out;
+        }"""
+    )
+
+    for pill in pills:
+        if match_format(pill["text"], required_format):
+            logger.info("Switching format filter tab to %r for target format %r", pill["text"], required_format)
+            await page.locator(f'[data-bot-fmt-idx="{pill["idx"]}"]').first.click()
+            await page.wait_for_timeout(350)
+            return True
+    return False
 
 
 async def _find_matching_showtimes(page: Page, cfg: BotConfig) -> list[MatchedShowtime]:
     """Extract all showtimes in one DOM pass and run strict theatre/format/window ranking."""
     try:
-        await page.wait_for_selector('li[class*="movieSessions" i], [data-time-selection]', timeout=8000)
+        await page.wait_for_selector(
+            'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]',
+            timeout=8000,
+        )
     except PlaywrightTimeoutError:
         return []
 
+    def _to_candidates(raw_list: list[dict[str, Any]]) -> list[ShowtimeCandidate]:
+        return [
+            ShowtimeCandidate(
+                time_text=item["time_text"],
+                format_text=item["format_text"],
+                theatre_name=item["theatre_name"],
+                status_text=item["status_text"],
+                is_available=bool(item["is_available"]),
+                dom_index=int(item["dom_index"]),
+                href=item.get("href"),
+            )
+            for item in raw_list
+        ]
+
     raw_list: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
-    candidates = [
-        ShowtimeCandidate(
-            time_text=item["time_text"],
-            format_text=item["format_text"],
-            theatre_name=item["theatre_name"],
-            status_text=item["status_text"],
-            is_available=bool(item["is_available"]),
-            dom_index=int(item["dom_index"]),
-            href=item.get("href"),
-        )
-        for item in raw_list
-    ]
-    return match_and_rank_showtimes(candidates, cfg.target)
+    ranked = match_and_rank_showtimes(_to_candidates(raw_list), cfg.target)
+    if not ranked and await _try_activate_format_filter_tab(page, cfg.target.format_strict):
+        raw_list = await page.evaluate(_EXTRACT_SESSIONS_JS)
+        ranked = match_and_rank_showtimes(_to_candidates(raw_list), cfg.target)
+    return ranked
 
 
 async def _handle_optional_seat_count_prompt(page: Page, seat_count: int) -> None:
     """Handle optional seat-quantity modal if District prompts before showing the seat grid."""
     try:
         has_modal = await page.evaluate(
-            """() => /how many seats|select seats/i.test(document.body?.innerText || '') && !document.querySelector('span.available[role="button"], [aria-label*="seat" i]')"""
+            """() => {
+                const promptRe = /how many seats|number of seats|select\\s+(?:no\\.?\\s*of\\s*)?seats/i;
+                const dlg = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="popup" i], [class*="drawer" i]'))
+                    .find(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 50 && r.height > 50 && promptRe.test(el.innerText || '');
+                    });
+                if (dlg) return true;
+                return promptRe.test(document.body?.innerText || '') && !document.querySelector('span.available[role="button"], [aria-label*="seat" i]');
+            }"""
         )
         if not has_modal:
             return
@@ -455,22 +673,22 @@ async def _handle_optional_seat_count_prompt(page: Page, seat_count: int) -> Non
         proceed = page.locator('button:has-text("Select Seats"), button:has-text("Proceed"), button:has-text("Continue")').first
         if await proceed.count() > 0:
             await proceed.click()
-    except Exception:  # noqa: BLE001
-        return
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Optional seat-count prompt handling skipped: %s", exc)
 
 
 async def _extract_and_score_seats(page: Page, cfg: BotConfig) -> SeatSelectionResult:
     """Run one single page.evaluate() DOM pass and score seats in Python."""
     await page.wait_for_function(
         """() => Boolean(
-            document.querySelector('span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i]') ||
-            /how many seats/i.test(document.body?.innerText || '')
+            document.querySelector('span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span') ||
+            /how many seats|number of seats/i.test(document.body?.innerText || '')
         )""",
         timeout=15000,
     )
     await _handle_optional_seat_count_prompt(page, cfg.target.seat_count)
     await page.wait_for_selector(
-        'span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i]',
+        'span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span',
         timeout=15000,
     )
 
@@ -546,12 +764,16 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                 const url = window.location.href || '';
                 const text = (document.body?.innerText || '').toLowerCase();
                 const hasLoginModal = /log\\s*in\\s*or\\s*sign\\s*up|send otp via/i.test(text);
+                const errMatch = text.match(/(cannot leave a single|single\\s*(?:vacant\\s*)?seat|seats?\\s*(?:are\\s*)?no longer available|already\\s*booked)/i);
                 const isCheckoutUrl = /checkout|payment|order|summary|review/i.test(url);
                 const hasCheckoutUi = /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining/i.test(text);
                 const acceptOrSkip = Array.from(document.querySelectorAll('button')).find(b => {
+                    if (b.getAttribute('data-bot-clicked') === '1') return false;
+                    const r = b.getBoundingClientRect();
+                    if (r.width <= 4 || r.height <= 4) return false;
                     const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
                     if (/pay|upi|card|wallet|netbanking|confirm payment|place order/.test(t)) return false;
-                    return /^(accept|i agree|agree|skip|no thanks|skip & continue|proceed to pay)$/.test(t);
+                    return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
                 });
                 if (acceptOrSkip) {
                     acceptOrSkip.setAttribute('data-bot-safe-next', '1');
@@ -559,6 +781,7 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                 return {
                     url,
                     hasLoginModal,
+                    inlineError: errMatch ? errMatch[0] : null,
                     isCheckout: isCheckoutUrl || hasCheckoutUi,
                     hasSafeNext: Boolean(acceptOrSkip),
                     safeNextText: acceptOrSkip ? (acceptOrSkip.innerText || '').trim() : ''
@@ -567,14 +790,17 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
         )
         if state["hasLoginModal"]:
             return False, "District requested OTP login at Proceed (run --login to refresh ./ff_profile)."
+        if state["inlineError"] and not state["isCheckout"]:
+            return False, f"Seat selection rejected by District: {state['inlineError']}"
         if state["isCheckout"] and not state["hasSafeNext"]:
             return True, "Seat locked at checkout/payment screen."
         if state["hasSafeNext"]:
             btn_text = state["safeNextText"]
-            # Notice: only advance past Terms/F&B upsell if NOT already on final payment page
             if not re.search(r"pay|upi|card|wallet|netbanking", btn_text, re.IGNORECASE):
                 logger.info("Advancing past intermediate modal button: %r", btn_text)
-                await page.locator('[data-bot-safe-next="1"]').first.click()
+                btn = page.locator('[data-bot-safe-next="1"]').first
+                await btn.evaluate("el => { el.setAttribute('data-bot-clicked', '1'); el.removeAttribute('data-bot-safe-next'); }")
+                await btn.click()
                 await asyncio.sleep(0.25)
                 continue
         if state["isCheckout"]:
@@ -611,14 +837,13 @@ async def run_booking_loop(
                 resp = await page.goto(movie_url, wait_until="domcontentloaded")
                 if resp and resp.status == 404 and cfg.target.direct_movie_url:
                     logger.warning("Direct movie URL returned 404; attempting dynamic discovery...")
-                    cfg_copy_url = await _discover_movie_url(page, cfg)
-                    if cfg_copy_url and cfg_copy_url != movie_url:
-                        movie_url = cfg_copy_url
-                        await page.goto(movie_url, wait_until="domcontentloaded")
+                    discovered_url = await _discover_movie_url(page, cfg, ignore_direct_url=True)
+                    if discovered_url and discovered_url != movie_url:
+                        movie_url = discovered_url
+                        resp = await page.goto(movie_url, wait_until="domcontentloaded")
 
-                await _handle_captcha_if_present(page, cfg)
+                await _handle_captcha_if_present(page, cfg, http_status=resp.status if resp else None)
 
-                page_title = await page.title()
                 h1_text = await page.evaluate(
                     "() => (document.querySelector('h1')?.innerText || document.title || '').trim()"
                 )
@@ -641,7 +866,6 @@ async def run_booking_loop(
                             best_show.delta_minutes,
                             cand.format_text,
                         )
-                        # ZERO artificial sleep once showtime is detected!
                         await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
                         await _handle_captcha_if_present(page, cfg)
 
@@ -654,86 +878,110 @@ async def run_booking_loop(
                             )
                             logger.warning(reason)
                             shot = await _save_screenshot(page, cfg, "no_acceptable_seat")
+                            if once or (max_attempts is not None and attempt >= max_attempts):
+                                return BookingLockResult(
+                                    success=False,
+                                    reason=reason,
+                                    movie=h1_text or cfg.target.movie_names[0],
+                                    theatre=cand.theatre_name,
+                                    date_label=date_label,
+                                    showtime=cand.time_text,
+                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                    screenshot_path=shot,
+                                    dry_run=dry_run,
+                                )
+                        else:
+                            winner = seat_res.winner
+                            logger.info(
+                                "WINNING SEAT: %s | Tier=%s | Zone=%s (tier %d) | row_ratio=%.3f | col_ratio=%.3f | score=%.2f",
+                                winner.seat.label,
+                                winner.seat.tier_label or "STANDARD",
+                                winner.zone_name,
+                                winner.priority_tier,
+                                winner.row_ratio,
+                                winner.col_ratio,
+                                winner.score,
+                            )
+
+                            seat_loc = page.locator(f'[data-bot-seat-id="{winner.seat.dom_id}"]').first
+                            await seat_loc.scroll_into_view_if_needed()
+                            await seat_loc.click()
+
+                            if dry_run:
+                                shot = await _save_screenshot(page, cfg, "dry_run_seat")
+                                logger.info("DRY RUN complete: seat %s selected; stopping before Proceed/checkout.", winner.seat.label)
+                                return BookingLockResult(
+                                    success=True,
+                                    reason="Dry run selected best seat without holding at checkout.",
+                                    movie=h1_text or cfg.target.movie_names[0],
+                                    theatre=cand.theatre_name,
+                                    date_label=date_label,
+                                    showtime=cand.time_text,
+                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                    seat_label=winner.seat.label,
+                                    tier_label=winner.seat.tier_label,
+                                    checkout_url=page.url,
+                                    screenshot_path=shot,
+                                    dry_run=True,
+                                )
+
+                            locked, checkout_note = await _proceed_to_checkout_stop(page, cfg)
+                            shot = await _save_screenshot(page, cfg, "checkout_locked" if locked else "checkout_issue")
+                            checkout_url = page.url
+
+                            if locked:
+                                payload = build_seat_locked_payload(
+                                    cfg.notifications,
+                                    movie=h1_text or cfg.target.movie_names[0],
+                                    theatre=cand.theatre_name,
+                                    showtime=cand.time_text,
+                                    seat_label=winner.seat.label,
+                                    tier_label=winner.seat.tier_label,
+                                    date_label=date_label,
+                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                    checkout_url=checkout_url,
+                                )
+                                await send_ntfy(payload)
+                                logger.info("HARD STOP AT CHECKOUT (payment NOT submitted). %s", checkout_note)
+                                if wait_on_lock and not cfg.browser.headless:
+                                    print(
+                                        "\n" + "=" * 72 + "\n"
+                                        f"SEAT LOCKED AT CHECKOUT: {winner.seat.label} ({cand.time_text})\n"
+                                        f"Theatre: {cand.theatre_name}\n"
+                                        f"Checkout URL: {checkout_url}\n"
+                                        "Complete payment manually in Firefox or District app on your phone.\n"
+                                        + "=" * 72
+                                    )
+                                    try:
+                                        await asyncio.to_thread(input, "Press ENTER when finished to close Firefox... ")
+                                    except EOFError:
+                                        pass
+
+                                return BookingLockResult(
+                                    success=True,
+                                    reason=checkout_note,
+                                    movie=h1_text or cfg.target.movie_names[0],
+                                    theatre=cand.theatre_name,
+                                    date_label=date_label,
+                                    showtime=cand.time_text,
+                                    format_label=cand.format_text or (cfg.target.format_strict or ""),
+                                    seat_label=winner.seat.label,
+                                    tier_label=winner.seat.tier_label,
+                                    checkout_url=checkout_url,
+                                    screenshot_path=shot,
+                                    dry_run=False,
+                                )
+
+                            await send_ntfy(
+                                build_captcha_payload(
+                                    cfg.notifications,
+                                    reason=checkout_note,
+                                    page_url=checkout_url,
+                                    mode=cfg.mode,
+                                )
+                            )
                             return BookingLockResult(
                                 success=False,
-                                reason=reason,
-                                movie=h1_text or cfg.target.movie_names[0],
-                                theatre=cand.theatre_name,
-                                date_label=date_label,
-                                showtime=cand.time_text,
-                                format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                screenshot_path=shot,
-                                dry_run=dry_run,
-                            )
-
-                        winner = seat_res.winner
-                        logger.info(
-                            "WINNING SEAT: %s | Tier=%s | Zone=%s (tier %d) | row_ratio=%.3f | col_ratio=%.3f | score=%.2f",
-                            winner.seat.label,
-                            winner.seat.tier_label or "STANDARD",
-                            winner.zone_name,
-                            winner.priority_tier,
-                            winner.row_ratio,
-                            winner.col_ratio,
-                            winner.score,
-                        )
-
-                        seat_loc = page.locator(f'[data-bot-seat-id="{winner.seat.dom_id}"]').first
-                        await seat_loc.scroll_into_view_if_needed()
-                        await seat_loc.click()
-
-                        if dry_run:
-                            shot = await _save_screenshot(page, cfg, "dry_run_seat")
-                            logger.info("DRY RUN complete: seat %s selected; stopping before Proceed/checkout.", winner.seat.label)
-                            return BookingLockResult(
-                                success=True,
-                                reason="Dry run selected best seat without holding at checkout.",
-                                movie=h1_text or cfg.target.movie_names[0],
-                                theatre=cand.theatre_name,
-                                date_label=date_label,
-                                showtime=cand.time_text,
-                                format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                seat_label=winner.seat.label,
-                                tier_label=winner.seat.tier_label,
-                                checkout_url=page.url,
-                                screenshot_path=shot,
-                                dry_run=True,
-                            )
-
-                        locked, checkout_note = await _proceed_to_checkout_stop(page, cfg)
-                        shot = await _save_screenshot(page, cfg, "checkout_locked" if locked else "checkout_issue")
-                        checkout_url = page.url
-
-                        if locked:
-                            payload = build_seat_locked_payload(
-                                cfg.notifications,
-                                movie=h1_text or cfg.target.movie_names[0],
-                                theatre=cand.theatre_name,
-                                showtime=cand.time_text,
-                                seat_label=winner.seat.label,
-                                tier_label=winner.seat.tier_label,
-                                date_label=date_label,
-                                format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                checkout_url=checkout_url,
-                            )
-                            await send_ntfy(payload)
-                            logger.info("HARD STOP AT CHECKOUT (payment NOT submitted). %s", checkout_note)
-                            if wait_on_lock and not cfg.browser.headless:
-                                print(
-                                    "\n" + "=" * 72 + "\n"
-                                    f"SEAT LOCKED AT CHECKOUT: {winner.seat.label} ({cand.time_text})\n"
-                                    f"Theatre: {cand.theatre_name}\n"
-                                    f"Checkout URL: {checkout_url}\n"
-                                    "Complete payment manually in Firefox or District app on your phone.\n"
-                                    + "=" * 72
-                                )
-                                try:
-                                    await asyncio.to_thread(input, "Press ENTER when finished to close Firefox... ")
-                                except EOFError:
-                                    pass
-
-                            return BookingLockResult(
-                                success=True,
                                 reason=checkout_note,
                                 movie=h1_text or cfg.target.movie_names[0],
                                 theatre=cand.theatre_name,
@@ -746,37 +994,13 @@ async def run_booking_loop(
                                 screenshot_path=shot,
                                 dry_run=False,
                             )
-
-                        # Proceed triggered login modal or unexpected prompt
-                        await send_ntfy(
-                            build_captcha_payload(
-                                cfg.notifications,
-                                reason=checkout_note,
-                                page_url=checkout_url,
-                                mode=cfg.mode,
-                            )
+                    else:
+                        logger.info(
+                            "Date %r open, but no available %s show at matching target theatre(s) within window around %s.",
+                            date_label,
+                            cfg.target.format_strict or "ANY",
+                            cfg.target.preferred_time,
                         )
-                        return BookingLockResult(
-                            success=False,
-                            reason=checkout_note,
-                            movie=h1_text or cfg.target.movie_names[0],
-                            theatre=cand.theatre_name,
-                            date_label=date_label,
-                            showtime=cand.time_text,
-                            format_label=cand.format_text or (cfg.target.format_strict or ""),
-                            seat_label=winner.seat.label,
-                            tier_label=winner.seat.tier_label,
-                            checkout_url=checkout_url,
-                            screenshot_path=shot,
-                            dry_run=False,
-                        )
-
-                    logger.info(
-                        "Date %r open, but no available %s show at PVR Palazzo within window around %s.",
-                        date_label,
-                        cfg.target.format_strict or "ANY",
-                        cfg.target.preferred_time,
-                    )
 
                 if max_attempts is not None and attempt >= max_attempts:
                     return BookingLockResult(

@@ -11,28 +11,23 @@ object AlarmPreferences {
     private const val KEY_STATUS_DETAIL = "listener_status_detail"
     private const val KEY_LAST_EVENT = "last_event_summary"
 
-    const val DEFAULT_TOPIC = "district-palazzo-dune3-chennai-alert"
+    const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
     const val DEFAULT_SERVER = "https://ntfy.sh"
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun sanitizeTopic(raw: String): String {
-        val cleaned = raw.trim()
-            .trimStart('/')
-            .replace(Regex("\\s+"), "-")
-            .replace(Regex("[^A-Za-z0-9_-]"), "")
-        return cleaned.ifEmpty { DEFAULT_TOPIC }
-    }
+    fun sanitizeTopic(raw: String): String = TopicSanitizer.sanitize(raw, DEFAULT_TOPIC)
 
     fun getTopic(context: Context): String {
         val raw = prefs(context).getString(KEY_TOPIC, DEFAULT_TOPIC) ?: DEFAULT_TOPIC
         return sanitizeTopic(raw)
     }
 
-    fun setTopic(context: Context, topic: String) {
+    fun setTopic(context: Context, topic: String): String {
         val cleaned = sanitizeTopic(topic)
         prefs(context).edit().putString(KEY_TOPIC, cleaned).apply()
+        return cleaned
     }
 
     fun isListenerEnabled(context: Context): Boolean =

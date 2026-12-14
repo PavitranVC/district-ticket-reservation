@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 
 const scorer = require("../lib/seat_scorer.js");
 
-function buildGrid({ rows = 10, cols = 15, aisleAfterCol = null, bottomScreen = true, booked = new Set(), rowTiers = {} }) {
+function buildGrid({ rows = 10, cols = 15, aisleAfterCol = null, aisleGap = 38, bottomScreen = true, booked = new Set(), rowTiers = {} }) {
   const seats = [];
   const rowNames = "ABCDEFGHIJKLMNO".split("");
   let id = 0;
@@ -13,7 +13,7 @@ function buildGrid({ rows = 10, cols = 15, aisleAfterCol = null, bottomScreen = 
     const tier = rowTiers[rowName] || "ELITE";
     const y = 100 + r * 38;
     for (let c = 1; c <= cols; c++) {
-      const aisleOffset = aisleAfterCol && c > aisleAfterCol ? 38 : 0;
+      const aisleOffset = aisleAfterCol && c > aisleAfterCol ? aisleGap : 0;
       const x = 60 + (c - 1) * 36 + aisleOffset;
       const label = `${rowName}${c}`;
       seats.push({
@@ -57,8 +57,6 @@ describe("selectBestSeatGroup", () => {
   });
 
   it("selects N adjacent seats in the same row without crossing booked seats", () => {
-    // Bottom screen -> row E is right in middle (rowRatio ~0.5)
-    // Book E8 so 3 adjacent seats cannot span E7-E8-E9
     const booked = new Set(["E8"]);
     const { seats, screen } = buildGrid({
       rows: 9,
@@ -71,15 +69,11 @@ describe("selectBestSeatGroup", () => {
     assert.ok(res.winner);
     assert.equal(res.winner.seats.length, 3);
     assert.ok(!res.winner.labels.includes("E8"));
-    // Either picks E5-E7, E9-E11, or another full middle row like D/F cols 7-9
     const rowsUsed = new Set(res.winner.seats.map((s) => s.row_label));
     assert.equal(rowsUsed.size, 1);
   });
 
-  it("never bridges an aisle gap when picking adjacent multi-seats", () => {
-    // Aisle gap after col 7; make all seats except F6, F7, F8, F9 booked
-    // Only 2 seats exist on left of aisle (F6, F7) and 2 on right (F8, F9).
-    // Requesting 3 adjacent seats MUST NOT bridge F7 -> F8 across the aisle!
+  it("never bridges an aisle gap (even narrow 20px aisles) when picking adjacent multi-seats", () => {
     const allLabels = [];
     for (const r of ["A", "B", "C", "D", "E", "F", "G", "H", "I"]) {
       for (let c = 1; c <= 14; c++) {
@@ -92,6 +86,7 @@ describe("selectBestSeatGroup", () => {
       rows: 9,
       cols: 14,
       aisleAfterCol: 7,
+      aisleGap: 20,
       bottomScreen: true,
       booked
     });
@@ -104,13 +99,25 @@ describe("selectBestSeatGroup", () => {
     assert.deepEqual(res2.winner.labels, ["F6", "F7"]);
   });
 
+  it("rejects duplicate overlapping seat coordinates in multi-seat blocks", () => {
+    const seats = [
+      { dom_id: "s1", label: "E6", x: 200, y: 200, width: 30, height: 30, is_available: true, row_label: "E", tier_label: "ELITE" },
+      { dom_id: "s2", label: "E6-dup", x: 200, y: 200, width: 30, height: 30, is_available: true, row_label: "E", tier_label: "ELITE" },
+      { dom_id: "s3", label: "E7", x: 236, y: 200, width: 30, height: 30, is_available: true, row_label: "E", tier_label: "ELITE" }
+    ];
+    const screen = { x: 100, y: 400, width: 300, height: 20, position: "bottom" };
+    const res3 = scorer.selectBestSeatGroup(seats, 3, { outerWallExcludeRatio: 0 }, screen);
+    assert.equal(res3.winner, null);
+    const res2 = scorer.selectBestSeatGroup(seats, 2, { outerWallExcludeRatio: 0 }, screen);
+    assert.ok(res2.winner);
+    assert.deepEqual(res2.winner.labels, ["E6-dup", "E7"]);
+  });
+
   it("supports up to 6 adjacent seats and excludes outer 15% wall columns in fallback", () => {
-    // Book middle/adjacent rows except front row I (near bottom screen)
     const booked = new Set();
     for (const r of ["A", "B", "C", "D", "E", "F", "G", "H"]) {
       for (let c = 1; c <= 15; c++) booked.add(`${r}${c}`);
     }
-    // Also book center seats in I (I4..I12), leaving only outer wall cols I1, I2, I14, I15
     for (let c = 4; c <= 12; c++) booked.add(`I${c}`);
     const { seats: wallOnlySeats, screen } = buildGrid({
       rows: 9,
@@ -119,11 +126,9 @@ describe("selectBestSeatGroup", () => {
       booked
     });
 
-    // I1, I2 are colRatio 0.0 and 0.071 (< 0.15), I14, I15 are > 0.85; I3 is 0.143 (< 0.15)
     const wallRes = scorer.selectBestSeatGroup(wallOnlySeats, 2, {}, screen);
     assert.equal(wallRes.winner, null);
 
-    // Now test 6 adjacent seats in middle row E
     const { seats: openSeats, screen: openScreen } = buildGrid({
       rows: 9,
       cols: 16,

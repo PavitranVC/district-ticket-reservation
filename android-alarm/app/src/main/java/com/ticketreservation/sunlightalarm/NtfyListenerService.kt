@@ -1,5 +1,6 @@
 package com.ticketreservation.sunlightalarm
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -20,11 +24,17 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class NtfyListenerService : Service() {
 
     companion object {
+        private const val TAG = "NtfyListenerService"
+        private const val FSI_FALLBACK_DELAY_MS = 450L
+
         const val ACTION_START = "com.ticketreservation.sunlightalarm.START"
         const val ACTION_STOP = "com.ticketreservation.sunlightalarm.STOP"
         const val ACTION_STATUS_CHANGED = "com.ticketreservation.sunlightalarm.STATUS_CHANGED"
@@ -35,31 +45,70 @@ class NtfyListenerService : Service() {
         const val NOTIFICATION_ID_ALARM = 2002
 
         fun startService(context: Context) {
-            val intent = Intent(context, NtfyListenerService::class.java).apply {
+            val appContext = context.applicationContext
+            AlarmPreferences.setListenerEnabled(appContext, true)
+            val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appContext.startForegroundService(intent)
+                } else {
+                    appContext.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start NtfyListenerService", e)
+                AlarmPreferences.setListenerEnabled(appContext, false)
+                AlarmPreferences.setStatus(
+                    appContext,
+                    "START ERROR",
+                    "Could not start listener service: ${e.message ?: e.javaClass.simpleName}"
+                )
+                appContext.sendBroadcast(
+                    Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+                )
             }
         }
 
         fun stopService(context: Context) {
-            val intent = Intent(context, NtfyListenerService::class.java).apply {
+            val appContext = context.applicationContext
+            AlarmPreferences.setListenerEnabled(appContext, false)
+            val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            try {
+                appContext.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Service not running or failed to deliver STOP intent cleanly", e)
+                AlarmPreferences.setStatus(appContext, "STOPPED", "Listener stopped.")
+                appContext.sendBroadcast(
+                    Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+                )
+            }
         }
     }
 
     private val running = AtomicBoolean(false)
+    private val streamGeneration = AtomicLong(0L)
     private val seenIds = LinkedHashSet<String>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val closeExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NtfyStreamCloser").apply { isDaemon = true }
+    }
+
     private var workerThread: Thread? = null
+
     @Volatile
     private var activeConnection: HttpURLConnection? = null
+
+    @Volatile
+    private var activeReader: BufferedReader? = null
+
     @Volatile
     private var lastEventId: String? = null
+
+    @Volatile
+    private var activeTopic: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -68,58 +117,101 @@ class NtfyListenerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopEverything()
+            stopEverything(preserveStatus = false)
+            return START_NOT_STICKY
+        }
+
+        if (intent == null && !AlarmPreferences.isListenerEnabled(this)) {
+            stopSelf()
             return START_NOT_STICKY
         }
 
         val topic = AlarmPreferences.getTopic(this)
+        if (activeTopic != topic) {
+            activeTopic = topic
+            lastEventId = null
+            synchronized(seenIds) {
+                seenIds.clear()
+            }
+        }
+
         AlarmPreferences.setListenerEnabled(this, true)
         promoteToForeground("Listening on ntfy.sh/$topic")
-
-        // Restart SSE worker cleanly so topic updates apply immediately
         restartStreamLoop()
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service dataSync timeout reached (startId=$startId, type=$fgsType)")
+        AlarmPreferences.setListenerEnabled(this, false)
+        publishStatus("TIMEOUT", "Android paused background sync after 6h limit. Toggle listener to resume.")
+        stopEverything(preserveStatus = true)
+    }
+
     override fun onDestroy() {
-        running.set(false)
-        runCatching { activeConnection?.disconnect() }
-        workerThread?.interrupt()
+        stopStreamWorker()
+        SunlightAlarmCoordinator.releaseWakeLock()
+        closeExecutor.shutdownNow()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun stopEverything() {
-        running.set(false)
-        runCatching { activeConnection?.disconnect() }
-        workerThread?.interrupt()
+    private fun stopEverything(preserveStatus: Boolean) {
+        stopStreamWorker()
+        SunlightAlarmCoordinator.releaseWakeLock()
         AlarmPreferences.setListenerEnabled(this, false)
-        publishStatus("STOPPED", "Listener stopped by user.")
+        if (!preserveStatus) {
+            publishStatus("STOPPED", "Listener stopped by user.")
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun restartStreamLoop() {
+    private fun stopStreamWorker() {
         running.set(false)
-        runCatching { activeConnection?.disconnect() }
-        workerThread?.interrupt()
+        streamGeneration.incrementAndGet()
+        val connToClose = activeConnection
+        val readerToClose = activeReader
+        activeConnection = null
+        activeReader = null
+        val threadToInterrupt = workerThread
+        workerThread = null
 
+        if (connToClose != null || readerToClose != null) {
+            try {
+                closeExecutor.execute {
+                    closeStreamResources(readerToClose, connToClose)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to schedule stream close on executor", e)
+            }
+        }
+        threadToInterrupt?.interrupt()
+    }
+
+    private fun restartStreamLoop() {
+        stopStreamWorker()
         running.set(true)
-        workerThread = Thread({ runSseLoop() }, "NtfySseWorker").apply {
+        val gen = streamGeneration.incrementAndGet()
+        workerThread = Thread({ runSseLoop(gen) }, "NtfySseWorker-$gen").apply {
             isDaemon = true
             start()
         }
     }
 
-    private fun runSseLoop() {
+    private fun isCurrentWorker(gen: Long): Boolean =
+        running.get() && streamGeneration.get() == gen
+
+    private fun runSseLoop(gen: Long) {
         var backoffMs = 1000L
 
-        while (running.get()) {
+        while (isCurrentWorker(gen)) {
             val topic = AlarmPreferences.getTopic(this)
             var conn: HttpURLConnection? = null
+            var reader: BufferedReader? = null
             try {
-                publishStatus("CONNECTING", "Connecting to ntfy.sh/$topic...")
+                publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
                 val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
                 val sinceParam = lastEventId?.takeIf { it.isNotBlank() }?.let { "?since=$it" } ?: ""
                 val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse$sinceParam"
@@ -131,6 +223,10 @@ class NtfyListenerService : Service() {
                     setRequestProperty("Accept", "text/event-stream")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
+                if (!isCurrentWorker(gen)) {
+                    closeStreamResources(null, conn)
+                    break
+                }
                 activeConnection = conn
 
                 val code = conn.responseCode
@@ -138,32 +234,37 @@ class NtfyListenerService : Service() {
                     throw IllegalStateException("HTTP $code from ntfy.sh")
                 }
 
-                publishStatus("LISTENING", "Live SSE connected to ntfy.sh/$topic")
-                updateListenerNotification("Live SSE active: ntfy.sh/$topic")
+                publishStatusIfCurrent(gen, "LISTENING", "Live SSE connected to ntfy.sh/$topic")
+                if (isCurrentWorker(gen)) {
+                    updateListenerNotification("Live SSE active: ntfy.sh/$topic")
+                }
                 backoffMs = 1000L
 
-                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
-                    val dataBuilder = StringBuilder()
-                    while (running.get()) {
-                        val line = reader.readLine() ?: break
-                        if (line.isEmpty()) {
-                            if (dataBuilder.isNotEmpty()) {
-                                handleSseData(dataBuilder.toString())
-                                dataBuilder.setLength(0)
-                            }
-                        } else if (line.startsWith("data:")) {
-                            if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
-                            dataBuilder.append(line.removePrefix("data:").trim())
+                reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
+                activeReader = reader
+                val dataBuilder = StringBuilder()
+                while (isCurrentWorker(gen)) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) {
+                        if (dataBuilder.isNotEmpty()) {
+                            handleSseData(gen, dataBuilder.toString())
+                            dataBuilder.setLength(0)
                         }
+                    } else if (line.startsWith("data:")) {
+                        if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
+                        dataBuilder.append(line.removePrefix("data:").trim())
                     }
                 }
-            } catch (e: InterruptedException) {
+            } catch (_: InterruptedException) {
                 break
             } catch (e: Exception) {
-                if (!running.get()) break
+                if (!isCurrentWorker(gen)) break
                 val msg = e.message ?: e.javaClass.simpleName
-                publishStatus("RECONNECTING", "Disconnected ($msg). Retrying in ${backoffMs / 1000}s...")
-                updateListenerNotification("Reconnecting in ${backoffMs / 1000}s (ntfy.sh/$topic)")
+                Log.w(TAG, "SSE connection interrupted/failed: $msg", e)
+                publishStatusIfCurrent(gen, "RECONNECTING", "Disconnected ($msg). Retrying in ${backoffMs / 1000}s...")
+                if (isCurrentWorker(gen)) {
+                    updateListenerNotification("Reconnecting in ${backoffMs / 1000}s (ntfy.sh/$topic)")
+                }
                 try {
                     Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
@@ -171,7 +272,10 @@ class NtfyListenerService : Service() {
                 }
                 backoffMs = (backoffMs * 2).coerceAtMost(60000L)
             } finally {
-                runCatching { conn?.disconnect() }
+                closeStreamResources(reader, conn)
+                if (activeReader === reader) {
+                    activeReader = null
+                }
                 if (activeConnection === conn) {
                     activeConnection = null
                 }
@@ -179,7 +283,25 @@ class NtfyListenerService : Service() {
         }
     }
 
-    private fun handleSseData(jsonText: String) {
+    private fun closeStreamResources(reader: BufferedReader?, conn: HttpURLConnection?) {
+        if (reader != null) {
+            try {
+                reader.close()
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring SSE reader close exception: ${e.message}")
+            }
+        }
+        if (conn != null) {
+            try {
+                conn.disconnect()
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring HttpURLConnection disconnect exception: ${e.message}")
+            }
+        }
+    }
+
+    private fun handleSseData(gen: Long, jsonText: String) {
+        if (!isCurrentWorker(gen)) return
         val payload = NtfyEventFilter.parseAndFilter(jsonText) ?: return
         if (payload.id.isNotBlank()) {
             lastEventId = payload.id
@@ -195,27 +317,25 @@ class NtfyListenerService : Service() {
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(this, "Last alert ($ts): ${payload.title}")
-        publishStatus("LISTENING", "Alert received at $ts — launching sunlight alarm!")
+        publishStatusIfCurrent(gen, "LISTENING", "Alert received at $ts — launching sunlight alarm!")
         triggerSilentSunlightAlarm(payload)
     }
 
-    @Suppress("DEPRECATION")
     private fun triggerSilentSunlightAlarm(payload: NtfyAlarmPayload) {
-        // Wake screen immediately even from deep sleep
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val wakeLock = pm.newWakeLock(
-            PowerManager.FULL_WAKE_LOCK or
-                PowerManager.ACQUIRE_CAUSES_WAKEUP or
-                PowerManager.ON_AFTER_RELEASE,
-            "SunlightAlarm:UrgentWake"
-        )
-        runCatching { wakeLock.acquire(12000L) }
-
-        val alarmIntent = AlarmActivity.createIntent(
+        val session = SunlightAlarmCoordinator.beginAlarmSession(
             context = this,
             title = payload.title,
             message = payload.message,
-            checkoutUrl = payload.clickUrl
+            checkoutUrl = payload.clickUrl,
+            wakeScreen = true
+        )
+
+        val alarmIntent = AlarmActivity.createIntent(
+            context = this,
+            title = session.title,
+            message = session.message,
+            checkoutUrl = session.checkoutUrl,
+            alertId = session.alertId
         )
 
         val fullScreenPendingIntent = PendingIntent.getActivity(
@@ -225,34 +345,104 @@ class NtfyListenerService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val isLockedOrScreenOff = km.isKeyguardLocked || !pm.isInteractive
+        val canOverlay = SunlightOverlayManager.canShowOverlay(this)
+        val canFullScreenIntent = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
+
+        val notifBuilder = NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_sun_alarm)
-            .setContentTitle(payload.title)
-            .setContentText(payload.message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(payload.message))
+            .setContentTitle(session.title)
+            .setContentText(session.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(session.message))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setSilent(true)
             .setSound(null)
             .setAutoCancel(true)
-            .setFullScreenIntent(fullScreenPendingIntent, true)
             .setContentIntent(fullScreenPendingIntent)
-            .build()
 
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID_ALARM, notification)
+        if (isLockedOrScreenOff || !canOverlay) {
+            notifBuilder.setFullScreenIntent(fullScreenPendingIntent, true)
+        }
 
-        // Draw real TYPE_APPLICATION_OVERLAY window so it pops over ANY app when unlocked
-        if (SunlightOverlayManager.canShowOverlay(this)) {
-            SunlightOverlayManager.show(
-                context = this,
-                title = payload.title,
-                message = payload.message,
-                checkoutUrl = payload.clickUrl
+        try {
+            nm.notify(NOTIFICATION_ID_ALARM, notifBuilder.build())
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to post alarm notification", e)
+            publishStatus("ALARM ERROR", "Notification failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        if (!isLockedOrScreenOff) {
+            if (canOverlay) {
+                SunlightOverlayManager.show(
+                    context = this,
+                    alertId = session.alertId,
+                    title = session.title,
+                    message = session.message,
+                    checkoutUrl = session.checkoutUrl,
+                    startedAtMs = session.startedAtMs,
+                    onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
+                )
+            } else {
+                startAlarmActivitySafe(alarmIntent)
+            }
+            return
+        }
+
+        if (!canFullScreenIntent) {
+            Log.w(TAG, "USE_FULL_SCREEN_INTENT denied on API 34+; launching fallback alarm presentation")
+            if (canOverlay) {
+                SunlightOverlayManager.show(
+                    context = this,
+                    alertId = session.alertId,
+                    title = session.title,
+                    message = session.message,
+                    checkoutUrl = session.checkoutUrl,
+                    startedAtMs = session.startedAtMs,
+                    onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
+                )
+            } else {
+                startAlarmActivitySafe(alarmIntent)
+            }
+            return
+        }
+
+        mainHandler.postDelayed({
+            if (SunlightAlarmCoordinator.isAlertActive(session.alertId) &&
+                !SunlightAlarmCoordinator.isActivityShowing(session.alertId)
+            ) {
+                Log.w(TAG, "FullScreenIntent did not open AlarmActivity within ${FSI_FALLBACK_DELAY_MS}ms; triggering fallback")
+                if (canOverlay) {
+                    SunlightOverlayManager.show(
+                        context = this,
+                        alertId = session.alertId,
+                        title = session.title,
+                        message = session.message,
+                        checkoutUrl = session.checkoutUrl,
+                        startedAtMs = session.startedAtMs,
+                        onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
+                    )
+                } else {
+                    startAlarmActivitySafe(alarmIntent)
+                }
+            }
+        }, FSI_FALLBACK_DELAY_MS)
+    }
+
+    private fun startAlarmActivitySafe(alarmIntent: Intent) {
+        try {
+            startActivity(alarmIntent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start AlarmActivity directly from background service", e)
+            publishStatus(
+                "ALARM ERROR",
+                "Background activity launch blocked (${e.javaClass.simpleName}). Grant Display Over Apps for instant popups."
             )
-        } else {
-            runCatching { startActivity(alarmIntent) }
         }
     }
 
@@ -318,8 +508,17 @@ class NtfyListenerService : Service() {
     }
 
     private fun updateListenerNotification(text: String) {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID_LISTENER, buildListenerNotification(text))
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID_LISTENER, buildListenerNotification(text))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to update listener notification", e)
+        }
+    }
+
+    private fun publishStatusIfCurrent(gen: Long, status: String, detail: String) {
+        if (!isCurrentWorker(gen)) return
+        publishStatus(status, detail)
     }
 
     private fun publishStatus(status: String, detail: String) {

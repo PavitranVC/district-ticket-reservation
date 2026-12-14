@@ -4,13 +4,56 @@ const assert = require("node:assert/strict");
 const theatres = require("../lib/theatres.js");
 const matcher = require("../lib/matcher.js");
 
-describe("theatres presets", () => {
+describe("theatres presets and config normalization", () => {
   it("contains all expected Chennai and Vellore theatres", () => {
     const chennai = theatres.getTheatresByRegion("Chennai");
     const vellore = theatres.getTheatresByRegion("Vellore");
     assert.equal(chennai.length, 10);
     assert.equal(vellore.length, 5);
     assert.equal(theatres.getTheatresByRegion("Chennai + Vellore").length, 15);
+  });
+
+  it("normalizes invalid jitter bounds, seatCount, zero window, and ntfyTopic", () => {
+    const cfg = theatres.normalizeConfig({
+      jitterMinSeconds: 90,
+      jitterMaxSeconds: 20,
+      seatCount: 99,
+      timeWindowMinutes: 0,
+      ntfyTopic: " ///my secret topic!! "
+    });
+    assert.equal(cfg.jitterMinSeconds, 90);
+    assert.equal(cfg.jitterMaxSeconds, 90);
+    assert.equal(cfg.seatCount, 6);
+    assert.equal(cfg.timeWindowMinutes, 0);
+    assert.equal(cfg.ntfyTopic, "my-secret-topic");
+    assert.equal(theatres.sanitizeNtfyTopic("   /// !!!   "), "");
+    assert.equal(theatres.sanitizeNtfyTopic("/my / topic!!"), "my-topic");
+  });
+
+  it("resolves target city slugs and rewrites direct movie URL for Vellore vs dual-city", () => {
+    assert.deepEqual(
+      theatres.getTargetCitySlugs({
+        region: "Vellore",
+        selectedTheatreIds: ["pvr-velocity-silk-mill"],
+        customTheatreKeywords: ""
+      }),
+      ["vellore"]
+    );
+    assert.deepEqual(
+      theatres.getTargetCitySlugs({
+        region: "Chennai + Vellore",
+        selectedTheatreIds: ["pvr-palazzo-nexus-vijaya", "galaxy-cinemas-katpadi"],
+        customTheatreKeywords: ""
+      }),
+      ["chennai", "vellore"]
+    );
+    assert.equal(
+      theatres.rewriteMovieUrlForCity(
+        "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332",
+        "vellore"
+      ),
+      "https://www.district.in/movies/dune-part-three-movie-tickets-in-vellore-MV207332"
+    );
   });
 });
 
@@ -39,7 +82,7 @@ describe("matchTheatre", () => {
     assert.equal(matcher.matchTheatre("INOX National, Arcot Road", opts), false);
   });
 
-  it("matches AGS variants, INOX, Cinepolis, and custom keywords", () => {
+  it("matches AGS, INOX, Cinepolis, Vellore Galaxy Theatre/Multiplex, and custom keywords", () => {
     assert.equal(
       matcher.matchTheatre("AGS Cinemas OMR, Navallur", {
         selectedTheatreIds: ["ags-cinemas-chennai"],
@@ -62,6 +105,13 @@ describe("matchTheatre", () => {
       true
     );
     assert.equal(
+      matcher.matchTheatre("Galaxy Multiplex", {
+        selectedTheatreIds: ["galaxy-cinemas-katpadi"],
+        customTheatreKeywords: ""
+      }),
+      true
+    );
+    assert.equal(
       matcher.matchTheatre("Rohini Silver Screens, Koyambedu", {
         selectedTheatreIds: [],
         customTheatreKeywords: "rohini, broadway"
@@ -72,31 +122,37 @@ describe("matchTheatre", () => {
 });
 
 describe("matchFormat", () => {
-  it("strictly validates IMAX 2D, 2D, 3D, 4DX, ICE, and Any", () => {
+  it("strictly validates IMAX 2D, 2D, 3D, 4DX, ICE, and Any without substring false positives", () => {
     assert.equal(matcher.matchFormat("IMAX 2D", "IMAX 2D"), true);
+    assert.equal(matcher.matchFormat("IMAX 2D Price 500", "IMAX 2D"), true);
     assert.equal(matcher.matchFormat("IMAX 3D", "IMAX 2D"), false);
     assert.equal(matcher.matchFormat("2D", "IMAX 2D"), false);
     assert.equal(matcher.matchFormat("IMAX 2D", "2D"), false);
     assert.equal(matcher.matchFormat("4DX", "2D"), false);
+    assert.equal(matcher.matchFormat("P[XL] 2D", "2D"), false);
     assert.equal(matcher.matchFormat("2D Dolby Atmos", "2D"), true);
+    assert.equal(matcher.matchFormat("2D Price 250", "2D"), true);
+    assert.equal(matcher.matchFormat("DOLBY ATMOS", "2D"), true);
     assert.equal(matcher.matchFormat("", "2D"), true);
     assert.equal(matcher.matchFormat("2D", "2D"), true);
     assert.equal(matcher.matchFormat("3D", "3D"), true);
     assert.equal(matcher.matchFormat("4DX 3D", "4DX"), true);
+    assert.equal(matcher.matchFormat("4DX 2D", "4DX"), true);
     assert.equal(matcher.matchFormat("ICE", "ICE"), true);
     assert.equal(matcher.matchFormat("IMAX 2D", "Any"), true);
   });
 });
 
 describe("matchDateLabel and matchAndRankShowtimes", () => {
-  it("matches target dates while ignoring clock times", () => {
+  it("matches target dates while ignoring clock times and verifying ISO month hints", () => {
     assert.equal(matcher.matchDateLabel("Sun 27 Dec", "27", "Dec"), true);
     assert.equal(matcher.matchDateLabel("2026-12-27", "27", "Dec"), true);
+    assert.equal(matcher.matchDateLabel("2026-11-27", "27", "Dec"), false);
     assert.equal(matcher.matchDateLabel("Sun 27 Nov", "27", "Dec"), false);
     assert.equal(matcher.matchDateLabel("1:27 PM", "27", "Dec"), false);
   });
 
-  it("ranks exact time matches first within ± window and skips sold out", () => {
+  it("ranks exact time matches first within ± window (including 0 window) and skips sold out", () => {
     const candidates = [
       {
         dom_index: 0,
@@ -143,5 +199,35 @@ describe("matchDateLabel and matchAndRankShowtimes", () => {
     assert.equal(ranked.length, 2);
     assert.equal(ranked[0].candidate.time_text, "1:10 PM");
     assert.equal(ranked[1].candidate.time_text, "12:55 PM");
+
+    const exactOnly = matcher.matchAndRankShowtimes(
+      [
+        {
+          dom_index: 4,
+          theatre_name: "PVR Sathyam, Royapettah",
+          time_text: "1:05 PM",
+          format_text: "2D Dolby Atmos",
+          status_text: "1:05 PM",
+          is_available: true
+        },
+        {
+          dom_index: 5,
+          theatre_name: "PVR Sathyam, Royapettah",
+          time_text: "1:10 PM",
+          format_text: "2D",
+          status_text: "1:10 PM",
+          is_available: true
+        }
+      ],
+      {
+        selectedTheatreIds: ["pvr-sathyam-royapettah"],
+        customTheatreKeywords: "",
+        showFormat: "2D",
+        preferredTime: "1:05 PM",
+        timeWindowMinutes: 0
+      }
+    );
+    assert.equal(exactOnly.length, 1);
+    assert.equal(exactOnly[0].candidate.time_text, "1:05 PM");
   });
 });

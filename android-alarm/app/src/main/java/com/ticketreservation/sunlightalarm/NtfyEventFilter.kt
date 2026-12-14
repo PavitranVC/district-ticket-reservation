@@ -1,6 +1,7 @@
 package com.ticketreservation.sunlightalarm
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 data class NtfyAlarmPayload(
@@ -14,27 +15,37 @@ data class NtfyAlarmPayload(
 
 object NtfyEventFilter {
     private val TRIGGER_KEYWORDS = listOf("dune", "locked", "test", "captcha")
-    private val CHECKOUT_URL_REGEX = Regex("""https://[^\s]+""")
+    private val CHECKOUT_URL_REGEX = Regex("""https?://[^\s<>"')\]]+""")
+
+    private fun JSONObject.optNonNullString(key: String): String =
+        if (isNull(key)) "" else optString(key, "")
 
     fun parseAndFilter(jsonLine: String): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
         if (!trimmed.startsWith("{")) return null
 
-        val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
-        val eventType = obj.optString("event", "")
+        val obj = try {
+            JSONObject(trimmed)
+        } catch (_: JSONException) {
+            return null
+        }
+
+        val eventType = obj.optNonNullString("event")
         if (eventType != "message") return null
 
-        val id = obj.optString("id", "")
-        val priority = obj.optInt("priority", 3)
-        val title = obj.optString("title", "").ifBlank { "Ticket Alert" }
-        val message = obj.optString("message", "").ifBlank { title }
+        val id = obj.optNonNullString("id")
+        val priority = if (obj.isNull("priority")) 3 else obj.optInt("priority", 3)
+        val title = obj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
+        val message = obj.optNonNullString("message").trim().ifBlank { title }
 
         val tagsList = mutableListOf<String>()
         val tagsArr: JSONArray? = obj.optJSONArray("tags")
         if (tagsArr != null) {
             for (i in 0 until tagsArr.length()) {
-                val tag = tagsArr.optString(i, "").trim()
-                if (tag.isNotEmpty()) tagsList.add(tag)
+                if (!tagsArr.isNull(i)) {
+                    val tag = tagsArr.optString(i, "").trim()
+                    if (tag.isNotEmpty()) tagsList.add(tag)
+                }
             }
         }
 
@@ -51,8 +62,11 @@ object NtfyEventFilter {
             return null
         }
 
-        val click = obj.optString("click", "").trim().ifBlank {
-            CHECKOUT_URL_REGEX.find(message)?.value
+        val rawClick = obj.optNonNullString("click").trim().ifBlank {
+            CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?')
+        }
+        val validClick = rawClick?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         }
 
         return NtfyAlarmPayload(
@@ -61,7 +75,7 @@ object NtfyEventFilter {
             message = message,
             priority = priority,
             tags = tagsList,
-            clickUrl = click?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            clickUrl = validClick
         )
     }
 }

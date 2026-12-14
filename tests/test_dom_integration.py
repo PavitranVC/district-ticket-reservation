@@ -1,9 +1,11 @@
 """Playwright DOM integration test verifying SINGLE_PASS_SEAT_EXTRACT_JS + select_best_seat."""
 
 import asyncio
+from pathlib import Path
 from playwright.async_api import async_playwright
 
-from src.config import SeatSelectionConfig
+from src.config import SeatSelectionConfig, load_config
+from src.district_bot import check_login_status, detect_captcha_or_block, run_login_flow
 from src.seat_scorer import RawSeat, ScreenBounds, SINGLE_PASS_SEAT_EXTRACT_JS, select_best_seat
 
 
@@ -127,3 +129,127 @@ def test_single_pass_dom_extract_and_scoring() -> None:
         assert 0.40 <= result.winner.row_ratio <= 0.70
 
     asyncio.run(_run())
+
+
+def test_detect_captcha_and_login_state_edge_cases() -> None:
+    async def _run() -> None:
+        async with async_playwright() as p:
+            browser = await p.firefox.launch(headless=True)
+            try:
+                page = await browser.new_page(viewport={"width": 1280, "height": 800})
+
+                # 1. Blank/unhydrated page must NOT report logged_in=True
+                await page.set_content("<html><body></body></html>")
+                blank_login = await check_login_status(page)
+                assert blank_login["logged_in"] is False
+                assert await detect_captcha_or_block(page) is None
+
+                # 2. Tiny invisible reCAPTCHA badge must NOT false-positive as CAPTCHA block;
+                # visible Login button must report logged_in=False
+                await page.set_content(
+                    """
+                    <html><body>
+                      <header>
+                        <a href="/movies">Movies</a>
+                        <a href="/events">Events</a>
+                        <button style="width:90px;height:36px;">Login</button>
+                      </header>
+                      <iframe src="https://www.google.com/recaptcha/api2/anchor" style="width:1px;height:1px;"></iframe>
+                    </body></html>
+                    """
+                )
+                assert await detect_captcha_or_block(page) is None
+                unauth = await check_login_status(page)
+                assert unauth["logged_in"] is False
+                assert unauth["has_login_button"] is True
+
+                # 3. Authenticated navbar (e.g. Profile/My Bookings) reports logged_in=True
+                # even when localStorage throws SecurityError on about:blank
+                await page.set_content(
+                    """
+                    <html><body>
+                      <header>
+                        <a href="/movies">Movies</a>
+                        <a href="/events">Events</a>
+                        <button style="width:90px;height:36px;" aria-label="Profile">My Bookings</button>
+                      </header>
+                    </body></html>
+                    """
+                )
+                authed = await check_login_status(page)
+                assert authed["logged_in"] is True
+
+                # 4. Cloudflare Turnstile / Access Denied triggers CAPTCHA detection
+                await page.set_content("<html><title>Just a moment...</title><body>Verify you are human</body></html>")
+                reason = await detect_captcha_or_block(page)
+                assert reason is not None and "Cloudflare" in reason
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_run_login_flow_handles_eof_and_verifies_persisted_session(monkeypatch, tmp_path: Path) -> None:
+    cfg = load_config(mode="demo")
+    cfg.browser.profile_dir = str(tmp_path / "ff_prof")
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.url = "https://www.district.in/movies/"
+            self._closed = False
+
+        def set_default_navigation_timeout(self, _ms: int) -> None:
+            pass
+
+        def set_default_timeout(self, _ms: int) -> None:
+            pass
+
+        async def goto(self, url: str, **_kwargs):
+            self.url = url
+            return type("Resp", (), {"status": 200})()
+
+        async def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+        async def reload(self, **_kwargs) -> None:
+            pass
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        async def evaluate(self, script: str):
+            if "edgesuite" in script:
+                return None
+            return {
+                "logged_in": True,
+                "has_login_button": False,
+                "has_login_modal": False,
+                "has_auth_storage": True,
+                "page_hydrated": True,
+            }
+
+    class FakeContext:
+        def __init__(self) -> None:
+            self.pages = [FakePage()]
+
+        async def cookies(self):
+            return [{"name": "session", "value": "xyz"}]
+
+        async def close(self) -> None:
+            pass
+
+    class FakePlaywrightCM:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            pass
+
+    async def fake_launch(_p, _cfg, *, headless_override=None):
+        return FakeContext()
+
+    monkeypatch.setattr("src.district_bot.async_playwright", lambda: FakePlaywrightCM())
+    monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": (_ for _ in ()).throw(EOFError()))
+
+    assert asyncio.run(run_login_flow(cfg)) is True

@@ -104,7 +104,7 @@
       region: "Vellore",
       label: "Galaxy Cinemas - Katpadi",
       requiredAll: ["galaxy"],
-      requiredAny: ["katpadi", "vellore", "cinemas"],
+      requiredAny: ["katpadi", "vellore", "cinemas", "theatre", "multiplex", "galaxy"],
       exclude: []
     },
     {
@@ -152,6 +152,57 @@
     ntfyTopic: "district-palazzo-dune3-chennai-alert"
   };
 
+  function sanitizeNtfyTopic(raw) {
+    return String(raw || "")
+      .trim()
+      .replace(/^\/+/, "")
+      .replace(/[^A-Za-z0-9_\s-]+/g, "")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+
+  function parseBoundedInt(value, fallback, min, max) {
+    const parsed = typeof value === "number" ? Math.trunc(value) : parseInt(String(value ?? ""), 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    let clamped = Math.max(min, parsed);
+    if (typeof max === "number") {
+      clamped = Math.min(max, clamped);
+    }
+    return clamped;
+  }
+
+  function normalizeConfig(rawConfig) {
+    const merged = Object.assign({}, DEFAULT_CONFIG, rawConfig || {});
+    const jitterMin = parseBoundedInt(merged.jitterMinSeconds, DEFAULT_CONFIG.jitterMinSeconds, 5, 600);
+    const jitterMax = Math.max(
+      jitterMin,
+      parseBoundedInt(merged.jitterMaxSeconds, DEFAULT_CONFIG.jitterMaxSeconds, 5, 600)
+    );
+
+    merged.movieNames = String(merged.movieNames || "").trim();
+    merged.directMovieUrl = String(merged.directMovieUrl || "").trim();
+    merged.region = String(merged.region || DEFAULT_CONFIG.region);
+    merged.selectedTheatreIds = Array.isArray(merged.selectedTheatreIds)
+      ? merged.selectedTheatreIds.map((id) => String(id)).filter(Boolean)
+      : DEFAULT_CONFIG.selectedTheatreIds.slice();
+    merged.customTheatreKeywords = String(merged.customTheatreKeywords || "").trim();
+    merged.showFormat = String(merged.showFormat || DEFAULT_CONFIG.showFormat);
+    merged.targetDate = String(merged.targetDate || "").trim();
+    merged.targetMonthHint = String(merged.targetMonthHint || "").trim();
+    merged.preferredTime = String(merged.preferredTime || "").trim();
+    merged.timeWindowMinutes = parseBoundedInt(merged.timeWindowMinutes, DEFAULT_CONFIG.timeWindowMinutes, 0, 180);
+    merged.seatCount = parseBoundedInt(merged.seatCount, DEFAULT_CONFIG.seatCount, 1, 6);
+    merged.excludedTiers = Array.isArray(merged.excludedTiers)
+      ? merged.excludedTiers.map((t) => String(t).trim()).filter(Boolean)
+      : DEFAULT_CONFIG.excludedTiers.slice();
+    merged.jitterMinSeconds = jitterMin;
+    merged.jitterMaxSeconds = jitterMax;
+    merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
+    merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
+    return merged;
+  }
+
   function getTheatresByRegion(region) {
     if (region === "Chennai" || region === "Vellore") {
       return PRESET_THEATRES.filter((t) => t.region === region);
@@ -165,10 +216,63 @@
     return "chennai";
   }
 
+  function getTargetCitySlugs(config) {
+    const cfg = config || DEFAULT_CONFIG;
+    const selectedIds = new Set(Array.isArray(cfg.selectedTheatreIds) ? cfg.selectedTheatreIds : []);
+    const selectedRegions = new Set();
+    for (const preset of PRESET_THEATRES) {
+      if (selectedIds.has(preset.id)) {
+        selectedRegions.add(preset.region.toLowerCase());
+      }
+    }
+
+    const hasCustom = Boolean(String(cfg.customTheatreKeywords || "").trim());
+    const region = String(cfg.region || "Chennai");
+
+    if (region === "Vellore") {
+      if (selectedRegions.has("chennai")) return ["vellore", "chennai"];
+      return ["vellore"];
+    }
+    if (region === "Chennai") {
+      if (selectedRegions.has("vellore") && !selectedRegions.has("chennai")) return ["vellore"];
+      if (selectedRegions.has("vellore") && selectedRegions.has("chennai")) return ["chennai", "vellore"];
+      return ["chennai"];
+    }
+    if (region === "Chennai + Vellore") {
+      if (!hasCustom && selectedRegions.size === 1) {
+        return Array.from(selectedRegions);
+      }
+      return ["chennai", "vellore"];
+    }
+
+    // Custom region
+    if (selectedRegions.size > 0) {
+      return Array.from(selectedRegions);
+    }
+    return ["chennai"];
+  }
+
+  function rewriteMovieUrlForCity(url, citySlug) {
+    const raw = String(url || "").trim();
+    const slug = String(citySlug || "chennai").trim().toLowerCase();
+    if (!raw) return "";
+    if (!raw.includes(`-in-${slug}-`) && raw.includes("-movie-tickets-MV")) {
+      return raw.replace("-movie-tickets-MV", `-movie-tickets-in-${slug}-MV`);
+    }
+    if (!raw.includes(`-in-${slug}-`) && raw.includes("-movie-tickets-in-")) {
+      return raw.replace(/-movie-tickets-in-[^/]+-MV/, `-movie-tickets-in-${slug}-MV`);
+    }
+    return raw;
+  }
+
   return {
     PRESET_THEATRES,
     DEFAULT_CONFIG,
+    sanitizeNtfyTopic,
+    normalizeConfig,
     getTheatresByRegion,
-    getCitySlugForRegion
+    getCitySlugForRegion,
+    getTargetCitySlugs,
+    rewriteMovieUrlForCity
   };
 }));

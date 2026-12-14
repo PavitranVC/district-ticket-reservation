@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import httpx
 
-from src.config import BotConfig, NotificationConfig, load_config, validate_config
+from src.config import BotConfig, NotificationConfig, load_config, sanitize_ntfy_topic, validate_config
 from src.notifier import (
     build_captcha_payload,
     build_seat_locked_payload,
@@ -78,6 +78,17 @@ class TestConfigLoading:
         cfg = BotConfig(mode="staging", target=cfg.target)
         with pytest.raises(ValueError, match="Unsupported mode"):
             validate_config(cfg)
+
+        cfg = load_config(mode="prod")
+        cfg.notifications.ntfy_topic = "   /// !!!   "
+        with pytest.raises(ValueError, match="ntfy_topic"):
+            validate_config(cfg)
+
+    def test_sanitizes_ntfy_topic_across_config_and_notifier(self) -> None:
+        assert sanitize_ntfy_topic("  ///my private topic!!  ") == "my-private-topic"
+        ncfg = NotificationConfig(ntfy_server="https://ntfy.sh/", ntfy_topic="  /palazzo alert!  ")
+        payload = build_status_payload(ncfg, title="Ping", message="Hi")
+        assert payload.url == "https://ntfy.sh/palazzo-alert"
 
 
 class TestNtfyPayloads:

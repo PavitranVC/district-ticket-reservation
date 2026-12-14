@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+from urllib.parse import quote
 import httpx
 
-from src.config import NotificationConfig
+from src.config import NotificationConfig, sanitize_ntfy_topic
 
 
 logger = logging.getLogger("ticket_bot.notifier")
@@ -26,6 +27,36 @@ def _ascii_header(value: str) -> str:
     return value.encode("ascii", errors="ignore").decode("ascii").strip()
 
 
+def _build_topic_url(cfg: NotificationConfig) -> str:
+    topic = sanitize_ntfy_topic(cfg.ntfy_topic)
+    if not topic:
+        raise ValueError("notifications.ntfy_topic cannot be empty after sanitization.")
+    server = (cfg.ntfy_server or "https://ntfy.sh").strip().rstrip("/")
+    return f"{server}/{quote(topic, safe='_-')}"
+
+
+def _base_headers(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    priority: str,
+    tags: str,
+    click_url: str | None = None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "Title": _ascii_header(title),
+        "Priority": priority,
+        "Tags": _ascii_header(tags),
+    }
+    if click_url:
+        ascii_click = _ascii_header(click_url)
+        if ascii_click:
+            headers["Click"] = ascii_click
+    if cfg.ntfy_token:
+        headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    return headers
+
+
 def build_seat_locked_payload(
     cfg: NotificationConfig,
     *,
@@ -39,19 +70,14 @@ def build_seat_locked_payload(
     checkout_url: str | None = None,
 ) -> NtfyPayload:
     """Build an urgent ntfy.sh payload when a seat is locked at checkout."""
-    topic = cfg.ntfy_topic.strip().lstrip("/")
-    url = f"{cfg.ntfy_server.rstrip('/')}/{topic}"
-
-    title = _ascii_header(f"SEAT LOCKED: {movie} ({seat_label})")
-    headers: dict[str, str] = {
-        "Title": title,
-        "Priority": "urgent",
-        "Tags": "rotating_light,ticket,cinema",
-    }
-    if checkout_url:
-        headers["Click"] = checkout_url
-    if cfg.ntfy_token:
-        headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    url = _build_topic_url(cfg)
+    headers = _base_headers(
+        cfg,
+        title=f"SEAT LOCKED: {movie} ({seat_label})",
+        priority="urgent",
+        tags="rotating_light,ticket,cinema",
+        click_url=checkout_url,
+    )
 
     lines = [
         f"Movie: {movie}" + (f" ({format_label})" if format_label else ""),
@@ -74,16 +100,14 @@ def build_captcha_payload(
     mode: str = "prod",
 ) -> NtfyPayload:
     """Build a distinct high-priority ntfy.sh alert when manual CAPTCHA/verification is needed."""
-    topic = cfg.ntfy_topic.strip().lstrip("/")
-    url = f"{cfg.ntfy_server.rstrip('/')}/{topic}"
-
-    headers: dict[str, str] = {
-        "Title": _ascii_header(f"CAPTCHA / Verification needed ({mode.upper()})"),
-        "Priority": "urgent",
-        "Tags": "warning,shield,lock",
-    }
-    if cfg.ntfy_token:
-        headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    url = _build_topic_url(cfg)
+    headers = _base_headers(
+        cfg,
+        title=f"CAPTCHA / Verification needed ({mode.upper()})",
+        priority="urgent",
+        tags="warning,shield,lock",
+        click_url=page_url or None,
+    )
 
     lines = [
         "Manual intervention required: CAPTCHA / anti-bot verification detected.",
@@ -105,15 +129,13 @@ def build_status_payload(
     tags: str = "information_source",
 ) -> NtfyPayload:
     """Build a general status/error ntfy.sh notification payload."""
-    topic = cfg.ntfy_topic.strip().lstrip("/")
-    url = f"{cfg.ntfy_server.rstrip('/')}/{topic}"
-    headers: dict[str, str] = {
-        "Title": _ascii_header(title),
-        "Priority": priority,
-        "Tags": tags,
-    }
-    if cfg.ntfy_token:
-        headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    url = _build_topic_url(cfg)
+    headers = _base_headers(
+        cfg,
+        title=title,
+        priority=priority,
+        tags=tags,
+    )
     return NtfyPayload(url=url, headers=headers, body=message)
 
 

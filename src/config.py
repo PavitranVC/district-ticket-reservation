@@ -6,10 +6,22 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+_WHITESPACE_RE = re.compile(r"\s+")
+_INVALID_NTFY_CHAR_KEEP_SPACE_RE = re.compile(r"[^A-Za-z0-9_\s-]+")
+
+
+def sanitize_ntfy_topic(raw: str | None) -> str:
+    """Normalize an ntfy.sh topic consistently with Android and Firefox components."""
+    cleaned = (raw or "").strip().lstrip("/")
+    cleaned = _INVALID_NTFY_CHAR_KEEP_SPACE_RE.sub("", cleaned).strip()
+    cleaned = _WHITESPACE_RE.sub("-", cleaned)
+    return cleaned.strip("-")
 
 
 @dataclass(slots=True)
@@ -159,7 +171,13 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         raise ValueError("outer_wall_exclude_ratio must be in [0.0, 0.40).")
     if not cfg.safety.stop_at_checkout:
         raise ValueError("safety.stop_at_checkout must remain True; automated payment submission is prohibited.")
-    if not cfg.notifications.ntfy_topic.strip():
+
+    cfg.notifications.ntfy_server = cfg.notifications.ntfy_server.strip().rstrip("/")
+    if not re.match(r"^https?://.+", cfg.notifications.ntfy_server, re.IGNORECASE):
+        raise ValueError("notifications.ntfy_server must start with https:// or http://.")
+
+    cfg.notifications.ntfy_topic = sanitize_ntfy_topic(cfg.notifications.ntfy_topic)
+    if not cfg.notifications.ntfy_topic:
         raise ValueError("notifications.ntfy_topic cannot be empty.")
     return cfg
 

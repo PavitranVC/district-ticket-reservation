@@ -11,8 +11,10 @@ from src.config import TargetConfig
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _TIME_12H_RE = re.compile(r"\b(\d{1,2})[:.](\d{2})\s*([AaPp][Mm])\b")
 _TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3])[:.](\d{2})\b")
-_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-(\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})\b")
 _WORD_NUM_RE = re.compile(r"\b(\d{1,2})\b")
+
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
 _SOLD_OUT_MARKERS = (
     "sold out",
@@ -27,15 +29,13 @@ _SOLD_OUT_MARKERS = (
 
 _KNOWN_OTHER_FORMATS = (
     "imax 3d",
-    "imax-3d",
     "4dx",
     "screenx",
     "mx4d",
-    "dolby atmos",
     "ms infinity",
     "infinity vision",
     "insignia",
-    "p[xl]",
+    "p xl",
     "pxl",
     "ice",
 )
@@ -69,6 +69,20 @@ def normalize_text(text: str) -> str:
     return _NON_ALNUM_RE.sub(" ", text.lower()).strip()
 
 
+def _has_normalized_phrase(cand_tokens: list[str], phrase: str) -> bool:
+    """Return True if ``phrase`` appears as a contiguous token sequence in ``cand_tokens``."""
+    phrase_tokens = phrase.split()
+    if not phrase_tokens or len(phrase_tokens) > len(cand_tokens):
+        return False
+    if len(phrase_tokens) == 1:
+        return phrase_tokens[0] in cand_tokens
+    n = len(phrase_tokens)
+    for idx in range(len(cand_tokens) - n + 1):
+        if cand_tokens[idx : idx + n] == phrase_tokens:
+            return True
+    return False
+
+
 def match_movie_title(candidate_title: str, target: TargetConfig) -> bool:
     """Return True if ``candidate_title`` matches configured movie aliases.
 
@@ -89,20 +103,13 @@ def match_movie_title(candidate_title: str, target: TargetConfig) -> bool:
         norm_alias = normalize_text(alias)
         if not norm_alias:
             continue
-        if norm_candidate == norm_alias:
+        if norm_candidate == norm_alias or _has_normalized_phrase(candidate_tokens, norm_alias):
             return True
-        alias_tokens = norm_alias.split()
-        # Require contiguous token sequence match so short names like "Dune"
-        # match "Dune Part Three" or "Dune 3" without matching substring inside "Dunebuggy".
-        n = len(alias_tokens)
-        for idx in range(len(candidate_tokens) - n + 1):
-            if candidate_tokens[idx : idx + n] == alias_tokens:
-                return True
     return False
 
 
 def match_theatre(theatre_name: str, target: TargetConfig) -> bool:
-    """Strictly verify theatre matches PVR Palazzo / Nexus Vijaya Mall and rejects others."""
+    """Strictly verify theatre matches target rules and rejects excluded venues."""
     norm = normalize_text(theatre_name)
     if not norm:
         return False
@@ -125,38 +132,43 @@ def match_theatre(theatre_name: str, target: TargetConfig) -> bool:
 
 
 def match_format(format_text: str, required_format: str | None) -> bool:
-    """Strictly validate screen format (e.g., ``IMAX 2D`` vs ``IMAX 3D`` or standard ``2D``)."""
+    """Strictly validate screen format while supporting standard 2D Dolby Atmos and untagged 2D buttons."""
     if required_format is None or normalize_text(required_format) in {"", "any", "all"}:
         return True
 
     norm_req = normalize_text(required_format)
     norm_cand = normalize_text(format_text)
-    if not norm_cand:
-        return False
+    cand_tokens = norm_cand.split() if norm_cand else []
 
     if norm_req == "imax 2d":
-        # Must explicitly indicate IMAX and 2D, and must NOT be 3D or another PLF.
-        has_imax = "imax" in norm_cand.split()
-        has_2d = "2d" in norm_cand.split()
-        has_3d = "3d" in norm_cand.split()
+        if not norm_cand:
+            return False
+        has_imax = "imax" in cand_tokens
+        has_2d = "2d" in cand_tokens
+        has_3d = "3d" in cand_tokens
         if not (has_imax and has_2d) or has_3d:
             return False
         for other in ("4dx", "mx4d", "screenx", "ice"):
-            if other in norm_cand:
+            if _has_normalized_phrase(cand_tokens, other):
                 return False
         return True
 
-    # Generic strict format matching for other formats (e.g., "2D", "3D", "IMAX 3D")
     req_tokens = norm_req.split()
-    cand_tokens = norm_cand.split()
     if len(req_tokens) == 1:
-        # Reject "IMAX 2D" if someone strictly asked for "2D" only when IMAX/3D/4DX present
-        if req_tokens[0] in {"2d", "3d"}:
-            if any(other in norm_cand for other in _KNOWN_OTHER_FORMATS) or "imax" in cand_tokens:
+        tok = req_tokens[0]
+        if tok in {"2d", "3d"}:
+            if any(_has_normalized_phrase(cand_tokens, other) for other in _KNOWN_OTHER_FORMATS) or "imax" in cand_tokens:
                 return False
-        return req_tokens[0] in cand_tokens
+            # District often omits "2D" on standard 2D showtime buttons (e.g. "1:05 PM" or "DOLBY ATMOS")
+            if tok == "2d" and "3d" not in cand_tokens:
+                return True
+        if not norm_cand:
+            return False
+        return tok in cand_tokens
 
-    # Multi-token format: require all tokens and reject conflicting dimension tokens
+    if not norm_cand:
+        return False
+
     if "2d" in req_tokens and "3d" in cand_tokens:
         return False
     if "3d" in req_tokens and "2d" in cand_tokens:
@@ -168,13 +180,12 @@ def match_date_label(date_text: str, target_date: str, month_hint: str | None = 
     """Return True if a date pill/tab label represents ``target_date`` (e.g., ``27``).
 
     Matches formats like ``27``, ``Sun 27``, ``27 Dec``, ``DEC 27``, ``2026-12-27``,
-    while ignoring clock times (``1:27 PM``) and prices.
+    while ignoring clock times (``1:27 PM``) and verifying ISO month hints.
     """
     cleaned = date_text.strip()
     if not cleaned:
         return False
 
-    # Ignore strings that look like clock times
     if _TIME_12H_RE.search(cleaned):
         return False
 
@@ -182,23 +193,34 @@ def match_date_label(date_text: str, target_date: str, month_hint: str | None = 
     if target_day_int is None:
         return normalize_text(target_date) == normalize_text(cleaned)
 
-    # Check ISO date first
+    effective_month_hint = (month_hint or "").strip()
+    if not effective_month_hint:
+        norm_target = normalize_text(target_date)
+        for m in _MONTHS:
+            if any(tok.startswith(m) for tok in norm_target.split()):
+                effective_month_hint = m
+                break
+    hint_norm = normalize_text(effective_month_hint)[:3] if effective_month_hint else ""
+
     iso_match = _ISO_DATE_RE.search(cleaned)
     if iso_match:
-        return int(iso_match.group(1)) == target_day_int
+        iso_month_idx = int(iso_match.group(1)) - 1
+        iso_day = int(iso_match.group(2))
+        if iso_day != target_day_int:
+            return False
+        if hint_norm and 0 <= iso_month_idx < 12:
+            return _MONTHS[iso_month_idx] == hint_norm
+        return True
 
-    # Remove currency or time-like colon tokens before extracting standalone numbers
     scrubbed = re.sub(r"\d{1,2}[:.]\d{2}", " ", cleaned)
     day_numbers = [int(m.group(1)) for m in _WORD_NUM_RE.finditer(scrubbed)]
     if target_day_int not in day_numbers:
         return False
 
-    if month_hint:
-        # If the label mentions a month name explicitly, ensure it aligns with month_hint
-        months = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+    if hint_norm:
         norm = normalize_text(cleaned)
-        found_months = [m for m in months if m in norm.split() or any(tok.startswith(m) for tok in norm.split())]
-        hint_norm = normalize_text(month_hint)[:3]
+        tokens = norm.split()
+        found_months = [m for m in _MONTHS if m in tokens or any(tok.startswith(m) for tok in tokens)]
         if found_months and hint_norm not in found_months:
             return False
 

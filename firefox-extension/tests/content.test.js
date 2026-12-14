@@ -1,0 +1,350 @@
+const { describe, it, beforeEach } = require("node:test");
+const assert = require("node:assert/strict");
+
+// Minimal DOM harness so content.js DOM extraction & checkout logic can be regression-tested under Node
+class FakeElement {
+  constructor(tag, attrs = {}, text = "") {
+    this.tagName = tag.toUpperCase();
+    this._attrs = Object.assign({}, attrs);
+    this.className = attrs.class || "";
+    this.id = attrs.id || "";
+    this.innerText = text;
+    this.textContent = text;
+    this.children = [];
+    this.parentElement = null;
+    this._rect = { left: 10, top: 10, width: 100, height: 32 };
+    this._style = { display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto", cursor: "pointer" };
+    this._clickHandlers = [];
+  }
+
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+
+  getAttribute(name) {
+    if (name === "class") return this.className;
+    if (name === "id") return this.id || null;
+    return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null;
+  }
+
+  setAttribute(name, val) {
+    if (name === "class") this.className = String(val);
+    else if (name === "id") this.id = String(val);
+    else this._attrs[name] = String(val);
+  }
+
+  removeAttribute(name) {
+    if (name === "class") this.className = "";
+    else if (name === "id") this.id = "";
+    else delete this._attrs[name];
+  }
+
+  hasAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this._attrs, name);
+  }
+
+  getBoundingClientRect() {
+    return this._rect;
+  }
+
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (matchesSimpleSelectorList(cur, selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (matchesSimpleSelectorList(ch, selector)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  compareDocumentPosition(other) {
+    const all = [];
+    const root = findRoot(this);
+    const walk = (n) => {
+      all.push(n);
+      n.children.forEach(walk);
+    };
+    walk(root);
+    const i1 = all.indexOf(this);
+    const i2 = all.indexOf(other);
+    return i2 > i1 ? 4 : 2;
+  }
+
+  scrollIntoView() {}
+
+  click() {
+    for (const fn of this._clickHandlers) fn(this);
+  }
+}
+
+function findRoot(el) {
+  let cur = el;
+  while (cur.parentElement) cur = cur.parentElement;
+  return cur;
+}
+
+function matchesSingleSelector(el, sel) {
+  const s = sel.trim();
+  if (!s) return false;
+  if (s === "*") return true;
+  if (s.includes(" > ")) {
+    const [parentSel, childSel] = s.split(" > ").map((p) => p.trim());
+    return Boolean(el.parentElement && matchesSingleSelector(el.parentElement, parentSel) && matchesSingleSelector(el, childSel));
+  }
+  const parts = s.match(/([a-zA-Z0-9_-]+|\[[^\]]+\]|\.[a-zA-Z0-9_-]+|#[a-zA-Z0-9_-]+)/g) || [];
+  for (const p of parts) {
+    if (p.startsWith("#")) {
+      if (el.id !== p.slice(1)) return false;
+    } else if (p.startsWith(".")) {
+      const classes = (el.className || "").split(/\s+/);
+      if (!classes.includes(p.slice(1))) return false;
+    } else if (p.startsWith("[")) {
+      const m = p.match(/^\[([a-zA-Z0-9_-]+)(?:([*^]?=)"([^"]*)"(?:\s+i)?)?\]$/);
+      if (!m) return false;
+      const [, attr, op, val] = m;
+      const actual = el.getAttribute(attr);
+      if (actual === null || actual === undefined) return false;
+      if (op === "=") {
+        if (actual !== val) return false;
+      } else if (op === "*=") {
+        if (!actual.toLowerCase().includes(val.toLowerCase())) return false;
+      }
+    } else if (el.tagName !== p.toUpperCase()) {
+      return false;
+    }
+  }
+  return parts.length > 0;
+}
+
+function matchesSimpleSelectorList(el, selectorList) {
+  return selectorList.split(",").some((part) => matchesSingleSelector(el, part));
+}
+
+function setupFakeDom({ url = "https://www.district.in/movies/test-MV1", title = "District", bodyText = "" } = {}) {
+  const body = new FakeElement("body", {}, bodyText);
+  const doc = {
+    title,
+    body,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    querySelector: (sel) => body.querySelector(sel)
+  };
+  globalThis.Node = { DOCUMENT_POSITION_FOLLOWING: 4 };
+  globalThis.document = doc;
+  globalThis.window = {
+    location: { href: url, origin: "https://www.district.in", pathname: "/movies/test-MV1" },
+    scrollX: 0,
+    scrollY: 0,
+    getComputedStyle: (el) => el._style
+  };
+  return { body, doc };
+}
+
+describe("content.js DOM extraction & multi-seat checkout", () => {
+  beforeEach(() => {
+    setupFakeDom();
+  });
+
+  it("extracts non-IMAX formats from active pills / local headers and deduplicates nested time blocks", () => {
+    const { body } = setupFakeDom();
+    const content = require("../content.js");
+
+    // Active format pill: "English • 3D"
+    const pill = new FakeElement("button", { "aria-selected": "true", class: "activePill" }, "English • 3D");
+    body.appendChild(pill);
+
+    // Non-Palazzo generic fallback row (Rohini Silver Screens) without movieSessions class
+    const row = new FakeElement("div", {}, "Rohini Silver Screens, Koyambedu\n1:05 PM\n4:30 PM 4DX");
+    const h3 = new FakeElement("h3", {}, "Rohini Silver Screens, Koyambedu");
+    row.appendChild(h3);
+
+    // Nested timeblock: <li class="timeblock"><a href="/seat-layout/1">1:05 PM FILLING FAST</a></li>
+    const li1 = new FakeElement("li", { class: "timeblock" }, "1:05 PM FILLING FAST");
+    const a1 = new FakeElement("a", { href: "/seat-layout/1" }, "1:05 PM FILLING FAST");
+    li1.appendChild(a1);
+    row.appendChild(li1);
+
+    // Explicit 4DX button inside a local header
+    const li2 = new FakeElement("li", { class: "timeblock" }, "4:30 PM 4DX");
+    row.appendChild(li2);
+
+    body.appendChild(row);
+
+    const sessions = content.extractSessions();
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[0].theatre_name, "Rohini Silver Screens, Koyambedu");
+    assert.equal(sessions[0].time_text, "1:05 PM");
+    assert.equal(sessions[0].format_text, "3D");
+    assert.equal(sessions[0].href, "/seat-layout/1");
+    assert.equal(sessions[1].time_text, "4:30 PM");
+    assert.equal(sessions[1].format_text, "4DX");
+  });
+
+  it("deduplicates nested date nodes and treats URL fromdate match as active", () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/test-MV1?fromdate=2026-12-27"
+    });
+    const content = require("../content.js");
+
+    const a = new FakeElement("a", { class: "cinemaDates", href: "?fromdate=2026-12-27" }, "Sun 27 Dec");
+    const span = new FakeElement("span", { class: "movieDateText" }, "Sun 27 Dec");
+    a.appendChild(span);
+    body.appendChild(a);
+
+    const dates = content.extractDates();
+    assert.equal(dates.length, 1);
+    assert.equal(dates[0].text, "Sun 27 Dec");
+    assert.equal(dates[0].is_active, true);
+  });
+
+  it("discovers movie URL via img alt and rewrites city slug for Vellore", () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/movies/" });
+    const content = require("../content.js");
+
+    const link = new FakeElement("a", { href: "/movies/coolie-movie-tickets-in-chennai-MV9988" }, "");
+    const img = new FakeElement("img", { alt: "Coolie" }, "");
+    link.appendChild(img);
+    body.appendChild(link);
+
+    const url = content.discoverMovieUrl({ movieNames: "Coolie", region: "Vellore" }, "vellore");
+    assert.equal(url, "https://www.district.in/movies/coolie-movie-tickets-in-vellore-MV9988");
+  });
+
+  it("does not double-click auto-selected multi-seats and stops cleanly at checkout", async () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/seat-layout/123" });
+    const content = require("../content.js");
+
+    const seatClicks = [];
+    const seatEls = [];
+    for (let r = 0; r < 5; r++) {
+      const rowLetter = String.fromCharCode(65 + r);
+      for (let c = 1; c <= 10; c++) {
+        const sp = new FakeElement("span", {
+          id: "available-seat",
+          role: "button",
+          class: "available",
+          "aria-label": `available seat, class ELITE, row ${rowLetter}, column ${c}`
+        }, String(c));
+        sp._rect = { left: 100 + c * 36, top: 100 + r * 38, width: 30, height: 30 };
+        sp._clickHandlers.push(() => {
+          seatClicks.push(`${rowLetter}${c}`);
+          // Simulate District auto-selecting the next 2 seats when seat 1 is clicked
+          if (sp.getAttribute("aria-selected") === "true") {
+            sp.setAttribute("aria-selected", "false");
+          } else {
+            sp.setAttribute("aria-selected", "true");
+            const idx = seatEls.indexOf(sp);
+            if (idx >= 0 && seatEls[idx + 1]) seatEls[idx + 1].setAttribute("aria-selected", "true");
+            if (idx >= 0 && seatEls[idx + 2]) seatEls[idx + 2].setAttribute("aria-selected", "true");
+          }
+        });
+        seatEls.push(sp);
+        body.appendChild(sp);
+      }
+    }
+
+    const proceedBtn = new FakeElement("button", {}, "Proceed");
+    proceedBtn._clickHandlers.push(() => {
+      globalThis.window.location.href = "https://www.district.in/checkout/order-99";
+      body.innerText = "Order Summary — Time Left 09:59";
+    });
+    body.appendChild(proceedBtn);
+
+    const res = await content.completeSeatSelectionAndCheckout(
+      { seatCount: 3, showFormat: "2D", excludedTiers: ["Box", "VIP", "Recliner"] },
+      { movie: "Coolie", theatre: "PVR Sathyam", showtime: "1:05 PM", dateLabel: "27 Dec" }
+    );
+
+    assert.equal(res.status, "SEAT_LOCKED");
+    assert.equal(res.seats.length, 3);
+    // Only the first seat needed to be clicked; seats 2 & 3 were auto-selected and NOT toggled off!
+    assert.equal(seatClicks.length, 1);
+  });
+
+  it("fails fast with clear message when District shows single-vacant-seat error after Proceed", async () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/seat-layout/123" });
+    const content = require("../content.js");
+
+    const proceedBtn = new FakeElement("button", {}, "Proceed");
+    proceedBtn._clickHandlers.push(() => {
+      body.innerText = "You cannot leave a single vacant seat";
+    });
+    body.appendChild(proceedBtn);
+
+    const outcome = await content.proceedToCheckoutStop();
+    assert.equal(outcome.ok, false);
+    assert.match(outcome.reason, /cannot leave a single/i);
+  });
+
+  it("switches inactive page format tab (e.g. 4DX) when initial active tab has no match", async () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/coolie-movie-tickets-in-chennai-MV12345"
+    });
+    const content = require("../content.js");
+
+    const dateA = new FakeElement("a", { class: "cinemaDates active", href: "?fromdate=2026-12-27" }, "Sun 27 Dec");
+    body.appendChild(dateA);
+
+    const pill2d = new FakeElement("button", { "aria-selected": "true", class: "active" }, "2D");
+    const pill4dx = new FakeElement("button", { "aria-selected": "false" }, "4DX");
+    body.appendChild(pill2d);
+    body.appendChild(pill4dx);
+
+    const row = new FakeElement("li", { class: "movieSessions" }, "");
+    const title = new FakeElement("h3", {}, "PVR Palazzo, The Nexus Vijaya Mall");
+    const slot = new FakeElement("li", { class: "timeblock" }, "1:05 PM 2D");
+    const link = new FakeElement("a", { href: "/seat-layout/4dx-99" }, "1:05 PM 2D");
+    slot.appendChild(link);
+    row.appendChild(title);
+    row.appendChild(slot);
+    body.appendChild(row);
+
+    pill4dx._clickHandlers.push(() => {
+      pill2d.setAttribute("aria-selected", "false");
+      pill4dx.setAttribute("aria-selected", "true");
+      slot.innerText = "1:05 PM 4DX";
+      link.innerText = "1:05 PM 4DX";
+    });
+
+    const stepRes = await content.runPollStep({
+      movieNames: "Coolie",
+      region: "Chennai",
+      selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+      customTheatreKeywords: "",
+      showFormat: "4DX",
+      targetDate: "27",
+      targetMonthHint: "Dec",
+      preferredTime: "1:05 PM",
+      timeWindowMinutes: 15
+    });
+
+    assert.equal(stepRes.status, "SEAT_MAP_NAVIGATING");
+    assert.equal(stepRes.url, "https://www.district.in/seat-layout/4dx-99");
+    assert.equal(stepRes.showMeta.format, "4DX");
+  });
+});

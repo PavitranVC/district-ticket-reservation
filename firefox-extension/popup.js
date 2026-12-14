@@ -1,9 +1,15 @@
 (function () {
   "use strict";
 
-  const DEFAULT_CONFIG = globalThis.DistrictTheatres.DEFAULT_CONFIG;
-  const PRESET_THEATRES = globalThis.DistrictTheatres.PRESET_THEATRES;
-  const getTheatresByRegion = globalThis.DistrictTheatres.getTheatresByRegion;
+  const {
+    DEFAULT_CONFIG,
+    PRESET_THEATRES,
+    getTheatresByRegion,
+    normalizeConfig,
+    sanitizeNtfyTopic,
+    rewriteMovieUrlForCity,
+    getCitySlugForRegion
+  } = globalThis.DistrictTheatres;
   const matcher = globalThis.DistrictMatcher;
 
   const els = {
@@ -36,51 +42,50 @@
     logBox: document.getElementById("logBox")
   };
 
-  let currentConfig = Object.assign({}, DEFAULT_CONFIG);
+  let currentConfig = normalizeConfig(DEFAULT_CONFIG);
   let currentState = { status: "IDLE", statusText: "Ready — configure target and start watcher", nextPollAt: null };
 
-  function readFormConfig() {
-    return Object.assign({}, currentConfig, {
+  function readRawFormValues() {
+    const rawMin = parseInt(els.jitterMinSeconds.value, 10);
+    const rawMax = parseInt(els.jitterMaxSeconds.value, 10);
+    const rawWindow = parseInt(els.timeWindowMinutes.value, 10);
+    const rawSeats = parseInt(els.seatCount.value, 10);
+
+    return {
       movieNames: els.movieNames.value.trim(),
       directMovieUrl: els.directMovieUrl.value.trim(),
       region: els.region.value,
+      selectedTheatreIds: currentConfig.selectedTheatreIds,
       customTheatreKeywords: els.customTheatreKeywords.value.trim(),
       showFormat: els.showFormat.value,
       targetDate: els.targetDate.value.trim(),
       targetMonthHint: els.targetMonthHint.value.trim(),
       preferredTime: els.preferredTime.value.trim(),
-      timeWindowMinutes: Math.max(0, parseInt(els.timeWindowMinutes.value, 10) || 0),
-      seatCount: Math.max(1, Math.min(6, parseInt(els.seatCount.value, 10) || 1)),
-      jitterMinSeconds: Math.max(5, parseInt(els.jitterMinSeconds.value, 10) || 45),
-      jitterMaxSeconds: Math.max(5, parseInt(els.jitterMaxSeconds.value, 10) || 60),
-      ntfyTopic: els.ntfyTopic.value
-        .trim()
-        .replace(/^\/+/, "")
-        .replace(/\s+/g, "-")
-        .replace(/[^A-Za-z0-9_-]/g, ""),
-      ntfyServer: (els.ntfyServer.value.trim() || "https://ntfy.sh").replace(/\/+$/, "")
-    });
+      timeWindowMinutes: Number.isFinite(rawWindow) ? Math.max(0, rawWindow) : DEFAULT_CONFIG.timeWindowMinutes,
+      seatCount: Number.isFinite(rawSeats) ? Math.max(1, Math.min(6, rawSeats)) : DEFAULT_CONFIG.seatCount,
+      jitterMinSeconds: Number.isFinite(rawMin) ? Math.max(5, rawMin) : DEFAULT_CONFIG.jitterMinSeconds,
+      jitterMaxSeconds: Number.isFinite(rawMax) ? Math.max(5, rawMax) : DEFAULT_CONFIG.jitterMaxSeconds,
+      ntfyTopic: sanitizeNtfyTopic(els.ntfyTopic.value),
+      ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
+    };
   }
 
   function applyConfigToForm(cfg) {
-    currentConfig = Object.assign({}, DEFAULT_CONFIG, cfg || {});
-    if (!Array.isArray(currentConfig.selectedTheatreIds)) {
-      currentConfig.selectedTheatreIds = DEFAULT_CONFIG.selectedTheatreIds.slice();
-    }
-    els.movieNames.value = currentConfig.movieNames || "";
-    els.directMovieUrl.value = currentConfig.directMovieUrl || "";
-    els.region.value = currentConfig.region || "Chennai";
-    els.customTheatreKeywords.value = currentConfig.customTheatreKeywords || "";
-    els.showFormat.value = currentConfig.showFormat || "IMAX 2D";
-    els.targetDate.value = currentConfig.targetDate || "";
-    els.targetMonthHint.value = currentConfig.targetMonthHint || "";
-    els.preferredTime.value = currentConfig.preferredTime || "1:05 PM";
-    els.timeWindowMinutes.value = String(currentConfig.timeWindowMinutes ?? 15);
-    els.seatCount.value = String(currentConfig.seatCount ?? 1);
-    els.jitterMinSeconds.value = String(currentConfig.jitterMinSeconds ?? 45);
-    els.jitterMaxSeconds.value = String(currentConfig.jitterMaxSeconds ?? 60);
-    els.ntfyTopic.value = currentConfig.ntfyTopic || "";
-    els.ntfyServer.value = currentConfig.ntfyServer || "https://ntfy.sh";
+    currentConfig = normalizeConfig(cfg);
+    els.movieNames.value = currentConfig.movieNames;
+    els.directMovieUrl.value = currentConfig.directMovieUrl;
+    els.region.value = currentConfig.region;
+    els.customTheatreKeywords.value = currentConfig.customTheatreKeywords;
+    els.showFormat.value = currentConfig.showFormat;
+    els.targetDate.value = currentConfig.targetDate;
+    els.targetMonthHint.value = currentConfig.targetMonthHint;
+    els.preferredTime.value = currentConfig.preferredTime;
+    els.timeWindowMinutes.value = String(currentConfig.timeWindowMinutes);
+    els.seatCount.value = String(currentConfig.seatCount);
+    els.jitterMinSeconds.value = String(currentConfig.jitterMinSeconds);
+    els.jitterMaxSeconds.value = String(currentConfig.jitterMaxSeconds);
+    els.ntfyTopic.value = currentConfig.ntfyTopic;
+    els.ntfyServer.value = currentConfig.ntfyServer;
     renderTheatreList();
   }
 
@@ -140,34 +145,43 @@
     }
   }
 
-  async function persistConfig() {
-    currentConfig = readFormConfig();
+  async function persistConfig({ syncTopicField = false } = {}) {
+    const raw = readRawFormValues();
+    currentConfig = normalizeConfig(raw);
+    if (syncTopicField && els.ntfyTopic.value !== currentConfig.ntfyTopic) {
+      els.ntfyTopic.value = currentConfig.ntfyTopic;
+    }
     await browser.storage.local.set({ watcherConfig: currentConfig });
-    return currentConfig;
+    return { raw, normalized: currentConfig };
   }
 
-  function validateConfig(cfg) {
-    if (!matcher.parseCommaList(cfg.movieNames).length && !cfg.directMovieUrl) {
+  function validateConfig(raw, normalized) {
+    if (!matcher.parseCommaList(normalized.movieNames).length && !normalized.directMovieUrl) {
       return "Enter at least one Movie Title or a Direct District Movie URL.";
     }
-    if (cfg.directMovieUrl && !/^https:\/\/(www\.)?district\.in\//i.test(cfg.directMovieUrl)) {
+    if (normalized.directMovieUrl && !/^https:\/\/(www\.)?district\.in\//i.test(normalized.directMovieUrl)) {
       return "Direct URL must be on https://www.district.in/.";
     }
-    const hasTheatres = (cfg.selectedTheatreIds || []).length > 0 || matcher.parseCommaList(cfg.customTheatreKeywords).length > 0;
+    const hasTheatres =
+      (normalized.selectedTheatreIds || []).length > 0 ||
+      matcher.parseCommaList(normalized.customTheatreKeywords).length > 0;
     if (!hasTheatres) {
       return "Select at least one theatre or enter a Custom Theatre Keyword.";
     }
-    if (!cfg.targetDate) {
+    if (!normalized.targetDate) {
       return "Enter a Target Date (e.g. 27).";
     }
-    if (matcher.parseTimeToMinutes(cfg.preferredTime) === null) {
+    if (matcher.parseTimeToMinutes(normalized.preferredTime) === null) {
       return "Preferred Time must look like '1:05 PM' or '13:05'.";
     }
-    if (cfg.jitterMaxSeconds < cfg.jitterMinSeconds) {
+    if (raw.jitterMaxSeconds < raw.jitterMinSeconds) {
       return "Jitter Max (sec) must be >= Jitter Min (sec).";
     }
-    if (!cfg.ntfyTopic) {
+    if (!normalized.ntfyTopic) {
       return "Enter an ntfy.sh topic name.";
+    }
+    if (!/^https?:\/\/.+/i.test(normalized.ntfyServer)) {
+      return "ntfy Server must start with https:// or http://.";
     }
     return null;
   }
@@ -244,10 +258,17 @@
 
     for (const field of autoSaveFields) {
       field.addEventListener("input", () => { persistConfig(); });
-      field.addEventListener("change", () => { persistConfig(); });
+      field.addEventListener("change", () => { persistConfig({ syncTopicField: field === els.ntfyTopic }); });
     }
 
     els.region.addEventListener("change", () => {
+      const regionVal = els.region.value;
+      if ((regionVal === "Chennai" || regionVal === "Vellore") && els.directMovieUrl.value.trim()) {
+        els.directMovieUrl.value = rewriteMovieUrlForCity(
+          els.directMovieUrl.value,
+          getCitySlugForRegion(regionVal)
+        );
+      }
       renderTheatreList();
       persistConfig();
     });
@@ -271,31 +292,41 @@
     });
 
     els.startBtn.addEventListener("click", async () => {
-      const cfg = await persistConfig();
-      const err = validateConfig(cfg);
+      const { raw, normalized } = await persistConfig({ syncTopicField: true });
+      const err = validateConfig(raw, normalized);
       if (err) {
         showInlineValidationError(err);
         return;
       }
-      await browser.runtime.sendMessage({ type: "START_WATCHER", config: cfg });
+      try {
+        await browser.runtime.sendMessage({ type: "START_WATCHER", config: normalized });
+      } catch (sendErr) {
+        showInlineValidationError(`Unable to start watcher: ${sendErr.message || sendErr}`);
+      }
     });
 
     els.stopBtn.addEventListener("click", async () => {
-      await browser.runtime.sendMessage({ type: "STOP_WATCHER" });
+      try {
+        await browser.runtime.sendMessage({ type: "STOP_WATCHER" });
+      } catch (sendErr) {
+        showInlineValidationError(`Unable to stop watcher: ${sendErr.message || sendErr}`);
+      }
     });
 
     els.testAlarmBtn.addEventListener("click", async () => {
-      const cfg = await persistConfig();
-      if (!cfg.ntfyTopic) {
+      const { normalized } = await persistConfig({ syncTopicField: true });
+      if (!normalized.ntfyTopic) {
         showInlineValidationError("Enter an ntfy.sh topic name before testing alarm.");
         return;
       }
       els.testAlarmBtn.disabled = true;
       try {
-        const res = await browser.runtime.sendMessage({ type: "TEST_ALARM", config: cfg });
+        const res = await browser.runtime.sendMessage({ type: "TEST_ALARM", config: normalized });
         if (!res || !res.ok) {
           showInlineValidationError((res && res.error) || "Failed to send test alarm.");
         }
+      } catch (sendErr) {
+        showInlineValidationError(`Test alarm error: ${sendErr.message || sendErr}`);
       } finally {
         els.testAlarmBtn.disabled = false;
       }
