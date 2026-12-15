@@ -92,6 +92,9 @@
     whatsappEnabled: document.getElementById("whatsappEnabled"),
     whatsappPhone: document.getElementById("whatsappPhone"),
     whatsappApiKey: document.getElementById("whatsappApiKey"),
+    signalEnabled: document.getElementById("signalEnabled"),
+    signalPhone: document.getElementById("signalPhone"),
+    signalApiKey: document.getElementById("signalApiKey"),
     startBtn: document.getElementById("startBtn"),
     stopBtn: document.getElementById("stopBtn"),
     testAlarmBtn: document.getElementById("testAlarmBtn"),
@@ -220,7 +223,10 @@
       emailFrom: (els.emailFrom ? els.emailFrom.value.trim() : "") || DEFAULT_CONFIG.emailFrom,
       whatsappEnabled: els.whatsappEnabled ? Boolean(els.whatsappEnabled.checked) : false,
       whatsappPhone: els.whatsappPhone ? els.whatsappPhone.value.trim() : "",
-      whatsappApiKey: els.whatsappApiKey ? els.whatsappApiKey.value.trim() : ""
+      whatsappApiKey: els.whatsappApiKey ? els.whatsappApiKey.value.trim() : "",
+      signalEnabled: els.signalEnabled ? Boolean(els.signalEnabled.checked) : false,
+      signalPhone: els.signalPhone ? els.signalPhone.value.trim() : "",
+      signalApiKey: els.signalApiKey ? els.signalApiKey.value.trim() : ""
     };
   }
 
@@ -232,7 +238,8 @@
       cfg.discordEnabled,
       cfg.pushoverEnabled,
       cfg.emailEnabled,
-      cfg.whatsappEnabled
+      cfg.whatsappEnabled,
+      cfg.signalEnabled
     ].filter(Boolean).length;
     els.backupActiveBadge.textContent = `${count} active`;
     els.backupActiveBadge.className = count > 0 ? "pill pill-listening" : "pill";
@@ -275,6 +282,9 @@
     if (els.whatsappEnabled) els.whatsappEnabled.checked = Boolean(currentConfig.whatsappEnabled);
     if (els.whatsappPhone) els.whatsappPhone.value = currentConfig.whatsappPhone;
     if (els.whatsappApiKey) els.whatsappApiKey.value = currentConfig.whatsappApiKey;
+    if (els.signalEnabled) els.signalEnabled.checked = Boolean(currentConfig.signalEnabled);
+    if (els.signalPhone) els.signalPhone.value = currentConfig.signalPhone;
+    if (els.signalApiKey) els.signalApiKey.value = currentConfig.signalApiKey;
     renderBackupActiveBadge(currentConfig);
     renderTopicLockUi(currentConfig, currentState);
     renderRemoteState(currentRemoteState, currentConfig);
@@ -766,7 +776,10 @@
       els.emailFrom,
       els.whatsappEnabled,
       els.whatsappPhone,
-      els.whatsappApiKey
+      els.whatsappApiKey,
+      els.signalEnabled,
+      els.signalPhone,
+      els.signalApiKey
     ].filter(Boolean);
 
     for (const field of autoSaveFields) {
@@ -923,6 +936,7 @@
         normalized.pushoverEnabled ||
         normalized.emailEnabled ||
         normalized.whatsappEnabled ||
+        normalized.signalEnabled ||
         normalized.laptopChimeEnabled
       );
       if (!normalized.ntfyTopic && !hasBackupEnabled) {

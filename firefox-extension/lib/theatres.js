@@ -173,6 +173,9 @@
     whatsappEnabled: false,
     whatsappPhone: "",
     whatsappApiKey: "",
+    signalEnabled: false,
+    signalPhone: "",
+    signalApiKey: "",
     laptopChimeEnabled: true
   };
 
@@ -323,12 +326,17 @@
     merged.emailTo = String(merged.emailTo ?? "").trim();
     merged.emailFrom = String(merged.emailFrom ?? "").trim() || DEFAULT_CONFIG.emailFrom;
 
-    merged.whatsappEnabled = parseBooleanFlag(
-      hasBoolFlag("whatsappEnabled") ? rawConfig.whatsappEnabled : DEFAULT_CONFIG.whatsappEnabled,
-      DEFAULT_CONFIG.whatsappEnabled
-    );
-    merged.whatsappPhone = String(merged.whatsappPhone ?? "").trim();
-    merged.whatsappApiKey = String(merged.whatsappApiKey ?? "").trim();
+    for (const prefix of ["whatsapp", "signal"]) {
+      const enabledKey = `${prefix}Enabled`;
+      const phoneKey = `${prefix}Phone`;
+      const apiKeyKey = `${prefix}ApiKey`;
+      merged[enabledKey] = parseBooleanFlag(
+        hasBoolFlag(enabledKey) ? rawConfig[enabledKey] : DEFAULT_CONFIG[enabledKey],
+        DEFAULT_CONFIG[enabledKey]
+      );
+      merged[phoneKey] = String(merged[phoneKey] ?? "").trim();
+      merged[apiKeyKey] = String(merged[apiKeyKey] ?? "").trim();
+    }
 
     merged.laptopChimeEnabled = parseBooleanFlag(
       hasBoolFlag("laptopChimeEnabled") ? rawConfig.laptopChimeEnabled : DEFAULT_CONFIG.laptopChimeEnabled,

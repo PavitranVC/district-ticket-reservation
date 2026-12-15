@@ -149,6 +149,10 @@ class NotificationConfig:
     whatsapp_phone: str | None = None
     whatsapp_api_key: str | None = None
 
+    signal_enabled: bool = False
+    signal_phone: Optional[str] = None
+    signal_api_key: Optional[str] = None
+
     laptop_chime_enabled: bool = False
 
     @property
@@ -188,6 +192,28 @@ class BotConfig:
             return path
         anchor = base_dir if base_dir is not None else PROJECT_ROOT
         return (anchor / path).resolve()
+
+
+def _parse_bool_flag(raw_val: Any, *, field_name: str) -> bool:
+    if isinstance(raw_val, bool):
+        return raw_val
+    if isinstance(raw_val, int) and raw_val in (0, 1):
+        return bool(raw_val)
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().lower()
+        if cleaned in {"true", "1", "yes", "on"}:
+            return True
+        if cleaned in {"false", "0", "no", "off"}:
+            return False
+    raise ValueError(f"{field_name} must be a boolean value, got {raw_val!r}.")
+
+
+def _first_nonempty_env(*names: str) -> str | None:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None and val.strip():
+            return val.strip()
+    return None
 
 
 def _merge_dataclass(cls: type[Any], data: dict[str, Any] | None) -> Any:
@@ -249,12 +275,18 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         "smtp_from",
         "whatsapp_phone",
         "whatsapp_api_key",
+        "signal_phone",
+        "signal_api_key",
     ):
         val = getattr(cfg.notifications, attr)
         if val is not None:
             cleaned = str(val).strip()
             setattr(cfg.notifications, attr, cleaned or None)
 
+    cfg.notifications.signal_enabled = _parse_bool_flag(
+        cfg.notifications.signal_enabled,
+        field_name="notifications.signal_enabled",
+    )
     cfg.notifications.email_from = (cfg.notifications.email_from or "").strip() or "onboarding@resend.dev"
     cfg.notifications.pushover_priority = max(-2, min(2, int(cfg.notifications.pushover_priority)))
     cfg.notifications.smtp_port = max(1, min(65535, int(cfg.notifications.smtp_port)))
@@ -307,45 +339,49 @@ def load_config(
     resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
 
     # Optional environment overrides for secrets / topic
-    env_topic = os.environ.get("DISTRICT_NTFY_TOPIC") or os.environ.get("NTFY_TOPIC")
+    env_topic = _first_nonempty_env("DISTRICT_NTFY_TOPIC", "NTFY_TOPIC")
     if env_topic:
-        notifications.ntfy_topic = env_topic.strip()
-    env_token = os.environ.get("DISTRICT_NTFY_TOKEN") or os.environ.get("NTFY_TOKEN")
+        notifications.ntfy_topic = env_topic
+    env_token = _first_nonempty_env("DISTRICT_NTFY_TOKEN", "NTFY_TOKEN")
     if env_token:
-        notifications.ntfy_token = env_token.strip()
-    env_server = os.environ.get("NTFY_SERVER")
+        notifications.ntfy_token = env_token
+    env_server = _first_nonempty_env("NTFY_SERVER")
     if env_server:
-        notifications.ntfy_server = env_server.strip()
-    env_key = (
-        os.environ.get("DISTRICT_AUTH_KEY")
-        or os.environ.get("AUTH_KEY")
-        or os.environ.get("DISTRICT_REMOTE_PIN")
-        or os.environ.get("REMOTE_PIN")
-    )
+        notifications.ntfy_server = env_server
+    env_key = _first_nonempty_env("DISTRICT_AUTH_KEY", "AUTH_KEY", "DISTRICT_REMOTE_PIN", "REMOTE_PIN")
     if env_key:
         cleaned_env_key = normalize_auth_key(env_key)
         notifications.auth_key = cleaned_env_key
         notifications.remote_pin = cleaned_env_key
 
-    env_str_overrides = {
-        "DISTRICT_TELEGRAM_BOT_TOKEN": "telegram_bot_token",
-        "DISTRICT_TELEGRAM_CHAT_ID": "telegram_chat_id",
-        "DISTRICT_DISCORD_WEBHOOK_URL": "discord_webhook_url",
-        "DISTRICT_PUSHOVER_APP_TOKEN": "pushover_app_token",
-        "DISTRICT_PUSHOVER_USER_KEY": "pushover_user_key",
-        "DISTRICT_RESEND_API_KEY": "resend_api_key",
-        "DISTRICT_EMAIL_TO": "email_to",
-        "DISTRICT_EMAIL_FROM": "email_from",
-        "DISTRICT_SMTP_HOST": "smtp_host",
-        "DISTRICT_SMTP_USERNAME": "smtp_username",
-        "DISTRICT_SMTP_PASSWORD": "smtp_password",
-        "DISTRICT_WHATSAPP_PHONE": "whatsapp_phone",
-        "DISTRICT_WHATSAPP_API_KEY": "whatsapp_api_key",
+    env_signal_enabled = _first_nonempty_env("DISTRICT_SIGNAL_ENABLED", "SIGNAL_ENABLED")
+    if env_signal_enabled is not None:
+        notifications.signal_enabled = _parse_bool_flag(
+            env_signal_enabled,
+            field_name="DISTRICT_SIGNAL_ENABLED/SIGNAL_ENABLED",
+        )
+
+    env_str_overrides: dict[str, tuple[str, ...]] = {
+        "telegram_bot_token": ("DISTRICT_TELEGRAM_BOT_TOKEN",),
+        "telegram_chat_id": ("DISTRICT_TELEGRAM_CHAT_ID",),
+        "discord_webhook_url": ("DISTRICT_DISCORD_WEBHOOK_URL",),
+        "pushover_app_token": ("DISTRICT_PUSHOVER_APP_TOKEN",),
+        "pushover_user_key": ("DISTRICT_PUSHOVER_USER_KEY",),
+        "resend_api_key": ("DISTRICT_RESEND_API_KEY",),
+        "email_to": ("DISTRICT_EMAIL_TO",),
+        "email_from": ("DISTRICT_EMAIL_FROM",),
+        "smtp_host": ("DISTRICT_SMTP_HOST",),
+        "smtp_username": ("DISTRICT_SMTP_USERNAME",),
+        "smtp_password": ("DISTRICT_SMTP_PASSWORD",),
+        "whatsapp_phone": ("DISTRICT_WHATSAPP_PHONE",),
+        "whatsapp_api_key": ("DISTRICT_WHATSAPP_API_KEY",),
+        "signal_phone": ("DISTRICT_SIGNAL_PHONE", "SIGNAL_PHONE"),
+        "signal_api_key": ("DISTRICT_SIGNAL_API_KEY", "SIGNAL_API_KEY"),
     }
-    for env_name, attr in env_str_overrides.items():
-        env_val = os.environ.get(env_name)
-        if env_val and env_val.strip():
-            setattr(notifications, attr, env_val.strip())
+    for attr, env_names in env_str_overrides.items():
+        env_val = _first_nonempty_env(*env_names)
+        if env_val is not None:
+            setattr(notifications, attr, env_val)
 
     if ntfy_topic_override:
         notifications.ntfy_topic = ntfy_topic_override.strip()

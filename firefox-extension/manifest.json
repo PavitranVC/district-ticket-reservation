@@ -20,6 +20,7 @@
     "https://discordapp.com/*",
     "https://api.pushover.net/*",
     "https://api.callmebot.com/*",
+    "https://signal.callmebot.com/*",
     "https://api.resend.com/*"
   ],
   "browser_action": {

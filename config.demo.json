@@ -107,6 +107,9 @@
     "whatsapp_enabled": false,
     "whatsapp_phone": null,
     "whatsapp_api_key": null,
+    "signal_enabled": false,
+    "signal_phone": null,
+    "signal_api_key": null,
     "laptop_chime_enabled": false
   },
   "safety": {

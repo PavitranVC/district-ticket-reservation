@@ -1,4 +1,4 @@
-"""Async multi-channel notification client (ntfy.sh + Telegram, Discord, Pushover, Email, WhatsApp, chime)."""
+"""Async multi-channel notification client (ntfy.sh + Telegram, Discord, Pushover, Email, WhatsApp, Signal, chime)."""
 
 from __future__ import annotations
 
@@ -20,9 +20,10 @@ from src.crypto_auth import sign_envelope
 
 logger = logging.getLogger("ticket_bot.notifier")
 
-_DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api/webhooks/\S+$", re.IGNORECASE)
-_WHATSAPP_PHONE_CLEAN_RE = re.compile(r"[\s()-]+")
-_WHATSAPP_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
+_DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api\/webhooks/\S+$", re.IGNORECASE)
+_CALLMEBOT_PHONE_CLEAN_RE = re.compile(r"[\s()-]+")
+_CALLMEBOT_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
+_CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,6 +567,52 @@ def build_resend_email_request(
     )
 
 
+def _normalize_callmebot_recipient(raw_recipient: str | None, *, allow_uuid: bool = False) -> str:
+    cleaned = (raw_recipient or "").strip()
+    if allow_uuid and _CALLMEBOT_UUID_RE.match(cleaned):
+        return cleaned
+    return _CALLMEBOT_PHONE_CLEAN_RE.sub("", cleaned)
+
+
+def _is_valid_callmebot_recipient(recipient: str, *, allow_uuid: bool = False) -> bool:
+    if _CALLMEBOT_PHONE_VALID_RE.match(recipient):
+        return True
+    return bool(allow_uuid and _CALLMEBOT_UUID_RE.match(recipient))
+
+
+def _build_callmebot_request(
+    *,
+    channel: str,
+    display_name: str,
+    enabled: bool,
+    raw_phone: str | None,
+    raw_api_key: str | None,
+    endpoint_url: str,
+    title: str,
+    message: str,
+    click_url: str = "",
+    allow_uuid: bool = False,
+) -> HttpNotificationRequest | None:
+    """Build a CallMeBot GET notification request shared by WhatsApp and Signal."""
+    if not enabled:
+        return None
+    phone = _normalize_callmebot_recipient(raw_phone, allow_uuid=allow_uuid)
+    api_key = (raw_api_key or "").strip()
+    if not phone or not api_key or not _is_valid_callmebot_recipient(phone, allow_uuid=allow_uuid):
+        logger.warning("%s enabled but phone or CallMeBot API key is missing/invalid; skipping.", display_name)
+        return None
+    return HttpNotificationRequest(
+        channel=channel,
+        method="GET",
+        url=endpoint_url,
+        params={
+            "phone": phone,
+            "text": _format_alert_text(title, message, click_url)[:2000],
+            "apikey": api_key,
+        },
+    )
+
+
 def build_whatsapp_request(
     cfg: NotificationConfig,
     *,
@@ -574,22 +621,39 @@ def build_whatsapp_request(
     click_url: str = "",
 ) -> HttpNotificationRequest | None:
     """Build a CallMeBot WhatsApp GET request when enabled and configured."""
-    if not cfg.whatsapp_enabled:
-        return None
-    phone = _WHATSAPP_PHONE_CLEAN_RE.sub("", (cfg.whatsapp_phone or "").strip())
-    api_key = (cfg.whatsapp_api_key or "").strip()
-    if not phone or not api_key or not _WHATSAPP_PHONE_VALID_RE.match(phone):
-        logger.warning("WhatsApp enabled but phone or CallMeBot API key is missing/invalid; skipping.")
-        return None
-    return HttpNotificationRequest(
+    return _build_callmebot_request(
         channel="whatsapp",
-        method="GET",
-        url="https://api.callmebot.com/whatsapp.php",
-        params={
-            "phone": phone,
-            "text": _format_alert_text(title, message, click_url)[:2000],
-            "apikey": api_key,
-        },
+        display_name="WhatsApp",
+        enabled=cfg.whatsapp_enabled,
+        raw_phone=cfg.whatsapp_phone,
+        raw_api_key=cfg.whatsapp_api_key,
+        endpoint_url="https://api.callmebot.com/whatsapp.php",
+        title=title,
+        message=message,
+        click_url=click_url,
+        allow_uuid=False,
+    )
+
+
+def build_signal_request(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> HttpNotificationRequest | None:
+    """Build a CallMeBot Signal GET request when enabled and configured."""
+    return _build_callmebot_request(
+        channel="signal",
+        display_name="Signal",
+        enabled=cfg.signal_enabled,
+        raw_phone=cfg.signal_phone,
+        raw_api_key=cfg.signal_api_key,
+        endpoint_url="https://signal.callmebot.com/signal/send.php",
+        title=title,
+        message=message,
+        click_url=click_url,
+        allow_uuid=True,
     )
 
 
@@ -751,40 +815,47 @@ async def send_all_notifications(
     http_requests: list[HttpNotificationRequest] = []
     results: dict[str, bool] = {}
 
-    if cfg.telegram_enabled:
-        tg_req = build_telegram_request(cfg, title=eff_title, message=eff_message, click_url=eff_click)
-        if tg_req is not None:
-            http_requests.append(tg_req)
-        else:
-            results["telegram"] = False
-
-    if cfg.discord_enabled:
-        dc_req = build_discord_request(
-            cfg,
-            title=eff_title,
-            message=eff_message,
-            priority=eff_priority,
-            click_url=eff_click,
-            alert_type=eff_type,
-        )
-        if dc_req is not None:
-            http_requests.append(dc_req)
-        else:
-            results["discord"] = False
-
-    if cfg.pushover_enabled:
-        po_req = build_pushover_request(cfg, title=eff_title, message=eff_message, click_url=eff_click)
-        if po_req is not None:
-            http_requests.append(po_req)
-        else:
-            results["pushover"] = False
-
-    if cfg.whatsapp_enabled:
-        wa_req = build_whatsapp_request(cfg, title=eff_title, message=eff_message, click_url=eff_click)
-        if wa_req is not None:
-            http_requests.append(wa_req)
-        else:
-            results["whatsapp"] = False
+    optional_http_channels: list[tuple[str, bool, Callable[[], HttpNotificationRequest | None]]] = [
+        (
+            "telegram",
+            bool(cfg.telegram_enabled),
+            lambda: build_telegram_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+        ),
+        (
+            "discord",
+            bool(cfg.discord_enabled),
+            lambda: build_discord_request(
+                cfg,
+                title=eff_title,
+                message=eff_message,
+                priority=eff_priority,
+                click_url=eff_click,
+                alert_type=eff_type,
+            ),
+        ),
+        (
+            "pushover",
+            bool(cfg.pushover_enabled),
+            lambda: build_pushover_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+        ),
+        (
+            "whatsapp",
+            bool(cfg.whatsapp_enabled),
+            lambda: build_whatsapp_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+        ),
+        (
+            "signal",
+            bool(cfg.signal_enabled),
+            lambda: build_signal_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+        ),
+    ]
+    for channel_name, is_enabled, build_fn in optional_http_channels:
+        if is_enabled:
+            req = build_fn()
+            if req is not None:
+                http_requests.append(req)
+            else:
+                results[channel_name] = False
 
     needs_client = bool(
         http_requests

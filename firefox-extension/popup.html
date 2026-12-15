@@ -244,7 +244,7 @@
 
         <details id="backupChannelsDetails" class="backup-details">
           <summary class="backup-summary">
-            <span class="backup-summary-title">Backup Notification Channels (Telegram, Discord, Pushover, Email, WhatsApp, Laptop Chime)</span>
+            <span class="backup-summary-title">Backup Notification Channels (Telegram, Discord, Pushover, Email, WhatsApp, Signal, Laptop Chime)</span>
             <span id="backupActiveBadge" class="pill">1 active</span>
           </summary>
 
@@ -344,6 +344,23 @@
                 <label class="field">
                   <span>CallMeBot API Key</span>
                   <input id="whatsappApiKey" type="password" autocomplete="off" placeholder="API key">
+                </label>
+              </div>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="signalEnabled" type="checkbox">
+                <span>Signal (CallMeBot)</span>
+              </label>
+              <div class="grid-2 channel-fields">
+                <label class="field">
+                  <span>Phone (+CC... / UUID)</span>
+                  <input id="signalPhone" type="text" autocomplete="off" placeholder="+919876543210 or UUID">
+                </label>
+                <label class="field">
+                  <span>CallMeBot API Key</span>
+                  <input id="signalApiKey" type="password" autocomplete="off" placeholder="API key">
                 </label>
               </div>
             </div>

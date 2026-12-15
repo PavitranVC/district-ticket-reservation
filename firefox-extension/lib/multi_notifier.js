@@ -12,7 +12,8 @@
     { key: "discord", label: "Discord" },
     { key: "pushover", label: "Pushover" },
     { key: "email", label: "Email (Resend)" },
-    { key: "whatsapp", label: "WhatsApp" }
+    { key: "whatsapp", label: "WhatsApp" },
+    { key: "signal", label: "Signal" }
   ];
 
   const DISCORD_WEBHOOK_RE = /^https:\/\/(?:discord|discordapp)\.com\/api\/webhooks\/\S+$/i;
@@ -218,22 +219,44 @@
     };
   }
 
-  function normalizeWhatsappPhone(rawPhone) {
-    return cleanStr(rawPhone).replace(/[\s()-]+/g, "");
+  const CALLMEBOT_PHONE_RE = /^\+?\d{7,18}$/;
+  const CALLMEBOT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  function normalizeCallMeBotRecipient(rawRecipient, { allowUuid = false } = {}) {
+    const trimmed = cleanStr(rawRecipient);
+    if (allowUuid && CALLMEBOT_UUID_RE.test(trimmed)) {
+      return trimmed;
+    }
+    return trimmed.replace(/[\s()-]+/g, "");
   }
 
-  function buildWhatsappRequest(config, alert = {}) {
+  function isValidCallMeBotRecipient(recipient, { allowUuid = false } = {}) {
+    if (CALLMEBOT_PHONE_RE.test(recipient)) {
+      return true;
+    }
+    return Boolean(allowUuid && CALLMEBOT_UUID_RE.test(recipient));
+  }
+
+  function buildCallMeBotRequest(config, alert = {}, spec) {
     const cfg = config || {};
-    if (!cfg.whatsappEnabled) {
+    if (!cfg[spec.enabledKey]) {
       return { enabled: false, ready: false, reason: "disabled" };
     }
-    const phone = normalizeWhatsappPhone(cfg.whatsappPhone);
-    const apiKey = cleanStr(cfg.whatsappApiKey);
+    const phone = normalizeCallMeBotRecipient(cfg[spec.phoneKey], { allowUuid: spec.allowUuid });
+    const apiKey = cleanStr(cfg[spec.apiKeyKey]);
     if (!phone || !apiKey) {
-      return { enabled: true, ready: false, reason: "Missing WhatsApp phone or CallMeBot API key" };
+      return {
+        enabled: true,
+        ready: false,
+        reason: `Missing ${spec.label} ${spec.allowUuid ? "phone/UUID" : "phone"} or CallMeBot API key`
+      };
     }
-    if (!/^\+?\d{7,18}$/.test(phone)) {
-      return { enabled: true, ready: false, reason: "Invalid WhatsApp phone number format" };
+    if (!isValidCallMeBotRecipient(phone, { allowUuid: spec.allowUuid })) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: `Invalid ${spec.label} ${spec.allowUuid ? "phone number or UUID" : "phone number"} format`
+      };
     }
 
     const params = new URLSearchParams({
@@ -246,10 +269,32 @@
       enabled: true,
       ready: true,
       method: "GET",
-      url: `https://api.callmebot.com/whatsapp.php?${params.toString()}`,
+      url: `${spec.endpoint}?${params.toString()}`,
       headers: {},
       body: undefined
     };
+  }
+
+  function buildWhatsappRequest(config, alert = {}) {
+    return buildCallMeBotRequest(config, alert, {
+      label: "WhatsApp",
+      enabledKey: "whatsappEnabled",
+      phoneKey: "whatsappPhone",
+      apiKeyKey: "whatsappApiKey",
+      endpoint: "https://api.callmebot.com/whatsapp.php",
+      allowUuid: false
+    });
+  }
+
+  function buildSignalRequest(config, alert = {}) {
+    return buildCallMeBotRequest(config, alert, {
+      label: "Signal",
+      enabledKey: "signalEnabled",
+      phoneKey: "signalPhone",
+      apiKeyKey: "signalApiKey",
+      endpoint: "https://signal.callmebot.com/signal/send.php",
+      allowUuid: true
+    });
   }
 
   const BUILDERS = {
@@ -257,7 +302,8 @@
     discord: buildDiscordRequest,
     pushover: buildPushoverRequest,
     email: buildEmailRequest,
-    whatsapp: buildWhatsappRequest
+    whatsapp: buildWhatsappRequest,
+    signal: buildSignalRequest
   };
 
   async function sendChannelRequest(channel, label, spec, fetchFn) {
@@ -479,6 +525,7 @@
     buildPushoverRequest,
     buildEmailRequest,
     buildWhatsappRequest,
+    buildSignalRequest,
     dispatchAlerts,
     playChime
   };

@@ -99,6 +99,7 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(multiNotifier.buildPushoverRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildEmailRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildWhatsappRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildSignalRequest(disabled, sampleAlert).enabled, false);
 
     assert.equal(
       multiNotifier.buildTelegramRequest({ telegramEnabled: true, telegramBotToken: "", telegramChatId: "123" }, sampleAlert).ready,
@@ -120,9 +121,17 @@ describe("multi_notifier request builders and validation", () => {
       multiNotifier.buildWhatsappRequest({ whatsappEnabled: true, whatsappPhone: "abc", whatsappApiKey: "k" }, sampleAlert).ready,
       false
     );
+    assert.equal(
+      multiNotifier.buildSignalRequest({ signalEnabled: true, signalPhone: "abc", signalApiKey: "k" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildSignalRequest({ signalEnabled: true, signalPhone: "+919876543210", signalApiKey: "" }, sampleAlert).ready,
+      false
+    );
   });
 
-  it("builds valid Telegram, Discord, Pushover, Email (Resend), and WhatsApp requests", () => {
+  it("builds valid Telegram, Discord, Pushover, Email (Resend), WhatsApp, and Signal requests", () => {
     const cfg = {
       telegramEnabled: true,
       telegramBotToken: "123456:ABC-token",
@@ -139,7 +148,10 @@ describe("multi_notifier request builders and validation", () => {
       emailFrom: "",
       whatsappEnabled: true,
       whatsappPhone: "+91 98765-43210",
-      whatsappApiKey: "cmb-key-99"
+      whatsappApiKey: "cmb-key-99",
+      signalEnabled: true,
+      signalPhone: "+91 98765-43210",
+      signalApiKey: "sig-key-77"
     };
 
     const tg = multiNotifier.buildTelegramRequest(cfg, sampleAlert);
@@ -191,16 +203,38 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(parsedWa.searchParams.get("phone"), "+919876543210");
     assert.equal(parsedWa.searchParams.get("apikey"), "cmb-key-99");
     assert.match(parsedWa.searchParams.get("text"), /PVR Palazzo/);
+
+    const sig = multiNotifier.buildSignalRequest(cfg, sampleAlert);
+    assert.equal(sig.ready, true);
+    assert.equal(sig.method, "GET");
+    const parsedSig = new URL(sig.url);
+    assert.equal(parsedSig.origin + parsedSig.pathname, "https://signal.callmebot.com/signal/send.php");
+    assert.equal(parsedSig.searchParams.get("phone"), "+919876543210");
+    assert.equal(parsedSig.searchParams.get("apikey"), "sig-key-77");
+    assert.match(parsedSig.searchParams.get("text"), /PVR Palazzo/);
+
+    const sigUuid = multiNotifier.buildSignalRequest(
+      {
+        signalEnabled: true,
+        signalPhone: "  a1b2c3d4-e5f6-47a8-9b0c-1234567890ab  ",
+        signalApiKey: "sig-uuid-key"
+      },
+      sampleAlert
+    );
+    assert.equal(sigUuid.ready, true);
+    const parsedSigUuid = new URL(sigUuid.url);
+    assert.equal(parsedSigUuid.searchParams.get("phone"), "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab");
+    assert.equal(parsedSigUuid.searchParams.get("apikey"), "sig-uuid-key");
   });
 
-  it("dispatches all 5 channels in parallel and isolates per-channel HTTP/network errors", async () => {
+  it("dispatches all 6 channels in parallel and isolates per-channel HTTP/network errors", async () => {
     const calls = [];
     async function mockFetch(url, opts) {
       calls.push({ url, opts });
       if (url.includes("discord.com")) {
         return { ok: false, status: 500 };
       }
-      if (url.includes("callmebot.com")) {
+      if (url.includes("api.callmebot.com")) {
         throw new Error("Network timeout");
       }
       return { ok: true, status: 200 };
@@ -222,13 +256,16 @@ describe("multi_notifier request builders and validation", () => {
       emailFrom: "onboarding@resend.dev",
       whatsappEnabled: true,
       whatsappPhone: "+919876543210",
-      whatsappApiKey: "key123"
+      whatsappApiKey: "key123",
+      signalEnabled: true,
+      signalPhone: "+919876543210",
+      signalApiKey: "sigkey123"
     };
 
     const res = await multiNotifier.dispatchAlerts(cfg, sampleAlert, { fetchFn: mockFetch });
-    assert.equal(calls.length, 5);
-    assert.equal(res.attemptedCount, 5);
-    assert.equal(res.sentCount, 3);
+    assert.equal(calls.length, 6);
+    assert.equal(res.attemptedCount, 6);
+    assert.equal(res.sentCount, 4);
     assert.equal(res.failedCount, 2);
     assert.equal(res.results.telegram.ok, true);
     assert.equal(res.results.discord.ok, false);
@@ -237,6 +274,33 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(res.results.email.ok, true);
     assert.equal(res.results.whatsapp.ok, false);
     assert.match(res.results.whatsapp.error, /Network timeout/);
+    assert.equal(res.results.signal.ok, true);
+    assert.equal(res.results.signal.status, "sent");
+    const sigCall = calls.find((c) => c.url.startsWith("https://signal.callmebot.com/signal/send.php?"));
+    assert.ok(sigCall, "Expected GET call to signal.callmebot.com");
+    assert.equal(sigCall.opts.method, "GET");
+
+    // Signal HTTP failure should also isolate cleanly without affecting other channels
+    const sigFailRes = await multiNotifier.dispatchAlerts(
+      {
+        telegramEnabled: true,
+        telegramBotToken: "111:tok",
+        telegramChatId: "222",
+        signalEnabled: true,
+        signalPhone: "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab",
+        signalApiKey: "sigkey123"
+      },
+      sampleAlert,
+      {
+        fetchFn: async (url) => (url.includes("signal.callmebot.com") ? { ok: false, status: 503 } : { ok: true, status: 200 })
+      }
+    );
+    assert.equal(sigFailRes.attemptedCount, 2);
+    assert.equal(sigFailRes.sentCount, 1);
+    assert.equal(sigFailRes.failedCount, 1);
+    assert.equal(sigFailRes.results.telegram.ok, true);
+    assert.equal(sigFailRes.results.signal.ok, false);
+    assert.equal(sigFailRes.results.signal.error, "HTTP 503");
   });
 });
 
@@ -270,6 +334,9 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.equal(defaults.emailEnabled, false);
     assert.equal(defaults.emailFrom, "onboarding@resend.dev");
     assert.equal(defaults.whatsappEnabled, false);
+    assert.equal(defaults.signalEnabled, false);
+    assert.equal(defaults.signalPhone, "");
+    assert.equal(defaults.signalApiKey, "");
     assert.equal(defaults.laptopChimeEnabled, true);
 
     const custom = theatres.normalizeConfig({
@@ -277,12 +344,18 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       telegramBotToken: "  123:abc  ",
       pushoverPriority: 99,
       emailFrom: "   ",
+      signalEnabled: "true",
+      signalPhone: "  +919876543210  ",
+      signalApiKey: "  sig-tok  ",
       laptopChimeEnabled: false
     });
     assert.equal(custom.telegramEnabled, true);
     assert.equal(custom.telegramBotToken, "123:abc");
     assert.equal(custom.pushoverPriority, 2);
     assert.equal(custom.emailFrom, "onboarding@resend.dev");
+    assert.equal(custom.signalEnabled, true);
+    assert.equal(custom.signalPhone, "+919876543210");
+    assert.equal(custom.signalApiKey, "sig-tok");
     assert.equal(custom.laptopChimeEnabled, false);
   });
 
@@ -294,6 +367,7 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "https://discordapp.com/*",
       "https://api.pushover.net/*",
       "https://api.callmebot.com/*",
+      "https://signal.callmebot.com/*",
       "https://api.resend.com/*"
     ]) {
       assert.ok(manifest.permissions.includes(perm), `Missing manifest permission ${perm}`);
@@ -306,7 +380,7 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(html, /<details[^>]*id="backupChannelsDetails"/);
     assert.match(
       html,
-      /Backup Notification Channels \(Telegram, Discord, Pushover, Email, WhatsApp, Laptop Chime\)/
+      /Backup Notification Channels \(Telegram, Discord, Pushover, Email, WhatsApp, Signal, Laptop Chime\)/
     );
     assert.match(html, /lib\/multi_notifier\.js/);
 
@@ -316,7 +390,8 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "pushoverAppToken",
       "pushoverUserKey",
       "resendApiKey",
-      "whatsappApiKey"
+      "whatsappApiKey",
+      "signalApiKey"
     ]) {
       const re = new RegExp(`id="${maskedId}"[^>]*type="password"|type="password"[^>]*id="${maskedId}"`);
       assert.match(html, re, `Expected ${maskedId} to be type="password"`);
@@ -332,10 +407,14 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "emailTo",
       "emailFrom",
       "whatsappEnabled",
-      "whatsappPhone"
+      "whatsappPhone",
+      "signalEnabled",
+      "signalPhone"
     ]) {
       assert.match(html, new RegExp(`id="${field}"`));
       assert.match(js, new RegExp(field));
     }
+    assert.match(js, /cfg\.signalEnabled/);
+    assert.match(js, /normalized\.signalEnabled/);
   });
 });

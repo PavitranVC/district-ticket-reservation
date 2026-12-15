@@ -15,6 +15,7 @@ from src.notifier import (
     build_pushover_request,
     build_resend_email_request,
     build_seat_locked_payload,
+    build_signal_request,
     build_status_payload,
     build_telegram_request,
     build_whatsapp_request,
@@ -42,6 +43,9 @@ class TestConfigLoading:
         assert cfg.notifications.pushover_enabled is False
         assert cfg.notifications.email_enabled is False
         assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.signal_enabled is False
+        assert cfg.notifications.signal_phone is None
+        assert cfg.notifications.signal_api_key is None
         assert cfg.notifications.laptop_chime_enabled is False
         assert cfg.safety.stop_at_checkout is True
         assert any("Dune" in name for name in cfg.target.movie_names)
@@ -59,6 +63,9 @@ class TestConfigLoading:
         assert cfg.notifications.pushover_enabled is False
         assert cfg.notifications.email_enabled is False
         assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.signal_enabled is False
+        assert cfg.notifications.signal_phone is None
+        assert cfg.notifications.signal_api_key is None
         assert cfg.notifications.laptop_chime_enabled is False
         assert cfg.safety.stop_at_checkout is True
         assert cfg.browser.profile_dir == "./ff_profile"
@@ -82,6 +89,49 @@ class TestConfigLoading:
 
         cfg2 = load_config(custom, ntfy_topic_override="cli-topic")
         assert cfg2.notifications.ntfy_topic == "cli-topic"
+
+    def test_signal_env_overrides_and_validation(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        custom = tmp_path / "signal_env.json"
+        custom.write_text(
+            json.dumps(
+                {
+                    "mode": "demo",
+                    "target": {"movie_names": ["Dune: Part Three"]},
+                    "notifications": {"ntfy_topic": "sig-topic"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SIGNAL_ENABLED", "true")
+        monkeypatch.setenv("SIGNAL_PHONE", "  +919876500001  ")
+        monkeypatch.setenv("SIGNAL_API_KEY", "  fallback-sig-key  ")
+        cfg = load_config(custom)
+        assert cfg.notifications.signal_enabled is True
+        assert cfg.notifications.signal_phone == "+919876500001"
+        assert cfg.notifications.signal_api_key == "fallback-sig-key"
+
+        # DISTRICT_SIGNAL_* takes priority over SIGNAL_*
+        monkeypatch.setenv("DISTRICT_SIGNAL_ENABLED", "false")
+        monkeypatch.setenv("DISTRICT_SIGNAL_PHONE", "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab")
+        monkeypatch.setenv("DISTRICT_SIGNAL_API_KEY", "preferred-sig-key")
+        cfg2 = load_config(custom)
+        assert cfg2.notifications.signal_enabled is False
+        assert cfg2.notifications.signal_phone == "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab"
+        assert cfg2.notifications.signal_api_key == "preferred-sig-key"
+
+        # Invalid boolean override raises ValueError
+        monkeypatch.setenv("DISTRICT_SIGNAL_ENABLED", "maybe")
+        with pytest.raises(ValueError, match="DISTRICT_SIGNAL_ENABLED"):
+            load_config(custom)
+
+        # Whitespace-only strings normalize to None in validate_config
+        monkeypatch.delenv("DISTRICT_SIGNAL_ENABLED", raising=False)
+        monkeypatch.delenv("SIGNAL_ENABLED", raising=False)
+        cfg2.notifications.signal_phone = "   "
+        cfg2.notifications.signal_api_key = "   "
+        validated = validate_config(cfg2)
+        assert validated.notifications.signal_phone is None
+        assert validated.notifications.signal_api_key is None
 
     def test_rejects_unsafe_or_invalid_configs(self) -> None:
         cfg = load_config(mode="prod")
@@ -295,6 +345,9 @@ class TestBackupNotificationChannels:
             whatsapp_enabled=True,
             whatsapp_phone="+91 98765-43210",
             whatsapp_api_key="wa-secret",
+            signal_enabled=True,
+            signal_phone="+91 98765-43210",
+            signal_api_key="sig-secret",
         )
 
         tg = build_telegram_request(ncfg, title="SEAT LOCKED", message="H15 locked", click_url="https://district.in/c")
@@ -339,6 +392,47 @@ class TestBackupNotificationChannels:
             "text": "SEAT LOCKED\n\nH15 locked",
             "apikey": "wa-secret",
         }
+
+        sig = build_signal_request(ncfg, title="SEAT LOCKED", message="H15 locked")
+        assert sig is not None
+        assert sig.channel == "signal"
+        assert sig.method == "GET"
+        assert sig.url == "https://signal.callmebot.com/signal/send.php"
+        assert sig.params == {
+            "phone": "+919876543210",
+            "text": "SEAT LOCKED\n\nH15 locked",
+            "apikey": "sig-secret",
+        }
+
+        # Signal also supports CallMeBot UUIDs and rejects invalid/disabled configs
+        sig_uuid = build_signal_request(
+            NotificationConfig(
+                signal_enabled=True,
+                signal_phone="  a1b2c3d4-e5f6-47a8-9b0c-1234567890ab  ",
+                signal_api_key="sig-uuid-key",
+            ),
+            title="SEAT LOCKED",
+            message="H15 locked",
+        )
+        assert sig_uuid is not None
+        assert sig_uuid.params["phone"] == "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab"
+        assert build_signal_request(NotificationConfig(signal_enabled=False), title="T", message="M") is None
+        assert (
+            build_signal_request(
+                NotificationConfig(signal_enabled=True, signal_phone="abc", signal_api_key="k"),
+                title="T",
+                message="M",
+            )
+            is None
+        )
+        assert (
+            build_signal_request(
+                NotificationConfig(signal_enabled=True, signal_phone="+919876543210", signal_api_key=None),
+                title="T",
+                message="M",
+            )
+            is None
+        )
 
     def test_send_all_notifications_parallel_mock_transport_with_encrypted_ntfy_and_error_isolation(
         self, monkeypatch: pytest.MonkeyPatch
@@ -387,6 +481,9 @@ class TestBackupNotificationChannels:
             whatsapp_enabled=True,
             whatsapp_phone="+919876543210",
             whatsapp_api_key="cmb-api-key",
+            signal_enabled=True,
+            signal_phone="+91 98765-43210",
+            signal_api_key="sig-api-key",
             laptop_chime_enabled=False,
         )
 
@@ -409,9 +506,10 @@ class TestBackupNotificationChannels:
         assert results["pushover"] is True
         assert results["email"] is True
         assert results["whatsapp"] is True
+        assert results["signal"] is True
         assert "laptop_chime" not in results
 
-        assert len(captured_requests) == 6
+        assert len(captured_requests) == 7
         urls = [r[1] for r in captured_requests]
         assert any("https://ntfy.sh/dune-encrypted-topic" == u for u in urls)
         assert any("https://api.telegram.org/bot123:tg/sendMessage" == u for u in urls)
@@ -419,6 +517,7 @@ class TestBackupNotificationChannels:
         assert any("https://api.pushover.net/1/messages.json" == u for u in urls)
         assert any("https://api.resend.com/emails" == u for u in urls)
         assert any(u.startswith("https://api.callmebot.com/whatsapp.php?") for u in urls)
+        assert any(u.startswith("https://signal.callmebot.com/signal/send.php?") for u in urls)
 
         # Backup channels receive plaintext movie/seat details even when ntfy is E2E encrypted
         tg_req = next(r for r in captured_requests if "api.telegram.org" in r[1])
@@ -443,6 +542,77 @@ class TestBackupNotificationChannels:
         assert wa_req[3]["phone"] == "+919876543210"
         assert wa_req[3]["apikey"] == "cmb-api-key"
         assert "Dune: Part Three" in wa_req[3]["text"]
+
+        sig_req = next(r for r in captured_requests if "signal.callmebot.com" in r[1])
+        assert sig_req[0] == "GET"
+        assert sig_req[3]["phone"] == "+919876543210"
+        assert sig_req[3]["apikey"] == "sig-api-key"
+        assert "Dune: Part Three" in sig_req[3]["text"]
+        assert "https://www.district.in/checkout/1" in sig_req[3]["text"]
+
+    def test_signal_mock_transport_delivery_and_error_isolation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: list[tuple[str, str, dict[str, str]]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append((request.method, str(request.url), dict(request.url.params)))
+            if "signal.callmebot.com" in str(request.url) and request.url.params.get("apikey") == "bad-key":
+                return httpx.Response(503, text="signal api unavailable")
+            return httpx.Response(200, text="Message sent")
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+
+        ok_cfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            signal_enabled=True,
+            signal_phone="a1b2c3d4-e5f6-47a8-9b0c-1234567890ab",
+            signal_api_key="good-key",
+        )
+        ok_res = asyncio.run(
+            send_all_notifications(
+                ok_cfg,
+                title="SEAT LOCKED: Dune (H15)",
+                message="PVR Palazzo",
+                click_url="https://www.district.in/checkout/99",
+            )
+        )
+        assert ok_res == {"signal": True}
+        assert len(captured) == 1
+        assert captured[0][0] == "GET"
+        assert captured[0][1].startswith("https://signal.callmebot.com/signal/send.php?")
+        assert captured[0][2]["phone"] == "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab"
+        assert captured[0][2]["apikey"] == "good-key"
+        assert "SEAT LOCKED: Dune (H15)" in captured[0][2]["text"]
+
+        fail_cfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            signal_enabled=True,
+            signal_phone="+919876543210",
+            signal_api_key="bad-key",
+            whatsapp_enabled=True,
+            whatsapp_phone="+919876543210",
+            whatsapp_api_key="wa-ok",
+        )
+        fail_res = asyncio.run(send_all_notifications(fail_cfg, title="Ping", message="Body"))
+        assert fail_res["signal"] is False
+        assert fail_res["whatsapp"] is True
+
+        invalid_cfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            signal_enabled=True,
+            signal_phone="not-a-phone",
+            signal_api_key="key",
+        )
+        invalid_res = asyncio.run(send_all_notifications(invalid_cfg, title="Ping", message="Body"))
+        assert invalid_res == {"signal": False}
 
     def test_optional_smtp_fallback_chime_and_missing_credential_skipping(
         self, monkeypatch: pytest.MonkeyPatch
