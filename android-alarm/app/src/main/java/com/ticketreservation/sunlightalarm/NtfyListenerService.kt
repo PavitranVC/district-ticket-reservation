@@ -1,5 +1,6 @@
 package com.ticketreservation.sunlightalarm
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,12 +12,14 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -40,6 +43,7 @@ class NtfyListenerService : Service() {
         private const val READ_TIMEOUT_MS = 90_000
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 60_000L
+        private const val OFFLINE_WAIT_MS = 60_000L
         private const val HEALTHY_CONNECTION_MS = 30_000L
 
         const val ACTION_START = "com.ticketreservation.sunlightalarm.START"
@@ -53,12 +57,37 @@ class NtfyListenerService : Service() {
 
         private val serviceRunning = AtomicBoolean(false)
 
-        fun isRunning(): Boolean = serviceRunning.get()
+        @Volatile
+        private var activeInstance: NtfyListenerService? = null
 
-        fun startService(context: Context, disableOnFailure: Boolean = true): Boolean {
+        fun isRunning(): Boolean =
+            serviceRunning.get() && (activeInstance?.isWorkerHealthy() ?: false)
+
+        fun wakeIfRunning() {
+            activeInstance?.wakeOrRefreshNetwork()
+        }
+
+        fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+            val appContext = context.applicationContext
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+            return pm.isIgnoringBatteryOptimizations(appContext.packageName)
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun isFgsStartNotAllowedException(error: Exception): Boolean =
+            error is ForegroundServiceStartNotAllowedException
+
+        fun startService(context: Context, disableOnFailure: Boolean = true): Boolean =
+            startServiceWithOutcome(context, disableOnFailure) == ListenerWatchdogPolicy.ServiceStartOutcome.STARTED
+
+        fun startServiceWithOutcome(
+            context: Context,
+            disableOnFailure: Boolean = true
+        ): ListenerWatchdogPolicy.ServiceStartOutcome {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, true)
             AlarmPreferences.setTopicLocked(appContext, true)
+            ListenerWatchdogWorker.ensureScheduled(appContext)
             val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_START
             }
@@ -68,28 +97,45 @@ class NtfyListenerService : Service() {
                 } else {
                     appContext.startService(intent)
                 }
-                true
+                ListenerRestartReceiver.cancelBackupRestart(appContext)
+                ListenerWatchdogPolicy.ServiceStartOutcome.STARTED
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to start NtfyListenerService", e)
+                val isFgsBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    isFgsStartNotAllowedException(e)
+                val batteryUnrestricted = isIgnoringBatteryOptimizations(appContext)
+                Log.e(
+                    TAG,
+                    "Failed to start NtfyListenerService (fgsBlocked=$isFgsBlocked, batteryUnrestricted=$batteryUnrestricted)",
+                    e
+                )
                 if (disableOnFailure) {
                     AlarmPreferences.setListenerEnabled(appContext, false)
+                    ListenerWatchdogWorker.cancel(appContext)
                 }
                 val errorDetail = if (disableOnFailure) {
                     "Could not start listener service: ${e.message ?: e.javaClass.simpleName}"
                 } else {
-                    "Auto-start blocked by OS (${e.javaClass.simpleName}). Open app to resume listener."
+                    ListenerWatchdogPolicy.formatBlockedStatusDetail(
+                        batteryUnrestricted = batteryUnrestricted,
+                        errorName = e.javaClass.simpleName
+                    )
                 }
                 AlarmPreferences.setStatus(appContext, "START ERROR", errorDetail)
                 appContext.sendBroadcast(
                     Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
                 )
-                false
+                if (isFgsBlocked) {
+                    ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED
+                } else {
+                    ListenerWatchdogPolicy.ServiceStartOutcome.FAILED
+                }
             }
         }
 
         fun stopService(context: Context) {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, false)
+            ListenerWatchdogWorker.cancel(appContext)
             if (!isRunning()) {
                 AlarmPreferences.setStatus(appContext, "STOPPED", "Listener stopped by user.")
                 appContext.sendBroadcast(
@@ -151,8 +197,15 @@ class NtfyListenerService : Service() {
     @Volatile
     private var lastListenerNotificationText: String = "Listening for ntfy.sh alerts"
 
+    @Volatile
+    private var startForegroundFailed: Boolean = false
+
+    @Volatile
+    private var lastDefaultNetworkValidated: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannels()
         val persistedIds = AlarmPreferences.getRecentAlertIds(this)
         synchronized(seenIds) {
@@ -170,8 +223,9 @@ class NtfyListenerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundFailed = false
         if (intent?.action == ACTION_STOP) {
-            stopEverything(preserveStatus = false)
+            stopEverything(preserveStatus = false, disableListener = true)
             return START_NOT_STICKY
         }
 
@@ -187,20 +241,30 @@ class NtfyListenerService : Service() {
             cursorTracker.reset()
         }
 
-        val alreadyHealthy = !topicChanged && running.get() && (workerThread?.isAlive == true)
+        val alreadyHealthy = !topicChanged && isWorkerHealthy()
         val notifText = if (alreadyHealthy) lastListenerNotificationText else "Listening on ntfy.sh/$topic"
         AlarmPreferences.setListenerEnabled(this, true)
         try {
             promoteToForeground(notifText)
             serviceRunning.set(true)
+            ListenerWatchdogWorker.ensureScheduled(this)
+            ListenerRestartReceiver.cancelBackupRestart(this)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to promote NtfyListenerService to foreground", e)
+            startForegroundFailed = true
             serviceRunning.set(false)
             stopStreamWorker()
+            val batteryUnrestricted = isIgnoringBatteryOptimizations(this)
             publishStatus(
                 "START ERROR",
-                "Foreground listener blocked (${e.javaClass.simpleName}). Open app to resume."
+                ListenerWatchdogPolicy.formatBlockedStatusDetail(
+                    batteryUnrestricted = batteryUnrestricted,
+                    errorName = e.javaClass.simpleName
+                )
             )
+            if (AlarmPreferences.isListenerEnabled(this)) {
+                ListenerWatchdogWorker.ensureScheduled(this)
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -209,6 +273,16 @@ class NtfyListenerService : Service() {
             restartStreamLoop()
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (ListenerWatchdogPolicy.shouldScheduleImmediateOnTaskRemoved(AlarmPreferences.isListenerEnabled(this))) {
+            Log.i(TAG, "Task removed from Recents while listener enabled; scheduling watchdog and backup restart")
+            ListenerWatchdogWorker.ensureScheduled(this)
+            ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+            ListenerRestartReceiver.scheduleBackupRestart(this)
+        }
     }
 
     override fun onTimeout(startId: Int) {
@@ -221,26 +295,47 @@ class NtfyListenerService : Service() {
 
     private fun handleOsTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Foreground service timeout reached (startId=$startId, type=$fgsType)")
-        publishStatus("TIMEOUT", "Android paused foreground listener (type=$fgsType). Toggle listener to resume.")
-        stopEverything(preserveStatus = true)
+        publishStatus("TIMEOUT", "Android paused foreground listener (type=$fgsType). Watchdog will resume automatically.")
+        stopEverything(preserveStatus = true, disableListener = false)
+        if (AlarmPreferences.isListenerEnabled(this)) {
+            ListenerWatchdogWorker.ensureScheduled(this)
+            ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+        }
     }
 
     override fun onDestroy() {
+        val shouldScheduleReconnect = ListenerWatchdogPolicy.shouldScheduleImmediateOnDestroy(
+            listenerEnabled = AlarmPreferences.isListenerEnabled(this),
+            startForegroundFailed = startForegroundFailed
+        )
         serviceRunning.set(false)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         unregisterDefaultNetworkCallback()
         stopStreamWorker()
         SunlightAlarmCoordinator.releaseWakeLock()
         closeExecutor.shutdown()
+        if (shouldScheduleReconnect) {
+            Log.w(TAG, "NtfyListenerService destroyed while listener enabled; scheduling WorkManager reconnect")
+            ListenerWatchdogWorker.ensureScheduled(this)
+            ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+        }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun stopEverything(preserveStatus: Boolean) {
+    private fun isWorkerHealthy(): Boolean = running.get() && (workerThread?.isAlive == true)
+
+    private fun stopEverything(preserveStatus: Boolean, disableListener: Boolean = !preserveStatus) {
         serviceRunning.set(false)
         stopStreamWorker()
         SunlightAlarmCoordinator.releaseWakeLock()
-        AlarmPreferences.setListenerEnabled(this, false)
+        if (disableListener) {
+            AlarmPreferences.setListenerEnabled(this, false)
+            ListenerWatchdogWorker.cancel(this)
+        }
         if (!preserveStatus) {
             publishStatus("STOPPED", "Listener stopped by user.")
         }
@@ -278,21 +373,51 @@ class NtfyListenerService : Service() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             connectivityManager = cm
+            lastDefaultNetworkValidated = cm.activeNetwork?.let { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } ?: false
+
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (!running.get()) return
-                    val currentConnNetwork = activeConnectionNetwork
-                    val switchedNetwork = currentConnNetwork != null && currentConnNetwork != network
+                    val hasActiveConn = activeConnection != null || activeReader != null
+                    val shouldInterrupt = ListenerWatchdogPolicy.shouldInterruptActiveSocketOnAvailable(
+                        hasActiveConnection = hasActiveConn,
+                        activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
+                        availableNetworkHandle = network.networkHandle
+                    )
                     wakeReconnect()
-                    if (switchedNetwork) {
-                        Log.i(TAG, "Default network switched; closing stale SSE socket to reconnect")
+                    if (shouldInterrupt) {
+                        Log.i(TAG, "Default network available/switched; closing stale SSE socket to reconnect")
                         interruptActiveConnection()
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    if (!running.get()) return
+                    val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val shouldWake = ListenerWatchdogPolicy.shouldWakeOnCapabilitiesChanged(
+                        wasValidated = lastDefaultNetworkValidated,
+                        hasInternet = hasInternet,
+                        isValidated = isValidated,
+                        hasActiveReader = activeReader != null
+                    )
+                    lastDefaultNetworkValidated = hasInternet && isValidated
+                    if (shouldWake) {
+                        Log.i(TAG, "Default network became validated; waking SSE reconnect")
+                        wakeReconnect()
                     }
                 }
 
                 override fun onLost(network: Network) {
                     if (!running.get()) return
-                    if (activeConnectionNetwork == network) {
+                    lastDefaultNetworkValidated = false
+                    val currentConnNetwork = activeConnectionNetwork
+                    if (currentConnNetwork == network || currentConnNetwork == null) {
                         Log.w(TAG, "Active default network lost; closing stale SSE socket")
                         interruptActiveConnection()
                     }
@@ -303,6 +428,17 @@ class NtfyListenerService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register default network callback", e)
         }
+    }
+
+    private fun hasUsableNetwork(): Boolean {
+        val cm = connectivityManager
+            ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
+                connectivityManager = it
+            }
+            ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun unregisterDefaultNetworkCallback() {
@@ -322,6 +458,21 @@ class NtfyListenerService : Service() {
         synchronized(reconnectLock) {
             reconnectWakeRequested = true
             reconnectLock.notifyAll()
+        }
+    }
+
+    private fun wakeOrRefreshNetwork() {
+        wakeReconnect()
+        val currentActiveNetwork = connectivityManager?.activeNetwork ?: return
+        val hasActiveConn = activeConnection != null || activeReader != null
+        if (ListenerWatchdogPolicy.shouldInterruptActiveSocketOnAvailable(
+                hasActiveConnection = hasActiveConn,
+                activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
+                availableNetworkHandle = currentActiveNetwork.networkHandle
+            )
+        ) {
+            Log.i(TAG, "Watchdog detected stale SSE network handle; closing socket to reconnect")
+            interruptActiveConnection()
         }
     }
 
@@ -383,6 +534,20 @@ class NtfyListenerService : Service() {
 
             synchronized(reconnectLock) {
                 reconnectWakeRequested = false
+            }
+
+            if (!hasUsableNetwork()) {
+                Log.i(TAG, "No active internet network; waiting for Wi-Fi or mobile data")
+                publishStatusIfCurrent(gen, "RECONNECTING", "Offline — waiting for Wi-Fi or mobile data...")
+                if (isCurrentWorker(gen)) {
+                    updateListenerNotification("Waiting for Wi-Fi or mobile data...")
+                }
+                when (waitForBackoffOrWake(gen, OFFLINE_WAIT_MS)) {
+                    BackoffWaitResult.STOPPED -> break
+                    BackoffWaitResult.WOKEN_BY_NETWORK,
+                    BackoffWaitResult.ELAPSED -> backoffMs = INITIAL_BACKOFF_MS
+                }
+                continue
             }
 
             try {
@@ -487,18 +652,20 @@ class NtfyListenerService : Service() {
     }
 
     private fun closeStreamResources(reader: BufferedReader?, conn: HttpURLConnection?) {
-        if (reader != null) {
-            try {
-                reader.close()
-            } catch (e: Exception) {
-                Log.d(TAG, "Ignoring SSE reader close exception: ${e.message}")
-            }
-        }
+        // Disconnect HttpURLConnection FIRST so any blocked BufferedReader.readLine()
+        // unblocks and releases BufferedReader's internal lock before reader.close().
         if (conn != null) {
             try {
                 conn.disconnect()
             } catch (e: Exception) {
                 Log.d(TAG, "Ignoring HttpURLConnection disconnect exception: ${e.message}")
+            }
+        }
+        if (reader != null) {
+            try {
+                reader.close()
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring SSE reader close exception: ${e.message}")
             }
         }
     }
@@ -726,6 +893,7 @@ class NtfyListenerService : Service() {
     }
 
     private fun updateListenerNotification(text: String) {
+        if (text == lastListenerNotificationText) return
         lastListenerNotificationText = text
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

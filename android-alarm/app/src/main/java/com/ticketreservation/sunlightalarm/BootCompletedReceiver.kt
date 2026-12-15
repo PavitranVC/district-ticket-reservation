@@ -13,10 +13,20 @@ class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            if (AlarmPreferences.isListenerEnabled(context)) {
-                val started = NtfyListenerService.startService(context, disableOnFailure = false)
-                if (!started) {
-                    Log.w(TAG, "Auto-start on $action could not launch foreground service immediately")
+            val appContext = context.applicationContext
+            val enabled = AlarmPreferences.isListenerEnabled(appContext)
+            if (enabled) {
+                ListenerWatchdogWorker.ensureScheduled(appContext)
+                val outcome = NtfyListenerService.startServiceWithOutcome(
+                    context = appContext,
+                    disableOnFailure = false
+                )
+                if (ListenerWatchdogPolicy.shouldScheduleImmediateOnBoot(enabled, outcome)) {
+                    Log.w(
+                        TAG,
+                        "Auto-start on $action blocked/deferred ($outcome); scheduling WorkManager reconnect"
+                    )
+                    ListenerWatchdogWorker.scheduleImmediateReconnect(appContext)
                 }
             }
         }

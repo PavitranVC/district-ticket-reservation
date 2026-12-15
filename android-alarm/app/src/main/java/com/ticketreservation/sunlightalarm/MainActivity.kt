@@ -239,8 +239,17 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshUi()
+    }
+
     private fun ensureEnabledListenerRunning() {
-        if (!AlarmPreferences.isListenerEnabled(this) || NtfyListenerService.isRunning()) {
+        if (!AlarmPreferences.isListenerEnabled(this)) {
+            return
+        }
+        ListenerWatchdogWorker.ensureScheduled(this)
+        if (NtfyListenerService.isRunning()) {
             return
         }
         val notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -573,12 +582,25 @@ class MainActivity : AppCompatActivity() {
             !fullScreenOk -> "Lockscreen Access"
             else -> "Overlay & Lock OK"
         }
+        fixFullScreenBtn.setTextColor(
+            Color.parseColor(if (overlayOk && fullScreenOk) "#34D399" else "#FFD54F")
+        )
+
+        fixBatteryBtn.text = if (batteryOk) "Battery Unrestricted OK" else "Set Battery Unrestricted"
+        fixBatteryBtn.setTextColor(
+            Color.parseColor(if (batteryOk) "#34D399" else "#F87171")
+        )
 
         permissionsSummary.text = buildString {
             append("Notifications: ").append(if (notifOk) "OK" else "GRANT REQUIRED")
             append(" • Display Over Apps: ").append(if (overlayOk) "OK" else "ENABLE BELOW")
             append(" • Lockscreen: ").append(if (fullScreenOk) "OK" else "ENABLE BELOW")
-            append(" • Battery: ").append(if (batteryOk) "OK" else "RECOMMENDED")
+            append(" • Battery: ").append(
+                if (batteryOk) "UNRESTRICTED (OK)" else "RESTRICTED — SET UNRESTRICTED BELOW"
+            )
         }
+        permissionsSummary.setTextColor(
+            Color.parseColor(if (!notifOk || !batteryOk) "#FBBF24" else "#CBD5E1")
+        )
     }
 }
