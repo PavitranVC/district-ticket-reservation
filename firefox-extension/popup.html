@@ -184,7 +184,7 @@
 
       <section class="card">
         <div class="section-header-row">
-          <div class="section-title">ntfy.sh Alert &amp; Remote Control</div>
+          <div class="section-title">ntfy.sh E2E Alert &amp; Phone Pairing</div>
           <span id="remoteSseBadge" class="pill">OFF</span>
         </div>
         <div class="grid-2">
@@ -200,11 +200,6 @@
             <input id="ntfyServer" type="url" placeholder="https://ntfy.sh">
           </label>
         </div>
-        <div id="topicUnlockBox" class="topic-unlock-box hidden">
-          <input id="topicUnlockPinInput" type="password" maxlength="24" placeholder="Enter Remote PIN to unlock topic">
-          <button id="confirmUnlockTopicBtn" type="button" class="btn-mini">Unlock</button>
-          <button id="cancelUnlockTopicBtn" type="button" class="btn-mini">Cancel</button>
-        </div>
         <div id="topicLockStatusText" class="topic-lock-status"></div>
 
         <div class="remote-box">
@@ -213,11 +208,37 @@
               <input id="remoteControlEnabled" type="checkbox">
               <span>Remote Listen (Android)</span>
             </label>
-            <div class="pin-group">
-              <input id="remotePin" type="text" maxlength="24" placeholder="6-digit PIN" aria-label="Remote PIN">
-              <button id="regeneratePinBtn" type="button" class="btn-mini">New PIN</button>
+            <button id="rotateKeyBtn" type="button" class="btn-mini" title="Generate a fresh 256-bit key">Rotate Key</button>
+          </div>
+          <div class="pairing-key-row">
+            <span id="pairedKeyDisplay" class="paired-key-fp">Paired Key: initializing...</span>
+          </div>
+          <div class="pairing-actions-row">
+            <button id="pairPhoneQrBtn" type="button" class="btn-mini-accent">Pair Phone (30s QR)</button>
+            <button id="toggleImportKeyBtn" type="button" class="btn-mini">Import / Paste Key</button>
+          </div>
+
+          <div id="qrPairingBox" class="qr-pairing-box hidden">
+            <div class="qr-pairing-header">
+              <span class="qr-title">Ephemeral 30s Pairing QR</span>
+              <span id="qrCountdownText" class="pill pill-reconnecting">30s</span>
+            </div>
+            <div class="qr-canvas-wrap">
+              <canvas id="qrCanvas" aria-label="Phone pairing QR code"></canvas>
+            </div>
+            <div id="qrMetaText" class="qr-meta-text">Scan in Android app • Key never shown in plaintext</div>
+            <div class="qr-pairing-actions">
+              <button id="copyPairingJsonBtn" type="button" class="btn-mini">Copy Pairing JSON (One-Time)</button>
+              <button id="closeQrBtn" type="button" class="btn-mini">Close</button>
             </div>
           </div>
+
+          <div id="importKeyBox" class="import-key-box hidden">
+            <input id="importKeyInput" type="password" autocomplete="off" placeholder="Paste Pairing JSON or dtk_... key">
+            <button id="confirmImportKeyBtn" type="button" class="btn-mini">Import</button>
+            <button id="cancelImportKeyBtn" type="button" class="btn-mini">Cancel</button>
+          </div>
+          <div id="pairingFeedbackText" class="remote-topic-hint hidden"></div>
           <div id="remoteCmdTopicText" class="remote-topic-hint">Cmd topic: district-palazzo-dune3-chennai-alert-cmd</div>
         </div>
 
@@ -241,6 +262,7 @@
   <script src="lib/theatres.js"></script>
   <script src="lib/matcher.js"></script>
   <script src="lib/crypto_auth.js"></script>
+  <script src="lib/qrcode.js"></script>
   <script src="lib/hold_hygiene.js"></script>
   <script src="lib/pattern_tracker.js"></script>
   <script src="popup.js"></script>

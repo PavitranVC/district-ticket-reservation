@@ -164,9 +164,10 @@
       if (!fetchFn) {
         throw new Error("fetch API unavailable.");
       }
-      const cleanPin = String((config && config.remotePin) || "").trim();
+      const cleanKey = String((config && (config.authKey || config.remotePin)) || "").trim();
       let wireBody = body;
-      if (cleanPin && cryptoAuth) {
+      let headers;
+      if (cleanKey && cryptoAuth) {
         const innerPayload = {
           type: alertType,
           title: String(title || ""),
@@ -176,19 +177,26 @@
           click: String(clickUrl || ""),
           source: "firefox-extension"
         };
-        wireBody = await cryptoAuth.signEnvelope(innerPayload, cleanPin, { nowMs: nowFn() });
-      }
-      const url = `${server}/${encodeURIComponent(topic)}`;
-      const headers = {
-        Title: asciiHeader(title),
-        Priority: priority,
-        Tags: asciiHeader(tags),
-        "Content-Type": "text/plain; charset=utf-8"
-      };
-      if (clickUrl) {
-        headers.Click = asciiHeader(clickUrl);
+        wireBody = await cryptoAuth.signEnvelope(innerPayload, cleanKey, { nowMs: nowFn() });
+        headers = {
+          Title: "Encrypted Ticket Alert",
+          Priority: priority,
+          Tags: "lock",
+          "Content-Type": "text/plain; charset=utf-8"
+        };
+      } else {
+        headers = {
+          Title: asciiHeader(title),
+          Priority: priority,
+          Tags: asciiHeader(tags),
+          "Content-Type": "text/plain; charset=utf-8"
+        };
+        if (clickUrl) {
+          headers.Click = asciiHeader(clickUrl);
+        }
       }
 
+      const url = `${server}/${encodeURIComponent(topic)}`;
       const resp = await fetchFn(url, {
         method: "POST",
         headers,
@@ -1130,11 +1138,12 @@
       }
       const norm = normalizeConfig(cfg || DEFAULT_CONFIG);
 
-      if (!norm.remoteControlEnabled || !norm.remotePin) {
+      const activeKey = norm.authKey || norm.remotePin;
+      if (!norm.remoteControlEnabled || !activeKey) {
         return { ok: false, ignored: true, reason: "Remote control disabled" };
       }
 
-      const parsed = await holdHygiene.parseAndValidateRemoteCommand(rawData, norm.remotePin, {
+      const parsed = await holdHygiene.parseAndValidateRemoteCommand(rawData, activeKey, {
         replayCache: remoteReplayCache,
         nowMs: nowFn()
       });
@@ -1283,7 +1292,8 @@
           closeRemoteEventSource();
           const currentCfg = normalizeConfig(runtimeState.activeConfig || norm);
           const stillCmdTopic = holdHygiene.getCommandTopic(currentCfg.ntfyTopic);
-          if (!currentCfg.remoteControlEnabled || !currentCfg.remotePin || !stillCmdTopic) {
+          const currentKey = currentCfg.authKey || currentCfg.remotePin;
+          if (!currentCfg.remoteControlEnabled || !currentKey || !stillCmdTopic) {
             syncRemoteState({ status: "OFF", commandTopic: stillCmdTopic || "" });
             return;
           }
@@ -1298,7 +1308,8 @@
           remoteReconnectTimerId = setTimeoutFn(() => {
             const latestCfg = normalizeConfig(runtimeState.activeConfig || currentCfg);
             const latestTopic = holdHygiene.getCommandTopic(latestCfg.ntfyTopic);
-            if (latestCfg.remoteControlEnabled && latestCfg.remotePin && latestTopic) {
+            const latestKey = latestCfg.authKey || latestCfg.remotePin;
+            if (latestCfg.remoteControlEnabled && latestKey && latestTopic) {
               connectRemoteSse(latestCfg, latestTopic);
             }
           }, delayMs);
@@ -1316,9 +1327,10 @@
     function ensureRemoteListener(config) {
       const norm = normalizeConfig(config || runtimeState.activeConfig || DEFAULT_CONFIG);
       const cmdTopic = holdHygiene.getCommandTopic(norm.ntfyTopic);
+      const activeKey = norm.authKey || norm.remotePin;
       const canListen = Boolean(
         norm.remoteControlEnabled &&
-        norm.remotePin &&
+        activeKey &&
         cmdTopic &&
         typeof EventSourceCtor === "function"
       );
@@ -1334,7 +1346,7 @@
         return;
       }
 
-      const nextKey = `${norm.ntfyServer}|${cmdTopic}|${norm.remotePin}`;
+      const nextKey = `${norm.ntfyServer}|${cmdTopic}|${activeKey}`;
       if (remoteEventSource && activeRemoteKey === nextKey && remoteEventSource.readyState !== 2) {
         return;
       }
@@ -1430,10 +1442,10 @@
           remoteReplayCache.seed(stored.seenNonces);
         }
         const rawStored = stored.watcherConfig;
-        const hadPin = Boolean(rawStored && String(rawStored.remotePin || "").trim());
+        const hadKey = Boolean(rawStored && String(rawStored.authKey || rawStored.remotePin || "").trim());
         const initialCfg = normalizeConfig(rawStored || DEFAULT_CONFIG);
         runtimeState.activeConfig = initialCfg;
-        if (!rawStored || !hadPin) {
+        if (!rawStored || !hadKey) {
           await browserApi.storage.local.set({ watcherConfig: initialCfg });
         }
         ensureRemoteListener(initialCfg);

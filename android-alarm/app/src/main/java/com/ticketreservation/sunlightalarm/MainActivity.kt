@@ -27,6 +27,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 class MainActivity : AppCompatActivity() {
 
@@ -45,7 +47,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fixFullScreenBtn: Button
     private lateinit var fixBatteryBtn: Button
     private lateinit var remoteTopicHint: TextView
-    private lateinit var remotePinInput: EditText
+    private lateinit var pairedKeyStatusText: TextView
+    private lateinit var scanQrBtn: Button
+    private lateinit var pasteKeyBtn: Button
     private lateinit var requireSignedSwitch: SwitchCompat
     private lateinit var remoteStopBtn: Button
     private lateinit var remotePauseBtn: Button
@@ -54,7 +58,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var remoteFeedbackText: TextView
 
     private var updatingSwitchUi = false
-    private var updatingPinUi = false
     private var updatingSignedUi = false
     private var statusReceiverRegistered = false
     private var remoteReqSeq = 0L
@@ -78,6 +81,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            launchQrScanner()
+        } else {
+            Toast.makeText(
+                this,
+                "Camera permission denied — use Paste Pairing Key/JSON or pair_phone.py via USB ADB.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val rawContents = result?.contents?.trim().orEmpty()
+        if (rawContents.isEmpty()) {
+            return@registerForActivityResult
+        }
+        handlePairingInput(rawContents, sourceLabel = "QR scan")
+    }
+
     private val statusReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             refreshUi()
@@ -99,7 +124,9 @@ class MainActivity : AppCompatActivity() {
         fixFullScreenBtn = findViewById(R.id.fixFullScreenBtn)
         fixBatteryBtn = findViewById(R.id.fixBatteryBtn)
         remoteTopicHint = findViewById(R.id.remoteTopicHint)
-        remotePinInput = findViewById(R.id.remotePinInput)
+        pairedKeyStatusText = findViewById(R.id.pairedKeyStatusText)
+        scanQrBtn = findViewById(R.id.scanQrBtn)
+        pasteKeyBtn = findViewById(R.id.pasteKeyBtn)
         requireSignedSwitch = findViewById(R.id.requireSignedSwitch)
         remoteStopBtn = findViewById(R.id.remoteStopBtn)
         remotePauseBtn = findViewById(R.id.remotePauseBtn)
@@ -108,9 +135,6 @@ class MainActivity : AppCompatActivity() {
         remoteFeedbackText = findViewById(R.id.remoteFeedbackText)
 
         topicInput.setText(AlarmPreferences.getTopic(this))
-        updatingPinUi = true
-        remotePinInput.setText(AlarmPreferences.getRemotePin(this))
-        updatingPinUi = false
         updatingSignedUi = true
         requireSignedSwitch.isChecked = AlarmPreferences.isRequireSignedAlerts(this)
         updatingSignedUi = false
@@ -124,16 +148,6 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        remotePinInput.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) {
-                if (updatingPinUi) return
-                AlarmPreferences.setRemotePin(this@MainActivity, s?.toString().orEmpty())
-                updateTopicSecurityHint()
-            }
-        })
-
         requireSignedSwitch.setOnCheckedChangeListener { _, isChecked ->
             if (updatingSignedUi) return@setOnCheckedChangeListener
             AlarmPreferences.setRequireSignedAlerts(this, isChecked)
@@ -141,6 +155,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         topicLockBtn.setOnClickListener { handleTopicLockToggle() }
+        scanQrBtn.setOnClickListener { startQrPairingFlow() }
+        pasteKeyBtn.setOnClickListener { showMaskedPasteDialog() }
 
         remoteStopBtn.setOnClickListener { sendRemoteCommand("STOP") }
         remotePauseBtn.setOnClickListener { sendRemoteCommand("PAUSE") }
@@ -159,7 +175,6 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.testAlarmButton).setOnClickListener {
             val sanitizedTopic = saveTopicInputToPrefs()
-            saveRemotePinInputToPrefs()
             val testIntent = AlarmActivity.createIntent(
                 context = this,
                 title = "TEST: SEAT LOCKED - Dune: Part Three (E7)",
@@ -280,42 +295,56 @@ class MainActivity : AppCompatActivity() {
         return sanitized
     }
 
-    private fun saveRemotePinInputToPrefs(): String {
-        val currentPin = AlarmPreferences.getRemotePin(this)
-        if (AlarmPreferences.isTopicLocked(this) && currentPin.isNotEmpty()) {
-            return currentPin
-        }
-        val cleaned = AlarmPreferences.setRemotePin(this, remotePinInput.text.toString())
-        if (remotePinInput.text.toString() != cleaned) {
-            updatingPinUi = true
-            remotePinInput.setText(cleaned)
-            remotePinInput.setSelection(cleaned.length)
-            updatingPinUi = false
-        }
-        return cleaned
-    }
-
     private fun handleTopicLockToggle() {
         val currentlyLocked = AlarmPreferences.isTopicLocked(this)
         if (!currentlyLocked) {
             saveTopicInputToPrefs()
-            saveRemotePinInputToPrefs()
             AlarmPreferences.setTopicLocked(this, true)
             refreshUi()
             Toast.makeText(this, "Topic locked", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val savedPin = AlarmPreferences.getRemotePin(this)
-        if (savedPin.isEmpty()) {
+        } else {
             AlarmPreferences.setTopicLocked(this, false)
             refreshUi()
             Toast.makeText(this, "Topic unlocked", Toast.LENGTH_SHORT).show()
-            return
         }
+    }
 
-        val pinField = EditText(this).apply {
-            hint = "Enter Remote PIN"
+    private fun startQrPairingFlow() {
+        val camGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (camGranted) {
+            launchQrScanner()
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan Firefox 30s Pairing QR")
+            setCameraId(0)
+            setBeepEnabled(false)
+            setBarcodeImageEnabled(false)
+            setOrientationLocked(false)
+        }
+        try {
+            qrScanLauncher.launch(options)
+        } catch (e: Exception) {
+            Log.w(TAG, "QR scanner launch failed", e)
+            Toast.makeText(
+                this,
+                "QR scanner unavailable — use Paste Pairing Key/JSON or USB ADB.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun showMaskedPasteDialog() {
+        val keyField = EditText(this).apply {
+            hint = "{\"v\":2,\"topic\":\"...\",\"key\":\"dtk_...\"} or dtk_..."
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine(true)
         }
@@ -323,54 +352,95 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             val pad = (18 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad / 2, pad, 0)
-            addView(pinField)
+            addView(keyField)
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Unlock Topic")
-            .setMessage("Enter Remote PIN to unlock the ntfy.sh topic and security settings.")
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Paste Pairing Key/JSON")
+            .setMessage("Input is masked and wiped immediately after saving.")
             .setView(container)
-            .setPositiveButton("Unlock") { _, _ ->
-                val entered = pinField.text?.toString().orEmpty().trim()
-                if (entered.isNotEmpty() && CryptoAuth.constantTimeEquals(entered, savedPin)) {
-                    AlarmPreferences.setTopicLocked(this, false)
-                    refreshUi()
-                    Toast.makeText(this, "Topic unlocked", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "Incorrect Remote PIN", Toast.LENGTH_SHORT).show()
+            .setPositiveButton("Pair") { _, _ ->
+                val raw = keyField.text?.toString().orEmpty().trim()
+                keyField.text?.clear()
+                if (raw.isNotEmpty()) {
+                    handlePairingInput(raw, sourceLabel = "one-time paste")
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            .setNeutralButton("Unpair") { _, _ ->
+                keyField.text?.clear()
+                AlarmPreferences.clearAuthKey(this)
+                refreshUi()
+                Toast.makeText(this, "Paired key cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                keyField.text?.clear()
+            }
+            .create()
+
+        dialog.setOnDismissListener {
+            keyField.text?.clear()
+        }
+        dialog.show()
+    }
+
+    private fun handlePairingInput(rawText: String, sourceLabel: String) {
+        val parsed = try {
+            CryptoAuth.parsePairingPayload(rawText)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Invalid pairing QR/key"
+            remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
+            remoteFeedbackText.text = "Pairing failed: $msg"
+            Toast.makeText(this, "Pairing failed: $msg", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        if (!parsed.topic.isNullOrBlank()) {
+            val sanitized = AlarmPreferences.setTopic(this, parsed.topic)
+            topicInput.setText(sanitized)
+            topicInput.setSelection(sanitized.length)
+        }
+        AlarmPreferences.setAuthKey(this, parsed.key)
+        AlarmPreferences.setRequireSignedAlerts(this, true)
+        AlarmPreferences.setTopicLocked(this, true)
+
+        if (AlarmPreferences.isListenerEnabled(this)) {
+            NtfyListenerService.startService(this, disableOnFailure = false)
+        }
+
+        val fp = CryptoAuth.keyFingerprint(parsed.key)
+        refreshUi()
+        remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
+        remoteFeedbackText.text = "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix})"
+        Toast.makeText(this, "Paired Key: ${fp.masked}", Toast.LENGTH_SHORT).show()
     }
 
     private fun sendRemoteCommand(cmd: String) {
         saveTopicInputToPrefs()
-        val pin = saveRemotePinInputToPrefs()
+        val authKey = AlarmPreferences.getAuthKey(this)
         val commandTopic = AlarmPreferences.getCommandTopic(this)
         remoteTopicHint.text = "Command topic: $commandTopic"
 
-        if (pin.isEmpty()) {
+        if (authKey.isEmpty()) {
             remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
-            remoteFeedbackText.text = "Enter Remote PIN first"
+            remoteFeedbackText.text = "Pair phone key first (Scan QR, Paste Key, or USB ADB)"
             return
         }
 
         val reqId = ++remoteReqSeq
         remoteFeedbackText.setTextColor(Color.parseColor("#FFD54F"))
-        remoteFeedbackText.text = "Sending $cmd to $commandTopic..."
+        remoteFeedbackText.text = "Sending encrypted $cmd to $commandTopic..."
 
         RemoteCommandSender.sendCommandAsync(
             server = AlarmPreferences.DEFAULT_SERVER,
             commandTopic = commandTopic,
             cmd = cmd,
-            pin = pin
+            pin = authKey
         ) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed || reqId != remoteReqSeq) return@runOnUiThread
                 if (result.success) {
                     remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
-                    remoteFeedbackText.text = "Sent ${result.command} to ${result.commandTopic}"
+                    remoteFeedbackText.text = "Sent ${result.command} (AES-256-GCM) to ${result.commandTopic}"
                 } else {
                     remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
                     remoteFeedbackText.text = "Failed (${result.command}): ${result.message}"
@@ -395,7 +465,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveTopicAndStart() {
         saveTopicInputToPrefs()
-        saveRemotePinInputToPrefs()
         AlarmPreferences.setTopicLocked(this, true)
         NtfyListenerService.startService(this)
         refreshUi()
@@ -403,29 +472,40 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateTopicSecurityHint() {
         val locked = AlarmPreferences.isTopicLocked(this)
-        val pin = AlarmPreferences.getRemotePin(this)
+        val authKey = AlarmPreferences.getAuthKey(this)
         val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
 
         when {
-            pin.isEmpty() -> {
+            authKey.isEmpty() -> {
                 topicSecurityHint.setTextColor(Color.parseColor("#FBBF24"))
                 topicSecurityHint.text = if (locked) {
-                    "Topic locked • Unsigned mode (set Remote PIN for HMAC-SHA256 alerts)"
+                    "Topic locked • Unpaired mode (pair 256-bit key for AES-256-GCM)"
                 } else {
-                    "Unsigned mode active — set Remote PIN below for HMAC-SHA256 verification"
+                    "Unpaired mode — scan QR or paste 256-bit key for AES-256-GCM E2E"
                 }
+                pairedKeyStatusText.setTextColor(Color.parseColor("#FBBF24"))
+                pairedKeyStatusText.text = "Not paired — scan QR from Firefox or paste key"
             }
             !requireSigned -> {
+                val fp = CryptoAuth.keyFingerprint(authKey)
                 topicSecurityHint.setTextColor(Color.parseColor("#FBBF24"))
-                topicSecurityHint.text = "Remote PIN set, but HMAC-SHA256 alert verification is OFF"
+                topicSecurityHint.text = "Key paired (${fp.masked}), but E2E verification is OFF"
+                pairedKeyStatusText.setTextColor(Color.parseColor("#34D399"))
+                pairedKeyStatusText.text = fp.display
             }
             locked -> {
+                val fp = CryptoAuth.keyFingerprint(authKey)
                 topicSecurityHint.setTextColor(Color.parseColor("#34D399"))
-                topicSecurityHint.text = "Topic locked • HMAC-SHA256 signed alert verification active"
+                topicSecurityHint.text = "Topic locked • AES-256-GCM+HMAC-SHA256 E2E active"
+                pairedKeyStatusText.setTextColor(Color.parseColor("#34D399"))
+                pairedKeyStatusText.text = fp.display
             }
             else -> {
+                val fp = CryptoAuth.keyFingerprint(authKey)
                 topicSecurityHint.setTextColor(Color.parseColor("#34D399"))
-                topicSecurityHint.text = "Topic unlocked • HMAC-SHA256 signed alert verification active"
+                topicSecurityHint.text = "Topic unlocked • AES-256-GCM+HMAC-SHA256 E2E active"
+                pairedKeyStatusText.setTextColor(Color.parseColor("#34D399"))
+                pairedKeyStatusText.text = fp.display
             }
         }
     }
@@ -435,7 +515,7 @@ class MainActivity : AppCompatActivity() {
         val detail = AlarmPreferences.getStatusDetail(this)
         val enabled = AlarmPreferences.isListenerEnabled(this)
         val locked = AlarmPreferences.isTopicLocked(this)
-        val pin = AlarmPreferences.getRemotePin(this)
+        val authKey = AlarmPreferences.getAuthKey(this)
         val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
 
         updatingSwitchUi = true
@@ -446,14 +526,16 @@ class MainActivity : AppCompatActivity() {
         requireSignedSwitch.isChecked = requireSigned
         updatingSignedUi = false
 
+        val currentSavedTopic = AlarmPreferences.getTopic(this)
+        if (topicInput.text.toString() != currentSavedTopic && !topicInput.hasFocus()) {
+            topicInput.setText(currentSavedTopic)
+        }
+
         topicInput.isEnabled = !locked
         topicInput.alpha = if (locked) 0.55f else 1.0f
         topicLockBtn.text = if (locked) "Unlock Topic" else "Lock Topic"
 
-        val lockSensitivePinControls = locked && pin.isNotEmpty()
-        remotePinInput.isEnabled = !lockSensitivePinControls
-        remotePinInput.alpha = if (lockSensitivePinControls) 0.55f else 1.0f
-        requireSignedSwitch.isEnabled = !lockSensitivePinControls
+        requireSignedSwitch.isEnabled = !(locked && authKey.isNotEmpty() && enabled)
 
         updateTopicSecurityHint()
 

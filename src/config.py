@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Optional
 
+from src.crypto_auth import normalize_auth_key
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -113,10 +115,19 @@ class NotificationConfig:
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = "district-palazzo-ticket-alert"
     ntfy_token: str | None = None
+    auth_key: Optional[str] = None
     remote_pin: Optional[str] = None
     seat_hold_minutes: int = 8
     notify_on_captcha: bool = True
     notify_on_start: bool = False
+
+    @property
+    def effective_auth_key(self) -> Optional[str]:
+        raw = self.auth_key or self.remote_pin
+        if raw is None:
+            return None
+        cleaned = normalize_auth_key(raw)
+        return cleaned or None
 
 
 @dataclass(slots=True)
@@ -183,9 +194,16 @@ def validate_config(cfg: BotConfig) -> BotConfig:
     cfg.notifications.ntfy_topic = sanitize_ntfy_topic(cfg.notifications.ntfy_topic)
     if not cfg.notifications.ntfy_topic:
         raise ValueError("notifications.ntfy_topic cannot be empty.")
+    if cfg.notifications.auth_key is not None:
+        cleaned_auth = normalize_auth_key(cfg.notifications.auth_key)
+        cfg.notifications.auth_key = cleaned_auth or None
     if cfg.notifications.remote_pin is not None:
-        cleaned_pin = cfg.notifications.remote_pin.strip()
+        cleaned_pin = normalize_auth_key(cfg.notifications.remote_pin)
         cfg.notifications.remote_pin = cleaned_pin or None
+    eff_key = cfg.notifications.auth_key or cfg.notifications.remote_pin
+    if eff_key:
+        cfg.notifications.auth_key = eff_key
+        cfg.notifications.remote_pin = eff_key
     return cfg
 
 
@@ -244,9 +262,16 @@ def load_config(
     env_server = os.environ.get("NTFY_SERVER")
     if env_server:
         notifications.ntfy_server = env_server.strip()
-    env_pin = os.environ.get("DISTRICT_REMOTE_PIN") or os.environ.get("REMOTE_PIN")
-    if env_pin:
-        notifications.remote_pin = env_pin.strip()
+    env_key = (
+        os.environ.get("DISTRICT_AUTH_KEY")
+        or os.environ.get("AUTH_KEY")
+        or os.environ.get("DISTRICT_REMOTE_PIN")
+        or os.environ.get("REMOTE_PIN")
+    )
+    if env_key:
+        cleaned_env_key = normalize_auth_key(env_key)
+        notifications.auth_key = cleaned_env_key
+        notifications.remote_pin = cleaned_env_key
 
     if ntfy_topic_override:
         notifications.ntfy_topic = ntfy_topic_override.strip()

@@ -152,22 +152,31 @@
     autoRebookOnExpire: true,
     patternWatchEnabled: false,
     remoteControlEnabled: true,
+    authKey: "",
     remotePin: "",
     topicLocked: false,
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert"
   };
 
-  function generateRemotePin() {
-    let num;
+  function generateAuthKey() {
+    const bytes = new Uint8Array(32);
     if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
-      const arr = new Uint32Array(1);
-      globalThis.crypto.getRandomValues(arr);
-      num = arr[0] % 1000000;
+      globalThis.crypto.getRandomValues(bytes);
     } else {
-      num = Math.floor(Math.random() * 1000000);
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
     }
-    return String(num).padStart(6, "0");
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return `dtk_${hex}`;
+  }
+
+  function generateRemotePin() {
+    return generateAuthKey();
   }
 
   function parseBooleanFlag(rawVal, fallback) {
@@ -248,8 +257,15 @@
       DEFAULT_CONFIG.remoteControlEnabled
     );
 
+    const rawAuthKey = String(merged.authKey ?? "").trim();
     const rawPin = String(merged.remotePin ?? "").trim();
-    merged.remotePin = rawPin || generateRemotePin();
+    let effKey = rawAuthKey || rawPin || generateAuthKey();
+    const dtkMatch = /^dtk_([0-9a-fA-F]{64})$/i.exec(effKey);
+    if (dtkMatch) {
+      effKey = `dtk_${dtkMatch[1].toLowerCase()}`;
+    }
+    merged.authKey = effKey;
+    merged.remotePin = effKey;
 
     const hasTopicLocked = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "topicLocked");
     merged.topicLocked = parseBooleanFlag(
@@ -327,6 +343,7 @@
   return {
     PRESET_THEATRES,
     DEFAULT_CONFIG,
+    generateAuthKey,
     generateRemotePin,
     sanitizeNtfyTopic,
     normalizeConfig,

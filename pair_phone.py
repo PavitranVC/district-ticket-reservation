@@ -1,0 +1,391 @@
+"""Zero-internet USB ADB + local config pairing tool for District Ticket Watcher & Android Alarm."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+from src.config import PROJECT_ROOT, sanitize_ntfy_topic
+from src.crypto_auth import generate_auth_key, is_master_key_format, key_fingerprint, normalize_auth_key
+
+
+ANDROID_PACKAGE = "com.ticketreservation.sunlightalarm"
+ANDROID_PREFS_REL_PATH = "shared_prefs/sunlight_alarm_prefs.xml"
+ADB_PAIR_ACTION = "com.ticketreservation.sunlightalarm.ACTION_ADB_PAIR"
+DEFAULT_CONFIG_FILES = ("config.prod.json", "config.demo.json")
+
+
+@dataclass(frozen=True, slots=True)
+class AdbDevice:
+    serial: str
+    state: str
+    description: str = ""
+
+
+def generate_random_topic(length: int = 24) -> str:
+    """Generate a cryptographically random URL-safe 24-char ntfy topic."""
+    if length < 8:
+        raise ValueError("Topic length must be >= 8")
+    prefix = "dt"
+    alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    suffix = "".join(secrets.choice(alphabet) for _ in range(length - len(prefix)))
+    return f"{prefix}{suffix}"
+
+
+def find_adb_executable() -> str | None:
+    """Locate `adb` on PATH or standard Windows platform-tools locations."""
+    found = shutil.which("adb")
+    if found:
+        return found
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app_data) / "Android" / "Sdk" / "platform-tools" / "adb.exe",
+        Path(local_app_data)
+        / "Microsoft"
+        / "WinGet"
+        / "Packages"
+        / "Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe"
+        / "platform-tools"
+        / "adb.exe",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def parse_adb_devices_output(output: str) -> list[AdbDevice]:
+    """Parse `adb devices -l` stdout into `AdbDevice` entries."""
+    devices: list[AdbDevice] = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        desc = parts[2] if len(parts) > 2 else ""
+        devices.append(AdbDevice(serial=serial, state=state, description=desc))
+    return devices
+
+
+def list_adb_devices(adb_path: str, timeout_s: float = 10.0) -> list[AdbDevice]:
+    """Run `adb devices -l` and return discovered devices."""
+    proc = subprocess.run(
+        [adb_path, "devices", "-l"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or f"adb exited with {proc.returncode}")
+    return parse_adb_devices_output(proc.stdout)
+
+
+def merge_shared_prefs_xml(existing_xml: str | None, *, topic: str, auth_key: str) -> str:
+    """Merge `ntfy_topic`, `auth_key`, `topic_locked`, and `require_signed_alerts` into Android SharedPreferences XML."""
+    root: ET.Element
+    if existing_xml and existing_xml.strip().startswith("<"):
+        try:
+            root = ET.fromstring(existing_xml)
+            if root.tag != "map":
+                root = ET.Element("map")
+        except ET.ParseError:
+            root = ET.Element("map")
+    else:
+        root = ET.Element("map")
+
+    def set_string(name: str, value: str) -> None:
+        for child in root.findall("string"):
+            if child.get("name") == name:
+                child.text = value
+                return
+        el = ET.SubElement(root, "string", {"name": name})
+        el.text = value
+
+    def set_boolean(name: str, value: bool) -> None:
+        val_str = "true" if value else "false"
+        for child in root.findall("boolean"):
+            if child.get("name") == name:
+                child.set("value", val_str)
+                return
+        ET.SubElement(root, "boolean", {"name": name, "value": val_str})
+
+    set_string("ntfy_topic", topic)
+    set_string("auth_key", auth_key)
+    set_string("remote_pin", auth_key)
+    set_boolean("topic_locked", True)
+    set_boolean("require_signed_alerts", True)
+
+    ET.indent(root, space="    ")
+    xml_body = ET.tostring(root, encoding="unicode")
+    return f"<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n{xml_body}\n"
+
+
+def update_config_files(
+    config_paths: list[Path],
+    *,
+    auth_key: str,
+    topic: str | None = None,
+) -> list[Path]:
+    """Update `notifications.auth_key` (and optional `ntfy_topic`) in JSON config files."""
+    updated: list[Path] = []
+    for path in config_paths:
+        if not path.exists():
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        notif = data.setdefault("notifications", {})
+        if topic:
+            notif["ntfy_topic"] = topic
+        notif["auth_key"] = auth_key
+        notif.pop("remote_pin", None)
+        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        updated.append(path)
+    return updated
+
+
+def resolve_initial_topic(explicit_topic: str | None, random_topic: bool, config_paths: list[Path]) -> str:
+    """Resolve the ntfy topic from CLI flags or existing config files."""
+    if random_topic:
+        return generate_random_topic(24)
+    if explicit_topic:
+        cleaned = sanitize_ntfy_topic(explicit_topic)
+        if not cleaned:
+            raise ValueError("Provided --topic is empty after sanitization.")
+        return cleaned
+    for path in config_paths:
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                cand = sanitize_ntfy_topic((raw.get("notifications") or {}).get("ntfy_topic"))
+                if cand:
+                    return cand
+            except Exception:
+                continue
+    return generate_random_topic(24)
+
+
+def provision_android_via_adb(
+    adb_path: str,
+    serial: str,
+    *,
+    topic: str,
+    auth_key: str,
+    timeout_s: float = 15.0,
+) -> tuple[bool, str]:
+    """Provision topic + 256-bit key onto the connected Android device over USB ADB."""
+    base = [adb_path, "-s", serial]
+
+    # 1. Try debug-only AdbPairingReceiver broadcast (instant live update)
+    broadcast_cmd = base + [
+        "shell",
+        "am",
+        "broadcast",
+        "-n",
+        f"{ANDROID_PACKAGE}/.AdbPairingReceiver",
+        "-a",
+        ADB_PAIR_ACTION,
+        "--es",
+        "topic",
+        topic,
+        "--es",
+        "key",
+        auth_key,
+        "--ez",
+        "require_signed",
+        "true",
+        "--ez",
+        "lock_topic",
+        "true",
+    ]
+    b_proc = subprocess.run(broadcast_cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    b_out = f"{b_proc.stdout}\n{b_proc.stderr}".strip()
+    if b_proc.returncode == 0 and "result=-1" in b_out and "PAIRED:" in b_out:
+        subprocess.run(
+            base + ["shell", "am", "start", "-n", f"{ANDROID_PACKAGE}/.MainActivity"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return True, f"Provisioned via ADB broadcast ({b_out.splitlines()[-1].strip()})"
+
+    # 2. Fallback: force-stop + merge shared_prefs/sunlight_alarm_prefs.xml via `run-as`
+    subprocess.run(
+        base + ["shell", "am", "force-stop", ANDROID_PACKAGE],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    read_proc = subprocess.run(
+        base + ["shell", "run-as", ANDROID_PACKAGE, "cat", ANDROID_PREFS_REL_PATH],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    existing_xml = read_proc.stdout if read_proc.returncode == 0 else None
+    merged_xml = merge_shared_prefs_xml(existing_xml, topic=topic, auth_key=auth_key)
+
+    mkdir_proc = subprocess.run(
+        base + ["shell", "run-as", ANDROID_PACKAGE, "mkdir", "-p", "shared_prefs"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if mkdir_proc.returncode != 0:
+        err = mkdir_proc.stderr.strip() or mkdir_proc.stdout.strip() or "run-as failed"
+        return False, f"ADB run-as unavailable ({err}). Is debug APK installed?"
+
+    write_proc = subprocess.run(
+        base + ["shell", f"run-as {ANDROID_PACKAGE} sh -c 'cat > {ANDROID_PREFS_REL_PATH}'"],
+        input=merged_xml.encode("utf-8"),
+        capture_output=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if write_proc.returncode != 0:
+        err = write_proc.stderr.decode("utf-8", errors="ignore").strip()
+        return False, f"Failed writing Android shared_prefs via run-as: {err}"
+
+    subprocess.run(
+        base + ["shell", "am", "start", "-n", f"{ANDROID_PACKAGE}/.MainActivity"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    return True, "Provisioned via ADB run-as shared_prefs"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pair_phone.py",
+        description="Generate a 256-bit E2E key, update Python bot configs, print Firefox import JSON, and pair Android over USB ADB.",
+    )
+    parser.add_argument("--topic", default=None, help="Explicit ntfy.sh topic name (overrides config topic).")
+    parser.add_argument(
+        "--random-topic",
+        action="store_true",
+        help="Generate a fresh random 24-character ntfy.sh topic.",
+    )
+    parser.add_argument(
+        "--key",
+        default=None,
+        help="Optional existing dtk_<64-hex> 256-bit key to provision (otherwise generates a fresh one).",
+    )
+    parser.add_argument(
+        "--configs",
+        nargs="*",
+        default=list(DEFAULT_CONFIG_FILES),
+        help="Config JSON files to update (default: config.prod.json config.demo.json).",
+    )
+    parser.add_argument(
+        "--no-write-configs",
+        action="store_true",
+        help="Do not modify config.prod.json / config.demo.json.",
+    )
+    parser.add_argument("--serial", "-s", default=None, help="Specific ADB device serial to target.")
+    parser.add_argument("--no-adb", action="store_true", help="Skip USB ADB provisioning.")
+    parser.add_argument(
+        "--hide-import",
+        action="store_true",
+        help="Only show masked key fingerprint (suppress one-time Firefox import JSON).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    config_paths = [
+        (Path(p) if Path(p).is_absolute() else (PROJECT_ROOT / p))
+        for p in (args.configs or [])
+    ]
+
+    if args.key:
+        auth_key = normalize_auth_key(args.key)
+        if not is_master_key_format(auth_key):
+            print("ERROR: --key must match dtk_<64-hex>.", file=sys.stderr)
+            return 2
+    else:
+        auth_key = generate_auth_key()
+
+    topic = resolve_initial_topic(args.topic, args.random_topic, config_paths)
+    fp = key_fingerprint(auth_key)
+
+    if not args.no_write_configs:
+        updated_files = update_config_files(
+            config_paths,
+            auth_key=auth_key,
+            topic=topic if (args.topic or args.random_topic) else None,
+        )
+    else:
+        updated_files = []
+
+    print(f"Topic:       {topic}")
+    print(f"Fingerprint: {fp['display']}")
+    if updated_files:
+        print("Configs:     " + ", ".join(str(p.name) for p in updated_files))
+
+    adb_ok = False
+    if not args.no_adb:
+        adb_path = find_adb_executable()
+        if not adb_path:
+            print("ADB:         adb executable not found (skipped USB provisioning).")
+        else:
+            try:
+                devices = list_adb_devices(adb_path)
+            except Exception as exc:  # noqa: BLE001
+                print(f"ADB:         Failed listing devices: {exc}")
+                devices = []
+
+            ready_devices = [d for d in devices if d.state == "device"]
+            unauth_devices = [d for d in devices if d.state == "unauthorized"]
+
+            if args.serial:
+                matching = [d for d in ready_devices if d.serial == args.serial]
+                if not matching:
+                    print(f"ADB:         Device '{args.serial}' not ready (check USB debugging).")
+                else:
+                    adb_ok, msg = provision_android_via_adb(adb_path, args.serial, topic=topic, auth_key=auth_key)
+                    print(f"ADB:         {msg}")
+            elif len(ready_devices) == 1:
+                adb_ok, msg = provision_android_via_adb(
+                    adb_path, ready_devices[0].serial, topic=topic, auth_key=auth_key
+                )
+                print(f"ADB:         [{ready_devices[0].serial}] {msg}")
+            elif len(ready_devices) > 1:
+                serials = ", ".join(d.serial for d in ready_devices)
+                print(f"ADB:         Multiple devices connected ({serials}); re-run with --serial <id>.")
+            elif unauth_devices:
+                print("ADB:         Device connected but UNAUTHORIZED — accept the USB debugging prompt on your phone.")
+            else:
+                print("ADB:         No authorized USB Android device detected (use QR or Paste Key in app).")
+
+    if not args.hide_import:
+        pairing_json = json.dumps({"v": 2, "topic": topic, "key": auth_key}, separators=(",", ":"))
+        print("\n--- ONE-TIME FIREFOX EXTENSION IMPORT JSON (paste in 'Import / Paste Key', then clear terminal) ---")
+        print(pairing_json)
+        print("---------------------------------------------------------------------------------------------------")
+
+    if not args.no_adb and not adb_ok:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -13,13 +13,14 @@ describe("theatres presets and config normalization", () => {
     assert.equal(theatres.getTheatresByRegion("Chennai + Vellore").length, 15);
   });
 
-  it("normalizes invalid jitter bounds, seatCount, zero window, hold wait, autoRebookOnExpire, remotePin, and ntfyTopic", () => {
+  it("normalizes invalid jitter bounds, seatCount, zero window, hold wait, autoRebookOnExpire, authKey, and ntfyTopic", () => {
     const defaults = theatres.normalizeConfig({});
     assert.equal(defaults.seatHoldMinutes, 8);
     assert.equal(defaults.autoRebookOnExpire, true);
     assert.equal(defaults.patternWatchEnabled, false);
     assert.equal(defaults.remoteControlEnabled, true);
-    assert.match(defaults.remotePin, /^\d{6}$/);
+    assert.match(defaults.authKey, /^dtk_[0-9a-f]{64}$/);
+    assert.equal(defaults.remotePin, defaults.authKey);
 
     const cfg = theatres.normalizeConfig({
       jitterMinSeconds: 90,

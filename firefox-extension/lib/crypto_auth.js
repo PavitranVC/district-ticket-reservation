@@ -7,31 +7,48 @@
 }(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const ENVELOPE_VERSION = 1;
+  const ENVELOPE_VERSION_V1 = 1;
+  const ENVELOPE_VERSION_V2 = 2;
+  const ENVELOPE_VERSION = ENVELOPE_VERSION_V2;
+
+  const ALG_AES_GCM_HMAC_SHA256 = "AES-256-GCM+HMAC-SHA256";
   const ALG_HMAC_SHA256 = "HMAC-SHA256";
   const ALG_ML_DSA_65 = "ML-DSA-65";
   const ALG_ML_KEM_768_AES_GCM = "ML-KEM-768+AES-256-GCM";
 
-  const SUPPORTED_ALGORITHMS = Object.freeze([ALG_HMAC_SHA256]);
+  const SUPPORTED_ALGORITHMS = Object.freeze([
+    ALG_AES_GCM_HMAC_SHA256,
+    ALG_HMAC_SHA256
+  ]);
   const REGISTERED_ALGORITHMS = Object.freeze([
+    ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256,
     ALG_ML_DSA_65,
     ALG_ML_KEM_768_AES_GCM
   ]);
 
+  const KEY_PREFIX = "dtk_";
   const PBKDF2_SALT = "district-ticket-watcher-v1";
   const PBKDF2_ITERATIONS = 100000;
   const KEY_BITS = 256;
+  const KEY_BYTES = 32;
   const NONCE_BYTES = 16;
+  const IV_BYTES = 12;
+  const GCM_TAG_BYTES = 16;
   const MAX_CLOCK_SKEW_MS = 180000;
   const MAX_KEY_CACHE_SIZE = 16;
   const DEFAULT_MAX_NONCES = 256;
 
+  const MASTER_KEY_REGEX = /^dtk_([0-9a-fA-F]{64})$/i;
   const NONCE_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
+  const IV_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
   const HEX_SIG_REGEX = /^[0-9a-fA-F]{64}$/;
+  const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
   const keyCache = new Map();
+  const v2SubkeyCache = new Map();
 
   function getWebCrypto() {
     if (typeof globalThis !== "undefined" && globalThis.crypto && globalThis.crypto.subtle) {
@@ -65,6 +82,46 @@
     return out;
   }
 
+  function bytesToBase64(bytes) {
+    if (typeof btoa === "function") {
+      let binary = "";
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        const chunk = bytes.subarray(i, i + chunkSize);
+        binary += String.fromCharCode.apply(null, chunk);
+      }
+      return btoa(binary);
+    }
+    if (typeof Buffer === "function") {
+      return Buffer.from(bytes).toString("base64");
+    }
+    throw new Error("Base64 encoder unavailable.");
+  }
+
+  function base64ToBytes(b64) {
+    if (typeof b64 !== "string") return null;
+    const clean = b64.trim();
+    if (!clean || clean.length % 4 !== 0 || !BASE64_REGEX.test(clean)) {
+      return null;
+    }
+    try {
+      if (typeof atob === "function") {
+        const binary = atob(clean);
+        const out = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          out[i] = binary.charCodeAt(i);
+        }
+        return out;
+      }
+      if (typeof Buffer === "function") {
+        return new Uint8Array(Buffer.from(clean, "base64"));
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
   function constantTimeEqualBytes(a, b) {
     if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) {
       return false;
@@ -79,18 +136,39 @@
 
   async function sha256Hex(input) {
     const webCrypto = getWebCrypto();
-    const digest = await webCrypto.subtle.digest("SHA-256", encoder.encode(String(input ?? "")));
+    const bytes = input instanceof Uint8Array ? input : encoder.encode(String(input ?? ""));
+    const digest = await webCrypto.subtle.digest("SHA-256", bytes);
     return bytesToHex(new Uint8Array(digest));
   }
 
   async function constantTimeEqualSecrets(candidate, expected) {
     const [aHex, bHex] = await Promise.all([
-      sha256Hex(String(candidate ?? "").trim()),
-      sha256Hex(String(expected ?? "").trim())
+      sha256Hex(normalizeAuthKey(candidate)),
+      sha256Hex(normalizeAuthKey(expected))
     ]);
     const aBytes = hexToBytes(aHex);
     const bBytes = hexToBytes(bHex);
     return Boolean(aBytes && bBytes && constantTimeEqualBytes(aBytes, bBytes));
+  }
+
+  function isMasterKeyFormat(secret) {
+    return MASTER_KEY_REGEX.test(String(secret ?? "").trim());
+  }
+
+  function normalizeAuthKey(secret) {
+    const clean = String(secret ?? "").trim();
+    const match = MASTER_KEY_REGEX.exec(clean);
+    if (match) {
+      return `${KEY_PREFIX}${match[1].toLowerCase()}`;
+    }
+    return clean;
+  }
+
+  function generateAuthKey() {
+    const webCrypto = getWebCrypto();
+    const bytes = new Uint8Array(KEY_BYTES);
+    webCrypto.getRandomValues(bytes);
+    return `${KEY_PREFIX}${bytesToHex(bytes)}`;
   }
 
   function canonicalJson(value) {
@@ -135,10 +213,46 @@
     return JSON.stringify(String(value));
   }
 
-  async function deriveHmacKey(secret) {
-    const clean = String(secret ?? "").trim();
+  async function deriveMasterKeyBytes(secret) {
+    const clean = normalizeAuthKey(secret);
     if (!clean) {
-      throw new Error("Secret/PIN cannot be blank.");
+      throw new Error("Auth key / secret cannot be blank.");
+    }
+
+    const match = MASTER_KEY_REGEX.exec(clean);
+    if (match) {
+      const rawBytes = hexToBytes(match[1]);
+      if (!rawBytes || rawBytes.length !== KEY_BYTES) {
+        throw new Error("Invalid 256-bit master key.");
+      }
+      return rawBytes;
+    }
+
+    const webCrypto = getWebCrypto();
+    const keyMaterial = await webCrypto.subtle.importKey(
+      "raw",
+      encoder.encode(clean),
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+    const derivedBits = await webCrypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: encoder.encode(PBKDF2_SALT),
+        iterations: PBKDF2_ITERATIONS,
+        hash: "SHA-256"
+      },
+      keyMaterial,
+      KEY_BITS
+    );
+    return new Uint8Array(derivedBits);
+  }
+
+  async function deriveHmacKey(secret) {
+    const clean = normalizeAuthKey(secret);
+    if (!clean) {
+      throw new Error("Auth key / secret cannot be blank.");
     }
     const cacheKey = await sha256Hex(clean);
     if (keyCache.has(cacheKey)) {
@@ -150,26 +264,10 @@
 
     const webCrypto = getWebCrypto();
     const promise = (async () => {
-      const keyMaterial = await webCrypto.subtle.importKey(
-        "raw",
-        encoder.encode(clean),
-        "PBKDF2",
-        false,
-        ["deriveBits"]
-      );
-      const derivedBits = await webCrypto.subtle.deriveBits(
-        {
-          name: "PBKDF2",
-          salt: encoder.encode(PBKDF2_SALT),
-          iterations: PBKDF2_ITERATIONS,
-          hash: "SHA-256"
-        },
-        keyMaterial,
-        KEY_BITS
-      );
+      const masterBytes = await deriveMasterKeyBytes(clean);
       return webCrypto.subtle.importKey(
         "raw",
-        derivedBits,
+        masterBytes,
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign", "verify"]
@@ -190,13 +288,127 @@
     }
   }
 
+  async function deriveSubkeysV2(secret) {
+    const clean = normalizeAuthKey(secret);
+    if (!clean) {
+      throw new Error("Auth key / secret cannot be blank.");
+    }
+    const cacheKey = await sha256Hex(clean);
+    if (v2SubkeyCache.has(cacheKey)) {
+      const cached = v2SubkeyCache.get(cacheKey);
+      v2SubkeyCache.delete(cacheKey);
+      v2SubkeyCache.set(cacheKey, cached);
+      return cached;
+    }
+
+    const webCrypto = getWebCrypto();
+    const promise = (async () => {
+      const masterBytes = await deriveMasterKeyBytes(clean);
+      const prfKey = await webCrypto.subtle.importKey(
+        "raw",
+        masterBytes,
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const [encRaw, macRaw, fpDigest] = await Promise.all([
+        webCrypto.subtle.sign("HMAC", prfKey, encoder.encode("enc-v2")),
+        webCrypto.subtle.sign("HMAC", prfKey, encoder.encode("mac-v2")),
+        webCrypto.subtle.digest("SHA-256", masterBytes)
+      ]);
+      const [encKey, macKey] = await Promise.all([
+        webCrypto.subtle.importKey("raw", encRaw, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]),
+        webCrypto.subtle.importKey("raw", macRaw, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"])
+      ]);
+      const shaHex = bytesToHex(new Uint8Array(fpDigest));
+      return { encKey, macKey, shaHex };
+    })();
+
+    v2SubkeyCache.set(cacheKey, promise);
+    if (v2SubkeyCache.size > MAX_KEY_CACHE_SIZE) {
+      const oldest = v2SubkeyCache.keys().next().value;
+      v2SubkeyCache.delete(oldest);
+    }
+
+    try {
+      return await promise;
+    } catch (err) {
+      v2SubkeyCache.delete(cacheKey);
+      throw err;
+    }
+  }
+
+  async function keyFingerprint(secret, shaPrefixLen = 8) {
+    const clean = normalizeAuthKey(secret);
+    if (!clean) {
+      return { last4: "", sha256Prefix: "", masked: "", display: "Not paired" };
+    }
+    const { shaHex } = await deriveSubkeysV2(clean);
+    const sha256Prefix = shaHex.slice(0, Math.max(4, Math.trunc(shaPrefixLen)));
+    const last4 = clean.length >= 4 ? clean.slice(-4) : clean;
+    const masked = `••••${last4}`;
+    return {
+      last4,
+      sha256Prefix,
+      masked,
+      display: `Paired Key: ${masked} (SHA-256: ${sha256Prefix})`
+    };
+  }
+
+  function parsePairingPayload(rawText) {
+    const clean = String(rawText ?? "").trim();
+    if (!clean) {
+      throw new Error("Pairing payload cannot be empty.");
+    }
+    if (MASTER_KEY_REGEX.test(clean)) {
+      return { v: ENVELOPE_VERSION_V2, topic: null, key: normalizeAuthKey(clean), server: null };
+    }
+    if (!clean.startsWith("{")) {
+      throw new Error("Expected pairing JSON object or dtk_<64-hex> key.");
+    }
+    let obj;
+    try {
+      obj = JSON.parse(clean);
+    } catch (_) {
+      throw new Error("Malformed pairing JSON.");
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      throw new Error("Pairing payload must be a JSON object.");
+    }
+    const rawKey = obj.key || obj.auth_key || obj.authKey || obj.remote_pin || obj.remotePin || "";
+    if (typeof rawKey !== "string" || !rawKey.trim()) {
+      throw new Error("Pairing JSON is missing 'key'.");
+    }
+    const key = normalizeAuthKey(rawKey);
+    if (!MASTER_KEY_REGEX.test(key)) {
+      throw new Error("Pairing JSON 'key' must be a valid dtk_<64-hex> 256-bit key.");
+    }
+    const rawTopic = obj.topic || obj.ntfy_topic || obj.ntfyTopic;
+    const topic = typeof rawTopic === "string" && rawTopic.trim() ? rawTopic.trim() : null;
+    const rawServer = obj.server || obj.ntfy_server || obj.ntfyServer;
+    const server = typeof rawServer === "string" && rawServer.trim() ? rawServer.trim().replace(/\/+$/, "") : null;
+    const rawV = obj.v !== undefined ? obj.v : ENVELOPE_VERSION_V2;
+    if (typeof rawV !== "number" || !Number.isInteger(rawV) || (rawV !== 1 && rawV !== 2)) {
+      throw new Error(`Unsupported pairing version: ${rawV}`);
+    }
+    return { v: rawV, topic, key, server };
+  }
+
   function clearKeyCache() {
     keyCache.clear();
+    v2SubkeyCache.clear();
   }
 
   function generateNonceHex() {
     const webCrypto = getWebCrypto();
     const bytes = new Uint8Array(NONCE_BYTES);
+    webCrypto.getRandomValues(bytes);
+    return bytesToHex(bytes);
+  }
+
+  function generateIvHex() {
+    const webCrypto = getWebCrypto();
+    const bytes = new Uint8Array(IV_BYTES);
     webCrypto.getRandomValues(bytes);
     return bytesToHex(bytes);
   }
@@ -224,6 +436,53 @@
     }
   };
 
+  const aesGcmHmacSha256Provider = {
+    algorithm: ALG_AES_GCM_HMAC_SHA256,
+    async sign(messageBytes, secret) {
+      const webCrypto = getWebCrypto();
+      const { macKey } = await deriveSubkeysV2(secret);
+      const sigBuf = await webCrypto.subtle.sign("HMAC", macKey, messageBytes);
+      return bytesToHex(new Uint8Array(sigBuf));
+    },
+    async verify(messageBytes, signatureHex, secret) {
+      if (typeof signatureHex !== "string" || !HEX_SIG_REGEX.test(signatureHex)) {
+        return false;
+      }
+      const actualBytes = hexToBytes(signatureHex);
+      if (!actualBytes) {
+        return false;
+      }
+      const webCrypto = getWebCrypto();
+      const { macKey } = await deriveSubkeysV2(secret);
+      const expectedBuf = await webCrypto.subtle.sign("HMAC", macKey, messageBytes);
+      return constantTimeEqualBytes(new Uint8Array(expectedBuf), actualBytes);
+    },
+    async encryptPayload(plaintextBytes, secret, ivBytes, aadBytes) {
+      const webCrypto = getWebCrypto();
+      const { encKey } = await deriveSubkeysV2(secret);
+      const ctBuf = await webCrypto.subtle.encrypt(
+        { name: "AES-GCM", iv: ivBytes, additionalData: aadBytes, tagLength: 128 },
+        encKey,
+        plaintextBytes
+      );
+      return bytesToBase64(new Uint8Array(ctBuf));
+    },
+    async decryptPayload(ctB64, secret, ivBytes, aadBytes) {
+      const ctBytes = base64ToBytes(ctB64);
+      if (!ctBytes || ctBytes.length < GCM_TAG_BYTES) {
+        throw new Error("Ciphertext invalid or shorter than GCM tag.");
+      }
+      const webCrypto = getWebCrypto();
+      const { encKey } = await deriveSubkeysV2(secret);
+      const ptBuf = await webCrypto.subtle.decrypt(
+        { name: "AES-GCM", iv: ivBytes, additionalData: aadBytes, tagLength: 128 },
+        encKey,
+        ctBytes
+      );
+      return new Uint8Array(ptBuf);
+    }
+  };
+
   function createPqcStubProvider(algorithm) {
     return {
       algorithm,
@@ -237,6 +496,7 @@
   }
 
   const PROVIDERS = Object.freeze({
+    [ALG_AES_GCM_HMAC_SHA256]: aesGcmHmacSha256Provider,
     [ALG_HMAC_SHA256]: hmacSha256Provider,
     [ALG_ML_DSA_65]: createPqcStubProvider(ALG_ML_DSA_65),
     [ALG_ML_KEM_768_AES_GCM]: createPqcStubProvider(ALG_ML_KEM_768_AES_GCM)
@@ -306,11 +566,23 @@
     };
   }
 
-  async function signEnvelope(payload, secret, { alg = ALG_HMAC_SHA256, nowMs = Date.now(), nonce = null } = {}) {
+  async function signEnvelope(
+    payload,
+    secret,
+    { alg = null, nowMs = Date.now(), nonce = null, iv = null, version = null } = {}
+  ) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("Envelope payload must be a plain object.");
     }
-    const provider = getProvider(alg);
+
+    const effAlg = alg !== null && alg !== undefined
+      ? alg
+      : (version === ENVELOPE_VERSION_V1 ? ALG_HMAC_SHA256 : ALG_AES_GCM_HMAC_SHA256);
+    const effVersion = version !== null && version !== undefined
+      ? version
+      : (effAlg === ALG_HMAC_SHA256 ? ENVELOPE_VERSION_V1 : ENVELOPE_VERSION_V2);
+
+    const provider = getProvider(effAlg);
     const ts = Math.trunc(Number(nowMs));
     if (!Number.isFinite(ts) || ts <= 0) {
       throw new Error("Invalid envelope timestamp.");
@@ -320,16 +592,49 @@
       throw new Error("Invalid nonce format.");
     }
 
+    if (isPqcStubAlgorithm(effAlg)) {
+      await provider.sign(new Uint8Array(0), secret);
+    }
+
+    if (effVersion === ENVELOPE_VERSION_V1) {
+      if (effAlg !== ALG_HMAC_SHA256) {
+        throw new Error(`Algorithm ${effAlg} is incompatible with v1 envelope.`);
+      }
+      const payloadJson = canonicalJson(payload);
+      const canonicalInput = `${ENVELOPE_VERSION_V1}|${effAlg}|${ts}|${effNonce}|${payloadJson}`;
+      const sig = await provider.sign(encoder.encode(canonicalInput), secret);
+      return canonicalJson({
+        v: ENVELOPE_VERSION_V1,
+        alg: effAlg,
+        ts,
+        nonce: effNonce,
+        payload,
+        sig
+      });
+    }
+
+    if (effVersion !== ENVELOPE_VERSION_V2 || effAlg !== ALG_AES_GCM_HMAC_SHA256) {
+      throw new Error(`Unsupported envelope version/algorithm combination: v=${effVersion}, alg=${effAlg}`);
+    }
+
+    const effIv = iv === null || iv === undefined ? generateIvHex() : String(iv).trim().toLowerCase();
+    if (!IV_HEX_REGEX.test(effIv)) {
+      throw new Error("Invalid AES-GCM IV format (expected 24 hex chars).");
+    }
+    const ivBytes = hexToBytes(effIv);
     const payloadJson = canonicalJson(payload);
-    const canonicalInput = `${ENVELOPE_VERSION}|${alg}|${ts}|${effNonce}|${payloadJson}`;
-    const sig = await provider.sign(encoder.encode(canonicalInput), secret);
+    const aad = encoder.encode(`${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}`);
+    const ctB64 = await provider.encryptPayload(encoder.encode(payloadJson), secret, ivBytes, aad);
+    const macInput = `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}|${effIv}|${ctB64}`;
+    const sig = await provider.sign(encoder.encode(macInput), secret);
 
     return canonicalJson({
-      v: ENVELOPE_VERSION,
-      alg,
+      v: ENVELOPE_VERSION_V2,
+      alg: effAlg,
       ts,
       nonce: effNonce,
-      payload,
+      iv: effIv,
+      ct: ctB64,
       sig
     });
   }
@@ -339,9 +644,9 @@
     secret,
     { replayCache = null, nowMs = Date.now(), maxClockSkewMs = MAX_CLOCK_SKEW_MS } = {}
   ) {
-    const cleanSecret = String(secret ?? "").trim();
+    const cleanSecret = normalizeAuthKey(secret);
     if (!cleanSecret) {
-      return { valid: false, reason: "Secret/PIN is not configured" };
+      return { valid: false, reason: "Auth key is not configured" };
     }
 
     let obj = envelopeInput;
@@ -364,92 +669,160 @@
     if (typeof obj.v !== "number" || !Number.isInteger(obj.v)) {
       return { valid: false, reason: "Invalid envelope version" };
     }
-    if (obj.v !== ENVELOPE_VERSION) {
-      return { valid: false, reason: `Unsupported envelope version: ${obj.v}` };
+    const v = obj.v;
+    if (v !== ENVELOPE_VERSION_V1 && v !== ENVELOPE_VERSION_V2) {
+      return { valid: false, reason: `Unsupported envelope version: ${v}` };
     }
 
     if (typeof obj.alg !== "string" || !obj.alg.trim()) {
-      return { valid: false, reason: "Missing algorithm" };
+      return { valid: false, version: v, reason: "Missing algorithm" };
     }
     const alg = obj.alg.trim();
     if (isPqcStubAlgorithm(alg)) {
-      return { valid: false, alg, reason: `PQC provider not yet enabled: ${alg}` };
+      return { valid: false, alg, version: v, reason: `PQC provider not yet enabled: ${alg}` };
     }
     let provider;
     try {
       provider = getProvider(alg);
     } catch (_) {
-      return { valid: false, alg, reason: `Unsupported algorithm: ${alg}` };
+      return { valid: false, alg, version: v, reason: `Unsupported algorithm: ${alg}` };
+    }
+
+    if (v === ENVELOPE_VERSION_V2 && alg !== ALG_AES_GCM_HMAC_SHA256) {
+      return { valid: false, alg, version: v, reason: `Algorithm ${alg} requires v1 envelope` };
+    }
+    if (v === ENVELOPE_VERSION_V1 && alg !== ALG_HMAC_SHA256) {
+      return { valid: false, alg, version: v, reason: `Algorithm ${alg} requires v2 envelope` };
     }
 
     if (typeof obj.ts !== "number" || !Number.isInteger(obj.ts) || obj.ts <= 0) {
-      return { valid: false, alg, reason: "Invalid envelope timestamp" };
+      return { valid: false, alg, version: v, reason: "Invalid envelope timestamp" };
     }
     const ts = obj.ts;
     if (Math.abs(Number(nowMs) - ts) > maxClockSkewMs) {
-      return { valid: false, alg, ts, reason: "Envelope timestamp outside clock skew window" };
+      return { valid: false, alg, ts, version: v, reason: "Envelope timestamp outside clock skew window" };
     }
 
     if (typeof obj.nonce !== "string" || !NONCE_REGEX.test(obj.nonce.trim())) {
-      return { valid: false, alg, ts, reason: "Invalid envelope nonce" };
+      return { valid: false, alg, ts, version: v, reason: "Invalid envelope nonce" };
     }
     const nonce = obj.nonce.trim();
 
-    if (!obj.payload || typeof obj.payload !== "object" || Array.isArray(obj.payload)) {
-      return { valid: false, alg, ts, nonce, reason: "Missing envelope payload object" };
-    }
-
     if (typeof obj.sig !== "string" || !HEX_SIG_REGEX.test(obj.sig.trim())) {
-      return { valid: false, alg, ts, nonce, reason: "Invalid signature format" };
+      return { valid: false, alg, ts, nonce, version: v, reason: "Invalid signature format" };
     }
     const sig = obj.sig.trim();
 
-    const payloadJson = canonicalJson(obj.payload);
-    const canonicalInput = `${ENVELOPE_VERSION}|${alg}|${ts}|${nonce}|${payloadJson}`;
-    let sigOk = false;
-    try {
-      sigOk = await provider.verify(encoder.encode(canonicalInput), sig, cleanSecret);
-    } catch (err) {
-      return { valid: false, alg, ts, nonce, reason: err && err.message ? err.message : "Verification error" };
-    }
-    if (!sigOk) {
-      return { valid: false, alg, ts, nonce, reason: "Invalid cryptographic signature" };
+    let payloadObj;
+    if (v === ENVELOPE_VERSION_V1) {
+      if (!obj.payload || typeof obj.payload !== "object" || Array.isArray(obj.payload)) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Missing envelope payload object" };
+      }
+      const payloadJson = canonicalJson(obj.payload);
+      const canonicalInput = `${ENVELOPE_VERSION_V1}|${alg}|${ts}|${nonce}|${payloadJson}`;
+      let sigOk = false;
+      try {
+        sigOk = await provider.verify(encoder.encode(canonicalInput), sig, cleanSecret);
+      } catch (err) {
+        return { valid: false, alg, ts, nonce, version: v, reason: err && err.message ? err.message : "Verification error" };
+      }
+      if (!sigOk) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Invalid cryptographic signature" };
+      }
+      payloadObj = obj.payload;
+    } else {
+      if (typeof obj.iv !== "string" || !IV_HEX_REGEX.test(obj.iv.trim())) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Invalid AES-GCM IV" };
+      }
+      const iv = obj.iv.trim();
+      const ivBytes = hexToBytes(iv);
+      if (!ivBytes) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Invalid AES-GCM IV" };
+      }
+      if (typeof obj.ct !== "string" || !obj.ct.trim()) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Missing ciphertext" };
+      }
+      const ctB64 = obj.ct.trim();
+
+      const macInput = `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}|${iv}|${ctB64}`;
+      let sigOk = false;
+      try {
+        sigOk = await provider.verify(encoder.encode(macInput), sig, cleanSecret);
+      } catch (err) {
+        return { valid: false, alg, ts, nonce, version: v, reason: err && err.message ? err.message : "Verification error" };
+      }
+      if (!sigOk) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Invalid cryptographic signature" };
+      }
+
+      const aad = encoder.encode(`${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}`);
+      let plaintextBytes;
+      try {
+        plaintextBytes = await provider.decryptPayload(ctB64, cleanSecret, ivBytes, aad);
+      } catch (_) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "AES-GCM decryption failed" };
+      }
+      let decrypted;
+      try {
+        decrypted = JSON.parse(decoder.decode(plaintextBytes));
+      } catch (_) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Decrypted payload is not valid JSON" };
+      }
+      if (!decrypted || typeof decrypted !== "object" || Array.isArray(decrypted)) {
+        return { valid: false, alg, ts, nonce, version: v, reason: "Decrypted payload is not a JSON object" };
+      }
+      payloadObj = decrypted;
     }
 
     if (replayCache && !replayCache.checkAndRecord(nonce)) {
-      return { valid: false, alg, ts, nonce, reason: "Replay detected: duplicate nonce" };
+      return { valid: false, alg, ts, nonce, version: v, reason: "Replay detected: duplicate nonce" };
     }
 
     return {
       valid: true,
-      payload: obj.payload,
+      payload: payloadObj,
       alg,
       ts,
       nonce,
+      version: v,
       reason: "OK"
     };
   }
 
   return {
     ENVELOPE_VERSION,
+    ENVELOPE_VERSION_V1,
+    ENVELOPE_VERSION_V2,
+    ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256,
     ALG_ML_DSA_65,
     ALG_ML_KEM_768_AES_GCM,
     SUPPORTED_ALGORITHMS,
     REGISTERED_ALGORITHMS,
+    KEY_PREFIX,
     PBKDF2_SALT,
     PBKDF2_ITERATIONS,
     KEY_BITS,
+    KEY_BYTES,
     NONCE_BYTES,
+    IV_BYTES,
     MAX_CLOCK_SKEW_MS,
     PROVIDERS,
     canonicalJson,
     sha256Hex,
     constantTimeEqualBytes,
     constantTimeEqualSecrets,
+    isMasterKeyFormat,
+    normalizeAuthKey,
+    generateAuthKey,
+    deriveMasterKeyBytes,
     deriveHmacKey,
+    deriveSubkeysV2,
+    keyFingerprint,
+    parsePairingPayload,
     clearKeyCache,
     generateNonceHex,
+    generateIvHex,
     getProvider,
     isPqcStubAlgorithm,
     createNonceReplayCache,

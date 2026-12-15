@@ -278,9 +278,11 @@
   }
 
   async function parseAndValidateRemoteCommand(rawSseData, expectedPin, options = {}) {
-    const cleanExpected = typeof expectedPin === "string" ? expectedPin.trim() : "";
+    const cleanExpected = cryptoAuth && typeof cryptoAuth.normalizeAuthKey === "function"
+      ? cryptoAuth.normalizeAuthKey(expectedPin)
+      : (typeof expectedPin === "string" ? expectedPin.trim() : "");
     if (!cleanExpected) {
-      return { valid: false, reason: "Remote PIN is not configured" };
+      return { valid: false, reason: "Auth key is not configured" };
     }
     if (!cryptoAuth) {
       return { valid: false, reason: "CryptoAuth module unavailable" };
@@ -330,7 +332,7 @@
       !Object.prototype.hasOwnProperty.call(signedEnvelopeInput, "v") &&
       Object.prototype.hasOwnProperty.call(signedEnvelopeInput, "pin")
     ) {
-      return { valid: false, reason: "Plaintext PIN rejected: signed v1 envelope required" };
+      return { valid: false, reason: "Plaintext PIN rejected: encrypted v2 envelope required" };
     }
 
     const verification = await cryptoAuth.verifyEnvelope(signedEnvelopeInput, cleanExpected, {

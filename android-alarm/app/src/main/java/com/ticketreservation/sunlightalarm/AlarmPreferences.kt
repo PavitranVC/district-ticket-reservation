@@ -10,6 +10,7 @@ object AlarmPreferences {
     private const val KEY_STATUS = "listener_status"
     private const val KEY_STATUS_DETAIL = "listener_status_detail"
     private const val KEY_LAST_EVENT = "last_event_summary"
+    private const val KEY_AUTH_KEY = "auth_key"
     private const val KEY_REMOTE_PIN = "remote_pin"
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_RECENT_ALERT_IDS = "recent_alert_ids"
@@ -65,14 +66,33 @@ object AlarmPreferences {
         prefs(context).edit().putString(KEY_LAST_EVENT, summary).apply()
     }
 
-    fun getRemotePin(context: Context): String =
-        (prefs(context).getString(KEY_REMOTE_PIN, "") ?: "").trim()
+    fun getAuthKey(context: Context): String {
+        val sp = prefs(context)
+        val primary = (sp.getString(KEY_AUTH_KEY, "") ?: "").trim()
+        val legacy = (sp.getString(KEY_REMOTE_PIN, "") ?: "").trim()
+        val chosen = primary.ifEmpty { legacy }
+        return CryptoAuth.normalizeAuthKey(chosen)
+    }
 
-    fun setRemotePin(context: Context, pin: String): String {
-        val cleaned = pin.trim()
-        prefs(context).edit().putString(KEY_REMOTE_PIN, cleaned).apply()
+    fun setAuthKey(context: Context, key: String): String {
+        val cleaned = CryptoAuth.normalizeAuthKey(key)
+        prefs(context).edit()
+            .putString(KEY_AUTH_KEY, cleaned)
+            .putString(KEY_REMOTE_PIN, cleaned)
+            .commit()
         return cleaned
     }
+
+    fun clearAuthKey(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_AUTH_KEY)
+            .remove(KEY_REMOTE_PIN)
+            .commit()
+    }
+
+    fun getRemotePin(context: Context): String = getAuthKey(context)
+
+    fun setRemotePin(context: Context, pin: String): String = setAuthKey(context, pin)
 
     fun getCommandTopic(context: Context): String = "${getTopic(context)}-cmd"
 

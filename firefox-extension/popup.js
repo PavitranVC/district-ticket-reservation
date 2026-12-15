@@ -4,7 +4,7 @@
   const {
     DEFAULT_CONFIG,
     PRESET_THEATRES,
-    generateRemotePin,
+    generateAuthKey,
     getTheatresByRegion,
     normalizeConfig,
     sanitizeNtfyTopic,
@@ -15,6 +15,9 @@
   const holdHygiene = globalThis.DistrictHoldHygiene;
   const patternTracker = globalThis.DistrictPatternTracker;
   const cryptoAuth = globalThis.DistrictCryptoAuth;
+  const qrCode = globalThis.DistrictQrCode;
+
+  const QR_TTL_SECONDS = 30;
 
   const els = {
     statusBadge: document.getElementById("statusBadge"),
@@ -50,14 +53,23 @@
     ntfyTopic: document.getElementById("ntfyTopic"),
     ntfyServer: document.getElementById("ntfyServer"),
     toggleTopicLockBtn: document.getElementById("toggleTopicLockBtn"),
-    topicUnlockBox: document.getElementById("topicUnlockBox"),
-    topicUnlockPinInput: document.getElementById("topicUnlockPinInput"),
-    confirmUnlockTopicBtn: document.getElementById("confirmUnlockTopicBtn"),
-    cancelUnlockTopicBtn: document.getElementById("cancelUnlockTopicBtn"),
     topicLockStatusText: document.getElementById("topicLockStatusText"),
     remoteControlEnabled: document.getElementById("remoteControlEnabled"),
-    remotePin: document.getElementById("remotePin"),
-    regeneratePinBtn: document.getElementById("regeneratePinBtn"),
+    rotateKeyBtn: document.getElementById("rotateKeyBtn"),
+    pairedKeyDisplay: document.getElementById("pairedKeyDisplay"),
+    pairPhoneQrBtn: document.getElementById("pairPhoneQrBtn"),
+    toggleImportKeyBtn: document.getElementById("toggleImportKeyBtn"),
+    qrPairingBox: document.getElementById("qrPairingBox"),
+    qrCountdownText: document.getElementById("qrCountdownText"),
+    qrCanvas: document.getElementById("qrCanvas"),
+    qrMetaText: document.getElementById("qrMetaText"),
+    copyPairingJsonBtn: document.getElementById("copyPairingJsonBtn"),
+    closeQrBtn: document.getElementById("closeQrBtn"),
+    importKeyBox: document.getElementById("importKeyBox"),
+    importKeyInput: document.getElementById("importKeyInput"),
+    confirmImportKeyBtn: document.getElementById("confirmImportKeyBtn"),
+    cancelImportKeyBtn: document.getElementById("cancelImportKeyBtn"),
+    pairingFeedbackText: document.getElementById("pairingFeedbackText"),
     remoteCmdTopicText: document.getElementById("remoteCmdTopicText"),
     remoteSseBadge: document.getElementById("remoteSseBadge"),
     startBtn: document.getElementById("startBtn"),
@@ -72,12 +84,82 @@
   let currentRemoteState = { status: "OFF", commandTopic: "", lastError: null };
   let latestRecommendations = null;
 
+  let qrCountdownTimerId = null;
+  let qrExpiresAtMs = 0;
+  let ephemeralPairingJson = "";
+
+  function setPairingFeedback(message, isWarn = false) {
+    if (!els.pairingFeedbackText) return;
+    if (!message) {
+      els.pairingFeedbackText.textContent = "";
+      els.pairingFeedbackText.classList.add("hidden");
+      return;
+    }
+    els.pairingFeedbackText.textContent = message;
+    els.pairingFeedbackText.className = `remote-topic-hint ${isWarn ? "warn" : ""}`;
+    els.pairingFeedbackText.classList.remove("hidden");
+  }
+
+  function clearEphemeralQr({ statusMessage = "" } = {}) {
+    if (qrCountdownTimerId !== null) {
+      clearInterval(qrCountdownTimerId);
+      qrCountdownTimerId = null;
+    }
+    qrExpiresAtMs = 0;
+    ephemeralPairingJson = "";
+    if (qrCode && els.qrCanvas) {
+      qrCode.clearCanvas(els.qrCanvas);
+    }
+    if (els.qrPairingBox) {
+      els.qrPairingBox.classList.add("hidden");
+    }
+    if (els.qrCountdownText) {
+      els.qrCountdownText.textContent = "0s";
+    }
+    if (els.copyPairingJsonBtn) {
+      els.copyPairingJsonBtn.disabled = true;
+      els.copyPairingJsonBtn.textContent = "Copy Pairing JSON (One-Time)";
+    }
+    if (els.qrMetaText) {
+      els.qrMetaText.textContent = "QR cleared";
+    }
+    if (statusMessage) {
+      setPairingFeedback(statusMessage);
+    }
+  }
+
+  async function renderKeyFingerprint(cfg) {
+    if (!els.pairedKeyDisplay) return;
+    const effectiveCfg = cfg || currentConfig;
+    const activeKey = String((effectiveCfg && (effectiveCfg.authKey || effectiveCfg.remotePin)) || "").trim();
+    if (!activeKey) {
+      els.pairedKeyDisplay.textContent = "Not paired — generate or import a 256-bit key";
+      els.pairedKeyDisplay.style.color = "#fbbf24";
+      return;
+    }
+    if (cryptoAuth && typeof cryptoAuth.keyFingerprint === "function") {
+      try {
+        const fp = await cryptoAuth.keyFingerprint(activeKey);
+        const modeTag = cryptoAuth.isMasterKeyFormat(activeKey) ? "256-bit" : "Legacy";
+        els.pairedKeyDisplay.textContent = `${fp.display} • ${modeTag}`;
+        els.pairedKeyDisplay.style.color = "#34d399";
+        return;
+      } catch (_) {
+        // Fallback below
+      }
+    }
+    const last4 = activeKey.length >= 4 ? activeKey.slice(-4) : activeKey;
+    els.pairedKeyDisplay.textContent = `Paired Key: ••••${last4}`;
+    els.pairedKeyDisplay.style.color = "#34d399";
+  }
+
   function readRawFormValues() {
     const rawMin = parseInt(els.jitterMinSeconds.value, 10);
     const rawMax = parseInt(els.jitterMaxSeconds.value, 10);
     const rawWindow = parseInt(els.timeWindowMinutes.value, 10);
     const rawSeats = parseInt(els.seatCount.value, 10);
     const rawHold = parseInt(els.seatHoldMinutes.value, 10);
+    const activeKey = String(currentConfig.authKey || currentConfig.remotePin || "").trim();
 
     return {
       movieNames: els.movieNames.value.trim(),
@@ -97,7 +179,8 @@
       autoRebookOnExpire: Boolean(els.autoRebookOnExpire.checked),
       patternWatchEnabled: Boolean(els.patternWatchEnabled.checked),
       remoteControlEnabled: Boolean(els.remoteControlEnabled.checked),
-      remotePin: els.remotePin.value.trim(),
+      authKey: activeKey,
+      remotePin: activeKey,
       topicLocked: Boolean(currentConfig.topicLocked),
       ntfyTopic: els.ntfyTopic.disabled ? currentConfig.ntfyTopic : sanitizeNtfyTopic(els.ntfyTopic.value),
       ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
@@ -122,11 +205,11 @@
     els.autoRebookOnExpire.checked = Boolean(currentConfig.autoRebookOnExpire);
     els.patternWatchEnabled.checked = Boolean(currentConfig.patternWatchEnabled);
     els.remoteControlEnabled.checked = Boolean(currentConfig.remoteControlEnabled);
-    els.remotePin.value = currentConfig.remotePin;
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
     renderTopicLockUi(currentConfig, currentState);
     renderRemoteState(currentRemoteState, currentConfig);
+    renderKeyFingerprint(currentConfig);
     renderTheatreList();
   }
 
@@ -139,32 +222,30 @@
   function renderTopicLockUi(cfg, state) {
     const effectiveCfg = cfg || currentConfig;
     const isLocked = Boolean(effectiveCfg && effectiveCfg.topicLocked);
-    const hasPin = Boolean(effectiveCfg && String(effectiveCfg.remotePin || "").trim());
+    const activeKey = String((effectiveCfg && (effectiveCfg.authKey || effectiveCfg.remotePin)) || "").trim();
+    const hasKey = Boolean(activeKey);
     const activeWatcher = isActiveWatcherStatus(state && state.status);
 
     els.ntfyTopic.disabled = isLocked;
     els.toggleTopicLockBtn.textContent = isLocked ? "Unlock Topic" : "Lock Topic";
-    els.remotePin.disabled = isLocked && hasPin;
-    els.regeneratePinBtn.disabled = isLocked && hasPin;
-
-    if (!isLocked && els.topicUnlockBox) {
-      els.topicUnlockBox.classList.add("hidden");
+    if (els.rotateKeyBtn) {
+      els.rotateKeyBtn.disabled = isLocked && activeWatcher;
     }
 
     if (!els.topicLockStatusText) return;
-    if (!hasPin) {
+    if (!hasKey) {
       els.topicLockStatusText.className = "topic-lock-status warn";
       els.topicLockStatusText.textContent = isLocked
-        ? "Topic locked • Unsigned mode (no Remote PIN)"
-        : "Unsigned mode (set Remote PIN for HMAC-SHA256)";
+        ? "Topic locked • Unencrypted mode (generate or import key)"
+        : "Unencrypted mode (generate or import 256-bit key)";
     } else if (isLocked) {
       els.topicLockStatusText.className = "topic-lock-status locked";
       els.topicLockStatusText.textContent = activeWatcher
-        ? "Topic auto-locked while watcher active • HMAC-SHA256 signing ON"
-        : "Topic locked (PIN required to unlock) • HMAC-SHA256 signing ON";
+        ? "Topic auto-locked while watcher active • AES-256-GCM+HMAC-SHA256 E2E ON"
+        : "Topic locked • AES-256-GCM+HMAC-SHA256 E2E ON";
     } else {
       els.topicLockStatusText.className = "topic-lock-status";
-      els.topicLockStatusText.textContent = "Topic unlocked • HMAC-SHA256 signing ON";
+      els.topicLockStatusText.textContent = "Topic unlocked • AES-256-GCM+HMAC-SHA256 E2E ON";
     }
   }
 
@@ -224,21 +305,24 @@
     }
   }
 
-  async function persistConfig({ syncTopicField = false, syncPinField = false } = {}) {
+  async function persistConfig({ syncTopicField = false } = {}) {
     const raw = readRawFormValues();
-    if (!raw.remotePin && !syncPinField) {
-      raw.remotePin = currentConfig.remotePin;
-    }
     currentConfig = normalizeConfig(raw);
     if (syncTopicField && els.ntfyTopic.value !== currentConfig.ntfyTopic) {
       els.ntfyTopic.value = currentConfig.ntfyTopic;
     }
-    if (syncPinField && els.remotePin.value !== currentConfig.remotePin) {
-      els.remotePin.value = currentConfig.remotePin;
-    }
     renderRemoteState(currentRemoteState, currentConfig);
+    renderKeyFingerprint(currentConfig);
     await browser.storage.local.set({ watcherConfig: currentConfig });
     return { raw, normalized: currentConfig };
+  }
+
+  async function notifyBackgroundConfigUpdated(cfg) {
+    try {
+      await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: cfg });
+    } catch (_) {
+      // Ignore if background is sleeping
+    }
   }
 
   function validateConfig(raw, normalized) {
@@ -413,6 +497,150 @@
     els.statusDetail.textContent = msg;
   }
 
+  async function startEphemeralQrPairing() {
+    const { normalized } = await persistConfig({ syncTopicField: true });
+    if (!normalized.ntfyTopic) {
+      setPairingFeedback("Enter an ntfy.sh topic before generating a pairing QR.", true);
+      return;
+    }
+
+    let activeKey = String(normalized.authKey || normalized.remotePin || "").trim();
+    if (!cryptoAuth || !cryptoAuth.isMasterKeyFormat(activeKey)) {
+      activeKey = cryptoAuth ? cryptoAuth.generateAuthKey() : generateAuthKey();
+      currentConfig.authKey = activeKey;
+      currentConfig.remotePin = activeKey;
+      await browser.storage.local.set({ watcherConfig: currentConfig });
+      await notifyBackgroundConfigUpdated(currentConfig);
+      await renderKeyFingerprint(currentConfig);
+      renderTopicLockUi(currentConfig, currentState);
+    }
+
+    clearEphemeralQr();
+
+    const pairingObj = {
+      v: 2,
+      topic: currentConfig.ntfyTopic,
+      key: activeKey
+    };
+    if (currentConfig.ntfyServer && currentConfig.ntfyServer !== DEFAULT_CONFIG.ntfyServer) {
+      pairingObj.server = currentConfig.ntfyServer;
+    }
+    ephemeralPairingJson = JSON.stringify(pairingObj);
+
+    try {
+      qrCode.renderToCanvas(els.qrCanvas, ephemeralPairingJson, {
+        moduleSize: 4,
+        quietZone: 4
+      });
+    } catch (err) {
+      ephemeralPairingJson = "";
+      setPairingFeedback(`QR generation failed: ${err && err.message ? err.message : err}`, true);
+      return;
+    }
+
+    const last4 = activeKey.slice(-4);
+    els.qrMetaText.textContent = `Topic: ${currentConfig.ntfyTopic} • Key ••••${last4} (auto-wipes in 30s)`;
+    els.copyPairingJsonBtn.disabled = false;
+    els.copyPairingJsonBtn.textContent = "Copy Pairing JSON (One-Time)";
+    els.qrPairingBox.classList.remove("hidden");
+    setPairingFeedback("");
+
+    qrExpiresAtMs = Date.now() + QR_TTL_SECONDS * 1000;
+    const updateQrCountdown = () => {
+      const remSec = Math.max(0, Math.ceil((qrExpiresAtMs - Date.now()) / 1000));
+      if (els.qrCountdownText) {
+        els.qrCountdownText.textContent = `${remSec}s`;
+      }
+      if (remSec <= 0) {
+        clearEphemeralQr({ statusMessage: "Pairing QR expired after 30s and was wiped from memory." });
+      }
+    };
+    updateQrCountdown();
+    qrCountdownTimerId = setInterval(updateQrCountdown, 250);
+  }
+
+  async function copyPairingJsonOneTime() {
+    if (!ephemeralPairingJson) {
+      setPairingFeedback("One-time pairing JSON already cleared. Open Pair Phone (30s QR) again if needed.", true);
+      return;
+    }
+    const toCopy = ephemeralPairingJson;
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(toCopy);
+        copied = true;
+      }
+    } catch (_) {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const tmp = document.createElement("textarea");
+        tmp.value = toCopy;
+        tmp.setAttribute("readonly", "");
+        tmp.style.position = "fixed";
+        tmp.style.opacity = "0";
+        document.body.appendChild(tmp);
+        tmp.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(tmp);
+      } catch (_) {
+        copied = false;
+      }
+    }
+    if (copied) {
+      ephemeralPairingJson = "";
+      els.copyPairingJsonBtn.disabled = true;
+      els.copyPairingJsonBtn.textContent = "Copied! (One-Time Cleared)";
+      setPairingFeedback("Copied one-time Pairing JSON to clipboard (cleared from extension memory).");
+    } else {
+      setPairingFeedback("Clipboard copy failed — scan the QR directly on Android.", true);
+    }
+  }
+
+  async function handleImportPairingInput() {
+    const rawText = String(els.importKeyInput.value || "").trim();
+    els.importKeyInput.value = "";
+    if (!rawText) {
+      setPairingFeedback("Paste Pairing JSON or a dtk_<64-hex> key first.", true);
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = cryptoAuth.parsePairingPayload(rawText);
+    } catch (err) {
+      setPairingFeedback(err && err.message ? err.message : "Invalid pairing payload.", true);
+      return;
+    }
+
+    clearEphemeralQr();
+
+    currentConfig.authKey = parsed.key;
+    currentConfig.remotePin = parsed.key;
+    if (parsed.topic) {
+      const cleanTopic = sanitizeNtfyTopic(parsed.topic);
+      if (cleanTopic) {
+        currentConfig.ntfyTopic = cleanTopic;
+        els.ntfyTopic.value = cleanTopic;
+      }
+    }
+    if (parsed.server) {
+      currentConfig.ntfyServer = parsed.server;
+      els.ntfyServer.value = parsed.server;
+    }
+    currentConfig = normalizeConfig(currentConfig);
+    await browser.storage.local.set({ watcherConfig: currentConfig });
+    await notifyBackgroundConfigUpdated(currentConfig);
+
+    els.importKeyBox.classList.add("hidden");
+    renderTopicLockUi(currentConfig, currentState);
+    renderRemoteState(currentRemoteState, currentConfig);
+    await renderKeyFingerprint(currentConfig);
+    setPairingFeedback(`Imported key ••••${currentConfig.authKey.slice(-4)} cleanly (stored masked).`);
+  }
+
   async function init() {
     const stored = await browser.storage.local.get([
       "watcherConfig",
@@ -424,9 +652,9 @@
       "patternEvents"
     ]);
     const rawStoredCfg = stored.watcherConfig || DEFAULT_CONFIG;
-    const hadPin = Boolean(rawStoredCfg && String(rawStoredCfg.remotePin || "").trim());
+    const hadKey = Boolean(rawStoredCfg && String(rawStoredCfg.authKey || rawStoredCfg.remotePin || "").trim());
     applyConfigToForm(rawStoredCfg);
-    if (!stored.watcherConfig || !hadPin) {
+    if (!stored.watcherConfig || !hadKey) {
       await browser.storage.local.set({ watcherConfig: currentConfig });
     }
     renderState(stored.watcherState || { status: "IDLE", statusText: "Ready — configure target and start watcher" });
@@ -450,7 +678,6 @@
       els.autoRebookOnExpire,
       els.patternWatchEnabled,
       els.remoteControlEnabled,
-      els.remotePin,
       els.ntfyTopic,
       els.ntfyServer
     ];
@@ -459,89 +686,65 @@
       field.addEventListener("input", () => { persistConfig(); });
       field.addEventListener("change", () => {
         persistConfig({
-          syncTopicField: field === els.ntfyTopic,
-          syncPinField: field === els.remotePin
+          syncTopicField: field === els.ntfyTopic
         });
       });
     }
 
-    els.regeneratePinBtn.addEventListener("click", async () => {
-      if (currentConfig.topicLocked && currentConfig.remotePin) return;
-      els.remotePin.value = generateRemotePin();
-      await persistConfig({ syncPinField: true });
-      try {
-        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: currentConfig });
-      } catch (_) {
-        // Ignore if background is sleeping
-      }
-    });
-
-    async function setTopicLockedAndSave(locked) {
-      currentConfig.topicLocked = Boolean(locked);
-      await persistConfig({ syncTopicField: true, syncPinField: true });
-      renderTopicLockUi(currentConfig, currentState);
-      try {
-        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: currentConfig });
-      } catch (_) {
-        // Ignore if background is sleeping
-      }
-    }
-
-    async function verifyAndUnlockTopic() {
-      const expectedPin = String(currentConfig.remotePin || "").trim();
-      if (!expectedPin) {
-        await setTopicLockedAndSave(false);
-        return;
-      }
-      const enteredPin = String(els.topicUnlockPinInput.value || "").trim();
-      if (!enteredPin) {
-        els.topicLockStatusText.className = "topic-lock-status warn";
-        els.topicLockStatusText.textContent = "Enter Remote PIN to unlock topic";
-        els.topicUnlockPinInput.focus();
-        return;
-      }
-      const matches = cryptoAuth
-        ? await cryptoAuth.constantTimeEqualSecrets(enteredPin, expectedPin)
-        : enteredPin === expectedPin;
-      if (!matches) {
-        els.topicLockStatusText.className = "topic-lock-status warn";
-        els.topicLockStatusText.textContent = "Incorrect Remote PIN — topic remains locked";
-        els.topicUnlockPinInput.select();
-        return;
-      }
-      els.topicUnlockPinInput.value = "";
-      els.topicUnlockBox.classList.add("hidden");
-      await setTopicLockedAndSave(false);
-    }
-
+    // Clean 1-click Lock / Unlock toggle (auto-locks while watching/listening; no local PIN prompt)
     els.toggleTopicLockBtn.addEventListener("click", async () => {
-      if (!currentConfig.topicLocked) {
-        await setTopicLockedAndSave(true);
-        return;
-      }
-      if (!String(currentConfig.remotePin || "").trim()) {
-        await setTopicLockedAndSave(false);
-        return;
-      }
-      els.topicUnlockPinInput.value = "";
-      els.topicUnlockBox.classList.remove("hidden");
-      els.topicUnlockPinInput.focus();
+      currentConfig.topicLocked = !currentConfig.topicLocked;
+      await persistConfig({ syncTopicField: true });
+      renderTopicLockUi(currentConfig, currentState);
+      await notifyBackgroundConfigUpdated(currentConfig);
     });
 
-    els.confirmUnlockTopicBtn.addEventListener("click", verifyAndUnlockTopic);
-    els.cancelUnlockTopicBtn.addEventListener("click", () => {
-      els.topicUnlockPinInput.value = "";
-      els.topicUnlockBox.classList.add("hidden");
+    els.rotateKeyBtn.addEventListener("click", async () => {
+      if (currentConfig.topicLocked && isActiveWatcherStatus(currentState && currentState.status)) {
+        setPairingFeedback("Stop watcher before rotating the active 256-bit key.", true);
+        return;
+      }
+      clearEphemeralQr();
+      const freshKey = cryptoAuth ? cryptoAuth.generateAuthKey() : generateAuthKey();
+      currentConfig.authKey = freshKey;
+      currentConfig.remotePin = freshKey;
+      currentConfig = normalizeConfig(currentConfig);
+      await browser.storage.local.set({ watcherConfig: currentConfig });
+      await notifyBackgroundConfigUpdated(currentConfig);
+      await renderKeyFingerprint(currentConfig);
       renderTopicLockUi(currentConfig, currentState);
+      setPairingFeedback(`Rotated to fresh 256-bit key ••••${freshKey.slice(-4)}. Click "Pair Phone (30s QR)" to sync phone.`);
     });
-    els.topicUnlockPinInput.addEventListener("keydown", (ev) => {
+
+    els.pairPhoneQrBtn.addEventListener("click", startEphemeralQrPairing);
+    els.copyPairingJsonBtn.addEventListener("click", copyPairingJsonOneTime);
+    els.closeQrBtn.addEventListener("click", () => {
+      clearEphemeralQr({ statusMessage: "Pairing QR closed and wiped." });
+    });
+
+    els.toggleImportKeyBtn.addEventListener("click", () => {
+      const opening = els.importKeyBox.classList.contains("hidden");
+      els.importKeyInput.value = "";
+      if (opening) {
+        els.importKeyBox.classList.remove("hidden");
+        els.importKeyInput.focus();
+      } else {
+        els.importKeyBox.classList.add("hidden");
+      }
+    });
+
+    els.confirmImportKeyBtn.addEventListener("click", handleImportPairingInput);
+    els.cancelImportKeyBtn.addEventListener("click", () => {
+      els.importKeyInput.value = "";
+      els.importKeyBox.classList.add("hidden");
+    });
+    els.importKeyInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
-        verifyAndUnlockTopic();
+        handleImportPairingInput();
       } else if (ev.key === "Escape") {
-        els.topicUnlockPinInput.value = "";
-        els.topicUnlockBox.classList.add("hidden");
-        renderTopicLockUi(currentConfig, currentState);
+        els.importKeyInput.value = "";
+        els.importKeyBox.classList.add("hidden");
       }
     });
 
@@ -564,11 +767,7 @@
       els.patternWatchEnabled.checked = false;
 
       const { normalized } = await persistConfig();
-      try {
-        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: normalized });
-      } catch (_) {
-        // Ignore if background not active
-      }
+      await notifyBackgroundConfigUpdated(normalized);
       els.patternFeedback.textContent =
         `Applied ${recs.demand_tier}: ${normalized.jitterMinSeconds}-${normalized.jitterMaxSeconds}s, ±${normalized.timeWindowMinutes}m, auto-rebook=${normalized.autoRebookOnExpire}`;
     });
@@ -604,7 +803,7 @@
     });
 
     els.startBtn.addEventListener("click", async () => {
-      const { raw, normalized } = await persistConfig({ syncTopicField: true, syncPinField: true });
+      const { raw, normalized } = await persistConfig({ syncTopicField: true });
       const err = validateConfig(raw, normalized);
       if (err) {
         showInlineValidationError(err);
@@ -630,7 +829,7 @@
     });
 
     els.testAlarmBtn.addEventListener("click", async () => {
-      const { normalized } = await persistConfig({ syncTopicField: true, syncPinField: true });
+      const { normalized } = await persistConfig({ syncTopicField: true });
       if (!normalized.ntfyTopic) {
         showInlineValidationError("Enter an ntfy.sh topic name before testing alarm.");
         return;
@@ -662,6 +861,7 @@
         }
         renderTopicLockUi(currentConfig, currentState);
         renderRemoteState(currentRemoteState, currentConfig);
+        renderKeyFingerprint(currentConfig);
       }
       if (changes.watcherState) renderState(changes.watcherState.newValue);
       if (changes.remoteState) renderRemoteState(changes.remoteState.newValue, currentConfig);
@@ -675,6 +875,15 @@
           currentConfig
         );
       }
+    });
+
+    window.addEventListener("pagehide", () => {
+      if (els.importKeyInput) els.importKeyInput.value = "";
+      clearEphemeralQr();
+    });
+    window.addEventListener("unload", () => {
+      if (els.importKeyInput) els.importKeyInput.value = "";
+      clearEphemeralQr();
     });
 
     setInterval(updateCountdown, 1000);

@@ -4,10 +4,14 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
@@ -85,37 +89,69 @@ data class EnvelopeVerifyResult(
     val alg: String = "",
     val ts: Long = 0L,
     val nonce: String = "",
-    val reason: String = ""
+    val reason: String = "",
+    val version: Int = 0
+)
+
+data class KeyFingerprint(
+    val last4: String,
+    val sha256Prefix: String,
+    val masked: String,
+    val display: String
+)
+
+data class PairingPayload(
+    val version: Int,
+    val topic: String?,
+    val key: String,
+    val server: String?
 )
 
 /**
- * Algorithm-agile PBKDF2-HMAC-SHA256 + HMAC-SHA256 envelope signing & verification
- * with replay protection and PQC-ready provider dispatch.
+ * Algorithm-agile 256-bit Master Key + AES-256-GCM + HMAC-SHA256 E2E envelope crypto
+ * with replay protection, backward-compatible v1 support, and PQC-ready provider dispatch.
  */
 object CryptoAuth {
-    const val ENVELOPE_VERSION = 1
+    const val ENVELOPE_VERSION_V1 = 1
+    const val ENVELOPE_VERSION_V2 = 2
+    const val ENVELOPE_VERSION = ENVELOPE_VERSION_V2
+
+    const val ALG_AES_GCM_HMAC_SHA256 = "AES-256-GCM+HMAC-SHA256"
     const val ALG_HMAC_SHA256 = "HMAC-SHA256"
     const val ALG_ML_DSA_65 = "ML-DSA-65"
     const val ALG_ML_KEM_768_AES_GCM = "ML-KEM-768+AES-256-GCM"
 
+    const val KEY_PREFIX = "dtk_"
     const val PBKDF2_SALT = "district-ticket-watcher-v1"
     const val PBKDF2_ITERATIONS = 100_000
     const val KEY_BITS = 256
+    const val KEY_BYTES = 32
     const val NONCE_BYTES = 16
+    const val IV_BYTES = 12
+    const val GCM_TAG_BITS = 128
+    const val GCM_TAG_BYTES = 16
     const val MAX_CLOCK_SKEW_MS = 180_000L
 
     private const val MAX_DERIVED_KEY_CACHE_SIZE = 16
 
-    val SUPPORTED_ALGORITHMS: Set<String> = linkedSetOf(ALG_HMAC_SHA256)
+    val SUPPORTED_ALGORITHMS: Set<String> = linkedSetOf(
+        ALG_AES_GCM_HMAC_SHA256,
+        ALG_HMAC_SHA256
+    )
     val REGISTERED_ALGORITHMS: Set<String> = linkedSetOf(
+        ALG_AES_GCM_HMAC_SHA256,
         ALG_HMAC_SHA256,
         ALG_ML_DSA_65,
         ALG_ML_KEM_768_AES_GCM
     )
 
+    private val MASTER_KEY_REGEX = Regex("^dtk_([0-9a-fA-F]{64})$", RegexOption.IGNORE_CASE)
     private val NONCE_REGEX = Regex("^[A-Za-z0-9_-]{16,128}$")
+    private val IV_HEX_REGEX = Regex("^[0-9a-fA-F]{24}$")
     private val HEX_SIG_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val PBKDF2_SALT_BYTES = PBKDF2_SALT.toByteArray(StandardCharsets.UTF_8)
+    private val ENC_V2_DOMAIN = "enc-v2".toByteArray(StandardCharsets.UTF_8)
+    private val MAC_V2_DOMAIN = "mac-v2".toByteArray(StandardCharsets.UTF_8)
     private val secureRandom = SecureRandom()
 
     private val keyCacheLock = Any()
@@ -147,6 +183,49 @@ object CryptoAuth {
         }
     }
 
+    private class Aes256GcmHmacSha256Provider : CryptoProvider {
+        override val algorithm: String = ALG_AES_GCM_HMAC_SHA256
+
+        override fun sign(message: ByteArray, secret: String): String {
+            val (_, macKey) = deriveSubkeysV2(secret)
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            return bytesToHex(mac.doFinal(message))
+        }
+
+        override fun verify(message: ByteArray, signatureHex: String, secret: String): Boolean {
+            if (!HEX_SIG_REGEX.matches(signatureHex)) {
+                return false
+            }
+            val actualBytes = hexToBytes(signatureHex) ?: return false
+            val (_, macKey) = deriveSubkeysV2(secret)
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            val expectedBytes = mac.doFinal(message)
+            return MessageDigest.isEqual(expectedBytes, actualBytes)
+        }
+
+        fun encryptPayload(plaintext: ByteArray, secret: String, ivBytes: ByteArray, aad: ByteArray): String {
+            val (encKey, _) = deriveSubkeysV2(secret)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+            cipher.updateAAD(aad)
+            val ctBytes = cipher.doFinal(plaintext)
+            return Base64.getEncoder().encodeToString(ctBytes)
+        }
+
+        fun decryptPayload(ctB64: String, secret: String, ivBytes: ByteArray, aad: ByteArray): ByteArray {
+            require(!ctB64.contains('\n') && !ctB64.contains('\r')) { "Invalid ciphertext encoding" }
+            val ctBytes = Base64.getDecoder().decode(ctB64)
+            require(ctBytes.size >= GCM_TAG_BYTES) { "Ciphertext shorter than GCM tag" }
+            val (encKey, _) = deriveSubkeysV2(secret)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ctBytes)
+        }
+    }
+
     private class PqcStubProvider(override val algorithm: String) : CryptoProvider {
         override fun sign(message: ByteArray, secret: String): String {
             throw UnsupportedOperationException("PQC provider not yet enabled: $algorithm")
@@ -157,7 +236,9 @@ object CryptoAuth {
         }
     }
 
+    private val aesGcmProvider = Aes256GcmHmacSha256Provider()
     private val providers: Map<String, CryptoProvider> = linkedMapOf(
+        ALG_AES_GCM_HMAC_SHA256 to aesGcmProvider,
         ALG_HMAC_SHA256 to HmacSha256Provider(),
         ALG_ML_DSA_65 to PqcStubProvider(ALG_ML_DSA_65),
         ALG_ML_KEM_768_AES_GCM to PqcStubProvider(ALG_ML_KEM_768_AES_GCM)
@@ -170,8 +251,32 @@ object CryptoAuth {
     fun isPqcStubAlgorithm(alg: String): Boolean =
         alg == ALG_ML_DSA_65 || alg == ALG_ML_KEM_768_AES_GCM
 
+    fun isMasterKeyFormat(secret: String?): Boolean =
+        MASTER_KEY_REGEX.matches(secret?.trim().orEmpty())
+
+    fun normalizeAuthKey(secret: String?): String {
+        val clean = secret?.trim().orEmpty()
+        val match = MASTER_KEY_REGEX.matchEntire(clean)
+        return if (match != null) {
+            "$KEY_PREFIX${match.groupValues[1].lowercase()}"
+        } else {
+            clean
+        }
+    }
+
+    fun generateAuthKey(): String {
+        val bytes = ByteArray(KEY_BYTES)
+        secureRandom.nextBytes(bytes)
+        return "$KEY_PREFIX${bytesToHex(bytes)}"
+    }
+
     fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8))
+        return bytesToHex(digest)
+    }
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return bytesToHex(digest)
     }
 
@@ -182,8 +287,15 @@ object CryptoAuth {
     }
 
     fun deriveKeyBytes(secret: String): ByteArray {
-        val clean = secret.trim()
-        require(clean.isNotEmpty()) { "Secret/PIN cannot be blank." }
+        val clean = normalizeAuthKey(secret)
+        require(clean.isNotEmpty()) { "Auth key / secret cannot be blank." }
+
+        val match = MASTER_KEY_REGEX.matchEntire(clean)
+        if (match != null) {
+            return hexToBytes(match.groupValues[1])
+                ?: throw IllegalArgumentException("Invalid 256-bit master key hex.")
+        }
+
         val cacheKey = sha256Hex(clean)
         synchronized(keyCacheLock) {
             val cached = derivedKeyCache[cacheKey]
@@ -206,6 +318,85 @@ object CryptoAuth {
         return derived
     }
 
+    fun deriveSubkeysV2(secret: String): Pair<ByteArray, ByteArray> {
+        val masterKey = deriveKeyBytes(secret)
+        val mac = Mac.getInstance("HmacSHA256")
+        val keySpec = SecretKeySpec(masterKey, "HmacSHA256")
+        mac.init(keySpec)
+        val encKey = mac.doFinal(ENC_V2_DOMAIN)
+        mac.init(keySpec)
+        val macKey = mac.doFinal(MAC_V2_DOMAIN)
+        return encKey to macKey
+    }
+
+    fun keyFingerprint(secret: String?, shaPrefixLen: Int = 8): KeyFingerprint {
+        val clean = normalizeAuthKey(secret)
+        if (clean.isEmpty()) {
+            return KeyFingerprint("", "", "", "Not paired")
+        }
+        val masterKey = deriveKeyBytes(clean)
+        val shaPrefix = sha256Hex(masterKey).take(shaPrefixLen.coerceAtLeast(4))
+        val last4 = if (clean.length >= 4) clean.takeLast(4) else clean
+        val masked = "••••$last4"
+        return KeyFingerprint(
+            last4 = last4,
+            sha256Prefix = shaPrefix,
+            masked = masked,
+            display = "Paired Key: $masked (SHA-256: $shaPrefix)"
+        )
+    }
+
+    fun parsePairingPayload(rawText: String): PairingPayload {
+        val clean = rawText.trim()
+        require(clean.isNotEmpty()) { "Pairing payload cannot be empty." }
+
+        if (MASTER_KEY_REGEX.matches(clean)) {
+            return PairingPayload(
+                version = ENVELOPE_VERSION_V2,
+                topic = null,
+                key = normalizeAuthKey(clean),
+                server = null
+            )
+        }
+
+        require(clean.startsWith("{")) { "Expected pairing JSON object or dtk_<64-hex> key." }
+        val obj = try {
+            JSONObject(clean)
+        } catch (e: JSONException) {
+            throw IllegalArgumentException("Malformed pairing JSON.", e)
+        }
+
+        val rawKey = listOf("key", "auth_key", "authKey", "remote_pin", "remotePin")
+            .firstNotNullOfOrNull { k ->
+                if (obj.isNull(k)) null else obj.optString(k, "").trim().takeIf { it.isNotEmpty() }
+            } ?: throw IllegalArgumentException("Pairing JSON is missing 'key'.")
+
+        val normalizedKey = normalizeAuthKey(rawKey)
+        require(MASTER_KEY_REGEX.matches(normalizedKey)) {
+            "Pairing JSON 'key' must be a valid dtk_<64-hex> 256-bit key."
+        }
+
+        val topic = listOf("topic", "ntfy_topic", "ntfyTopic")
+            .firstNotNullOfOrNull { k ->
+                if (obj.isNull(k)) null else obj.optString(k, "").trim().takeIf { it.isNotEmpty() }
+            }
+
+        val server = listOf("server", "ntfy_server", "ntfyServer")
+            .firstNotNullOfOrNull { k ->
+                if (obj.isNull(k)) null else obj.optString(k, "").trim().trimEnd('/').takeIf { it.isNotEmpty() }
+            }
+
+        val rawV = if (obj.has("v")) obj.opt("v") else ENVELOPE_VERSION_V2
+        val version = when (rawV) {
+            is Int -> rawV
+            is Long -> rawV.toInt()
+            else -> throw IllegalArgumentException("Unsupported pairing version: $rawV")
+        }
+        require(version == 1 || version == 2) { "Unsupported pairing version: $version" }
+
+        return PairingPayload(version = version, topic = topic, key = normalizedKey, server = server)
+    }
+
     fun clearKeyCache() {
         synchronized(keyCacheLock) {
             derivedKeyCache.clear()
@@ -214,6 +405,12 @@ object CryptoAuth {
 
     fun generateNonceHex(): String {
         val bytes = ByteArray(NONCE_BYTES)
+        secureRandom.nextBytes(bytes)
+        return bytesToHex(bytes)
+    }
+
+    fun generateIvHex(): String {
+        val bytes = ByteArray(IV_BYTES)
         secureRandom.nextBytes(bytes)
         return bytesToHex(bytes)
     }
@@ -336,24 +533,65 @@ object CryptoAuth {
     fun signEnvelope(
         payload: JSONObject,
         secret: String,
-        alg: String = ALG_HMAC_SHA256,
+        alg: String? = null,
         nowMs: Long = System.currentTimeMillis(),
-        nonce: String? = null
+        nonce: String? = null,
+        iv: String? = null,
+        version: Int? = null
     ): String {
-        val provider = getProvider(alg)
+        val effAlg = alg ?: if (version == ENVELOPE_VERSION_V1) ALG_HMAC_SHA256 else ALG_AES_GCM_HMAC_SHA256
+        val effVersion = version ?: if (effAlg == ALG_HMAC_SHA256) ENVELOPE_VERSION_V1 else ENVELOPE_VERSION_V2
+
+        val provider = getProvider(effAlg)
+        require(nowMs > 0L) { "Invalid envelope timestamp." }
         val effNonce = nonce?.trim() ?: generateNonceHex()
         require(NONCE_REGEX.matches(effNonce)) { "Invalid nonce format." }
 
+        if (isPqcStubAlgorithm(effAlg)) {
+            provider.sign(ByteArray(0), secret)
+        }
+
+        if (effVersion == ENVELOPE_VERSION_V1) {
+            require(effAlg == ALG_HMAC_SHA256) { "Algorithm $effAlg is incompatible with v1 envelope." }
+            val payloadJson = canonicalJson(payload)
+            val canonicalInput = "$ENVELOPE_VERSION_V1|$effAlg|$nowMs|$effNonce|$payloadJson"
+            val sig = provider.sign(canonicalInput.toByteArray(StandardCharsets.UTF_8), secret)
+            val envelope = linkedMapOf<String, Any?>(
+                "v" to ENVELOPE_VERSION_V1,
+                "alg" to effAlg,
+                "ts" to nowMs,
+                "nonce" to effNonce,
+                "payload" to payload,
+                "sig" to sig
+            )
+            return canonicalJson(envelope)
+        }
+
+        require(effVersion == ENVELOPE_VERSION_V2 && effAlg == ALG_AES_GCM_HMAC_SHA256) {
+            "Unsupported envelope version/algorithm combination: v=$effVersion, alg=$effAlg"
+        }
+        val effIv = (iv?.trim()?.lowercase() ?: generateIvHex())
+        require(IV_HEX_REGEX.matches(effIv)) { "Invalid AES-GCM IV format (expected 24 hex chars)." }
+        val ivBytes = hexToBytes(effIv) ?: throw IllegalArgumentException("Invalid AES-GCM IV bytes.")
+
         val payloadJson = canonicalJson(payload)
-        val canonicalInput = "$ENVELOPE_VERSION|$alg|$nowMs|$effNonce|$payloadJson"
-        val sig = provider.sign(canonicalInput.toByteArray(StandardCharsets.UTF_8), secret)
+        val aad = "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce".toByteArray(StandardCharsets.UTF_8)
+        val ctB64 = aesGcmProvider.encryptPayload(
+            payloadJson.toByteArray(StandardCharsets.UTF_8),
+            secret,
+            ivBytes,
+            aad
+        )
+        val macInput = "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce|$effIv|$ctB64"
+        val sig = provider.sign(macInput.toByteArray(StandardCharsets.UTF_8), secret)
 
         val envelope = linkedMapOf<String, Any?>(
-            "v" to ENVELOPE_VERSION,
-            "alg" to alg,
+            "v" to ENVELOPE_VERSION_V2,
+            "alg" to effAlg,
             "ts" to nowMs,
             "nonce" to effNonce,
-            "payload" to payload,
+            "iv" to effIv,
+            "ct" to ctB64,
             "sig" to sig
         )
         return canonicalJson(envelope)
@@ -366,9 +604,9 @@ object CryptoAuth {
         nowMs: Long = System.currentTimeMillis(),
         maxClockSkewMs: Long = MAX_CLOCK_SKEW_MS
     ): EnvelopeVerifyResult {
-        val cleanSecret = secret.trim()
+        val cleanSecret = normalizeAuthKey(secret)
         if (cleanSecret.isEmpty()) {
-            return EnvelopeVerifyResult(valid = false, reason = "Secret/PIN is not configured")
+            return EnvelopeVerifyResult(valid = false, reason = "Auth key is not configured")
         }
 
         val trimmed = envelopeJson.trim()
@@ -386,61 +624,111 @@ object CryptoAuth {
         if (rawVersion !is Int && rawVersion !is Long) {
             return EnvelopeVerifyResult(valid = false, reason = "Invalid envelope version")
         }
-        if (rawVersion.toLong() != ENVELOPE_VERSION.toLong()) {
+        val version = rawVersion.toInt()
+        if (version != ENVELOPE_VERSION_V1 && version != ENVELOPE_VERSION_V2) {
             return EnvelopeVerifyResult(valid = false, reason = "Unsupported envelope version: $rawVersion")
         }
 
         val rawAlg = obj.opt("alg")
         if (rawAlg !is String || rawAlg.isBlank()) {
-            return EnvelopeVerifyResult(valid = false, reason = "Missing algorithm")
+            return EnvelopeVerifyResult(valid = false, version = version, reason = "Missing algorithm")
         }
         val alg = rawAlg.trim()
         if (isPqcStubAlgorithm(alg)) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, reason = "PQC provider not yet enabled: $alg")
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "PQC provider not yet enabled: $alg")
         }
         val provider = try {
             getProvider(alg)
         } catch (_: IllegalArgumentException) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, reason = "Unsupported algorithm: $alg")
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Unsupported algorithm: $alg")
+        }
+
+        if (version == ENVELOPE_VERSION_V2 && alg != ALG_AES_GCM_HMAC_SHA256) {
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Algorithm $alg requires v1 envelope")
+        }
+        if (version == ENVELOPE_VERSION_V1 && alg != ALG_HMAC_SHA256) {
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Algorithm $alg requires v2 envelope")
         }
 
         val rawTs = obj.opt("ts")
         if (rawTs !is Int && rawTs !is Long) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, reason = "Invalid envelope timestamp")
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Invalid envelope timestamp")
         }
         val ts = rawTs.toLong()
         if (ts <= 0L || abs(nowMs - ts) > maxClockSkewMs) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, reason = "Envelope timestamp outside clock skew window")
+            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, version = version, reason = "Envelope timestamp outside clock skew window")
         }
 
         val rawNonce = obj.opt("nonce")
         if (rawNonce !is String || !NONCE_REGEX.matches(rawNonce.trim())) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, reason = "Invalid envelope nonce")
+            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, version = version, reason = "Invalid envelope nonce")
         }
         val nonce = rawNonce.trim()
 
-        val payloadObj = obj.opt("payload") as? JSONObject
-            ?: return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, reason = "Missing envelope payload object")
-
         val rawSig = obj.opt("sig")
         if (rawSig !is String || !HEX_SIG_REGEX.matches(rawSig.trim())) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, reason = "Invalid signature format")
+            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid signature format")
         }
         val sig = rawSig.trim()
 
-        val payloadJson = canonicalJson(payloadObj)
-        val canonicalInput = "$ENVELOPE_VERSION|$alg|$ts|$nonce|$payloadJson"
-        val sigOk = try {
-            provider.verify(canonicalInput.toByteArray(StandardCharsets.UTF_8), sig, cleanSecret)
-        } catch (e: UnsupportedOperationException) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, reason = e.message ?: "Provider unavailable")
-        }
-        if (!sigOk) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, reason = "Invalid cryptographic signature")
+        val payloadObj: JSONObject = if (version == ENVELOPE_VERSION_V1) {
+            val candidate = obj.opt("payload") as? JSONObject
+                ?: return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Missing envelope payload object")
+            val payloadJson = canonicalJson(candidate)
+            val canonicalInput = "$ENVELOPE_VERSION_V1|$alg|$ts|$nonce|$payloadJson"
+            val sigOk = try {
+                provider.verify(canonicalInput.toByteArray(StandardCharsets.UTF_8), sig, cleanSecret)
+            } catch (e: UnsupportedOperationException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = e.message ?: "Provider unavailable")
+            }
+            if (!sigOk) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid cryptographic signature")
+            }
+            candidate
+        } else {
+            val rawIv = obj.opt("iv")
+            if (rawIv !is String || !IV_HEX_REGEX.matches(rawIv.trim())) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid AES-GCM IV")
+            }
+            val iv = rawIv.trim()
+            val ivBytes = hexToBytes(iv)
+                ?: return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid AES-GCM IV")
+
+            val rawCt = obj.opt("ct")
+            if (rawCt !is String || rawCt.isBlank()) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Missing ciphertext")
+            }
+            val ctB64 = rawCt.trim()
+
+            val macInput = "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce|$iv|$ctB64"
+            val sigOk = try {
+                provider.verify(macInput.toByteArray(StandardCharsets.UTF_8), sig, cleanSecret)
+            } catch (e: UnsupportedOperationException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = e.message ?: "Provider unavailable")
+            }
+            if (!sigOk) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid cryptographic signature")
+            }
+
+            val aad = "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce".toByteArray(StandardCharsets.UTF_8)
+            val plaintextBytes = try {
+                aesGcmProvider.decryptPayload(ctB64, cleanSecret, ivBytes, aad)
+            } catch (_: GeneralSecurityException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "AES-GCM decryption failed")
+            } catch (_: IllegalArgumentException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "AES-GCM decryption failed")
+            }
+
+            val decryptedText = String(plaintextBytes, StandardCharsets.UTF_8)
+            try {
+                JSONObject(decryptedText)
+            } catch (_: JSONException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Decrypted payload is not a JSON object")
+            }
         }
 
         if (replayCache != null && !replayCache.checkAndRecord(nonce)) {
-            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, reason = "Replay detected: duplicate nonce")
+            return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Replay detected: duplicate nonce")
         }
 
         return EnvelopeVerifyResult(
@@ -449,7 +737,8 @@ object CryptoAuth {
             alg = alg,
             ts = ts,
             nonce = nonce,
-            reason = "OK"
+            reason = "OK",
+            version = version
         )
     }
 

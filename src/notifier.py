@@ -36,6 +36,10 @@ def _build_topic_url(cfg: NotificationConfig) -> str:
     return f"{server}/{quote(topic, safe='_-')}"
 
 
+def _effective_auth_key(cfg: NotificationConfig) -> str:
+    return (cfg.effective_auth_key or "").strip()
+
+
 def _base_headers(
     cfg: NotificationConfig,
     *,
@@ -44,7 +48,19 @@ def _base_headers(
     tags: str,
     click_url: str | None = None,
 ) -> dict[str, str]:
-    headers: dict[str, str] = {
+    auth_key = _effective_auth_key(cfg)
+    if auth_key:
+        headers: dict[str, str] = {
+            "Title": "Encrypted Ticket Alert",
+            "Priority": priority,
+            "Tags": "lock",
+            "Content-Type": "text/plain; charset=utf-8",
+        }
+        if cfg.ntfy_token:
+            headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+        return headers
+
+    headers = {
         "Title": _ascii_header(title),
         "Priority": priority,
         "Tags": _ascii_header(tags),
@@ -55,8 +71,6 @@ def _base_headers(
             headers["Click"] = ascii_click
     if cfg.ntfy_token:
         headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
-    if (cfg.remote_pin or "").strip():
-        headers["Content-Type"] = "text/plain; charset=utf-8"
     return headers
 
 
@@ -70,9 +84,9 @@ def _finalize_body(
     tags: str,
     click_url: str | None = None,
 ) -> str:
-    """Sign alert body in a v1 HMAC-SHA256 envelope when ``remote_pin`` is configured."""
-    pin = (cfg.remote_pin or "").strip()
-    if not pin:
+    """Encrypt & sign alert body in a v2 AES-256-GCM+HMAC-SHA256 envelope when an auth key is configured."""
+    auth_key = _effective_auth_key(cfg)
+    if not auth_key:
         return body
     payload = {
         "type": alert_type,
@@ -83,7 +97,7 @@ def _finalize_body(
         "click": click_url or "",
         "source": "python-bot",
     }
-    return sign_envelope(payload, pin)
+    return sign_envelope(payload, auth_key)
 
 
 def build_seat_locked_payload(

@@ -115,9 +115,10 @@ class NtfyEventFilterTest {
     }
 
     @Test
-    fun verifiesSignedAlertsWhenRemotePinIsConfiguredAndDropsForgedOrReplayedMessages() {
+    fun verifiesEncryptedV2AlertsWhenKeyIsConfiguredAndDropsForgedOrReplayedMessages() {
         val now = 1_797_300_000_000L
-        val pin = "482910"
+        val authKey = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val wrongKey = "dtk_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
         val replayCache = NonceReplayCache()
 
         val inner = org.json.JSONObject()
@@ -129,19 +130,19 @@ class NtfyEventFilterTest {
             .put("click", "https://www.district.in/checkout/xyz")
             .put("source", "firefox-extension")
 
-        val signedMsg = CryptoAuth.signEnvelope(inner, secret = pin, nowMs = now)
+        val encryptedMsg = CryptoAuth.signEnvelope(inner, secret = authKey, nowMs = now)
         val sseFrame = org.json.JSONObject()
             .put("id", "s1")
             .put("event", "message")
             .put("topic", "district-palazzo-dune3-chennai-alert")
             .put("priority", 5)
-            .put("title", "Forged Outer Header Should Be Ignored")
-            .put("message", signedMsg)
+            .put("title", "Encrypted Ticket Alert")
+            .put("message", encryptedMsg)
             .toString()
 
         val verified = NtfyEventFilter.parseAndFilter(
             jsonLine = sseFrame,
-            remotePin = pin,
+            remotePin = authKey,
             requireSignedAlerts = true,
             replayCache = replayCache,
             nowMs = now + 1_000L
@@ -152,35 +153,46 @@ class NtfyEventFilterTest {
         assertEquals("https://www.district.in/checkout/xyz", verified.clickUrl)
         assertEquals(5, verified.priority)
 
-        // Replay of the exact same signed alert must be silently dropped
+        // Replay of the exact same encrypted alert must be silently dropped
         assertNull(
             NtfyEventFilter.parseAndFilter(
                 jsonLine = sseFrame,
-                remotePin = pin,
+                remotePin = authKey,
                 requireSignedAlerts = true,
                 replayCache = replayCache,
                 nowMs = now + 2_000L
             )
         )
 
-        // Unsigned forged alert must be dropped when remotePin is set
+        // Unsigned forged alert must be dropped when authKey is set
         val forgedPlain = """{"id":"f1","event":"message","priority":5,"title":"SEAT LOCKED","message":"Fake"}"""
         assertNull(
             NtfyEventFilter.parseAndFilter(
                 jsonLine = forgedPlain,
-                remotePin = pin,
+                remotePin = authKey,
                 requireSignedAlerts = true,
                 replayCache = replayCache,
                 nowMs = now + 2_000L
             )
         )
 
-        // Wrong PIN must drop valid signed message
+        // Wrong key must drop valid encrypted message
         assertNull(
             NtfyEventFilter.parseAndFilter(
                 jsonLine = sseFrame,
-                remotePin = "000000",
+                remotePin = wrongKey,
                 requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L
+            )
+        )
+
+        // Unpaired mode must never display raw v2 ciphertext JSON as an alarm message
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = sseFrame,
+                remotePin = "",
+                requireSignedAlerts = false,
                 replayCache = NonceReplayCache(),
                 nowMs = now + 1_000L
             )

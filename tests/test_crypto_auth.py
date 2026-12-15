@@ -1,4 +1,4 @@
-"""Unit tests for algorithm-agile PBKDF2 + HMAC-SHA256 authentication & replay protection."""
+"""Unit tests for v2 AES-256-GCM+HMAC-SHA256 E2E crypto, legacy v1 support, and pairing."""
 
 from __future__ import annotations
 
@@ -10,16 +10,24 @@ import pytest
 
 from src.config import NotificationConfig, load_config
 from src.crypto_auth import (
+    ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256,
     ALG_ML_DSA_65,
     ALG_ML_KEM_768_AES_GCM,
+    ENVELOPE_VERSION_V1,
+    ENVELOPE_VERSION_V2,
     REGISTERED_ALGORITHMS,
     SUPPORTED_ALGORITHMS,
     NonceReplayCache,
     canonical_json,
     clear_key_cache,
     derive_key,
+    derive_subkeys_v2,
+    generate_auth_key,
     get_provider,
+    is_master_key_format,
+    key_fingerprint,
+    parse_pairing_payload,
     sign_envelope,
     verify_envelope,
 )
@@ -32,8 +40,46 @@ from src.notifier import (
 )
 
 
+TEST_MASTER_KEY = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+GOLDEN_V2_ENV = (
+    '{"alg":"AES-256-GCM+HMAC-SHA256",'
+    '"ct":"osHBYTixLcvSe8X9i817zeLdnkvwQ+yemq3da/9/3OlaNKN/Tn179cy7KL5rofuTx8SlfCeIVB0Acf67at5aZWg5kqruFKfu5sqDXqUfR7xr7AHqfrNJR4x2jO3h514ABFOdrIUIl7lRGf4esbGBpDgefJiSRXDPtfPON4WH3OZnbFUD2+pS5N7UBQOBcnn9s5quhhiA1pgnQwsStT67hcaPnEJA",'
+    '"iv":"aabbccddeeff001122334455",'
+    '"nonce":"0123456789abcdef0123456789abcdef",'
+    '"sig":"d3b06402dd0704f046a018f4d9feb72cf9b54e0d0fdfaa7b8be8f6cd2093793e",'
+    '"ts":1797300000000,"v":2}'
+)
+
+
 class TestCryptoAuth:
-    def test_sign_and_verify_envelope_with_key_cache_and_subms_latency(self) -> None:
+    def test_generate_master_key_fingerprint_and_pairing_payload(self) -> None:
+        key = generate_auth_key()
+        assert is_master_key_format(key) is True
+        assert key.startswith("dtk_")
+        assert len(key) == 68
+        assert is_master_key_format("482910") is False
+
+        fp = key_fingerprint(TEST_MASTER_KEY)
+        assert fp["last4"] == "cdef"
+        assert fp["sha256_prefix"] == "4884fdaa"
+        assert fp["masked"] == "••••cdef"
+        assert "Paired Key: ••••cdef" in fp["display"]
+
+        parsed_json = parse_pairing_payload(
+            json.dumps({"v": 2, "topic": "my-dune-topic", "key": TEST_MASTER_KEY.upper()})
+        )
+        assert parsed_json["v"] == 2
+        assert parsed_json["topic"] == "my-dune-topic"
+        assert parsed_json["key"] == TEST_MASTER_KEY
+
+        parsed_bare = parse_pairing_payload(TEST_MASTER_KEY.upper())
+        assert parsed_bare["topic"] is None
+        assert parsed_bare["key"] == TEST_MASTER_KEY
+
+        with pytest.raises(ValueError):
+            parse_pairing_payload('{"v":2,"topic":"abc","key":"123456"}')
+
+    def test_sign_and_verify_v2_encrypted_envelope_with_master_key_and_legacy_pin(self) -> None:
         clear_key_cache()
         now_ms = 1_797_300_000_000
         payload = {
@@ -44,27 +90,45 @@ class TestCryptoAuth:
             "tags": ["rotating_light", "ticket"],
         }
 
-        envelope_json = sign_envelope(payload, "482910", now_ms=now_ms)
+        envelope_json = sign_envelope(payload, TEST_MASTER_KEY, now_ms=now_ms)
         env = json.loads(envelope_json)
-        assert env["v"] == 1
-        assert env["alg"] == "HMAC-SHA256"
+        assert env["v"] == ENVELOPE_VERSION_V2
+        assert env["alg"] == ALG_AES_GCM_HMAC_SHA256
         assert env["ts"] == now_ms
         assert len(env["nonce"]) == 32
+        assert len(env["iv"]) == 24
         assert len(env["sig"]) == 64
+        assert "payload" not in env
+        assert "Dune" not in envelope_json
+        assert "Palazzo" not in envelope_json
+        assert "H15" not in envelope_json
+        assert "district.in" not in envelope_json
 
         cache = NonceReplayCache()
-        res = verify_envelope(envelope_json, "482910", replay_cache=cache, now_ms=now_ms + 5_000)
+        res = verify_envelope(envelope_json, TEST_MASTER_KEY, replay_cache=cache, now_ms=now_ms + 5_000)
         assert res.valid is True
+        assert res.version == 2
         assert res.payload == payload
 
-        # Cached key derivation returns identical 32-byte key and subsequent verify is fast (<5ms)
+        # Subkeys enc_key and mac_key must be independent 32-byte keys
+        enc_k, mac_k = derive_subkeys_v2(TEST_MASTER_KEY)
+        assert len(enc_k) == 32
+        assert len(mac_k) == 32
+        assert enc_k != mac_k
+
+        # Legacy short passphrase / PIN derivation also works cleanly with v2 AES-GCM
+        legacy_env = sign_envelope({"cmd": "STOP"}, "482910", now_ms=now_ms)
+        legacy_res = verify_envelope(legacy_env, "482910", now_ms=now_ms)
+        assert legacy_res.valid is True
+        assert legacy_res.payload == {"cmd": "STOP"}
+
         k1 = derive_key("482910")
         k2 = derive_key("482910")
         assert k1 == k2
         assert len(k1) == 32
 
         t0 = time.perf_counter()
-        _ = sign_envelope(payload, "482910", now_ms=now_ms)
+        _ = sign_envelope(payload, TEST_MASTER_KEY, now_ms=now_ms)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 20.0
 
@@ -74,67 +138,101 @@ class TestCryptoAuth:
         assert a == b
         assert a == '{"a":"https://www.district.in/checkout/1","b":2,"c":"ELITE ₹508"}'
 
-    def test_rejects_tampered_payload_wrong_pin_replay_and_expired_ts(self) -> None:
+    def test_rejects_tampered_ciphertext_iv_wrong_key_replay_and_expired_ts(self) -> None:
         now_ms = 1_797_300_000_000
-        env_json = sign_envelope({"cmd": "STOP", "source": "python-bot"}, "482910", now_ms=now_ms)
+        other_key = "dtk_" + ("ff" * 32)
+        env_json = sign_envelope({"cmd": "STOP", "source": "python-bot"}, TEST_MASTER_KEY, now_ms=now_ms)
 
-        tampered = json.loads(env_json)
-        tampered["payload"]["cmd"] = "RESUME"
-        tampered_res = verify_envelope(tampered, "482910", now_ms=now_ms)
+        tampered_ct = json.loads(env_json)
+        ct_chars = list(tampered_ct["ct"])
+        ct_chars[4] = "A" if ct_chars[4] != "A" else "B"
+        tampered_ct["ct"] = "".join(ct_chars)
+        tampered_res = verify_envelope(tampered_ct, TEST_MASTER_KEY, now_ms=now_ms)
         assert tampered_res.valid is False
         assert "signature" in tampered_res.reason.lower()
 
-        wrong_pin = verify_envelope(env_json, "999999", now_ms=now_ms)
-        assert wrong_pin.valid is False
-        assert "signature" in wrong_pin.reason.lower()
+        tampered_iv = json.loads(env_json)
+        tampered_iv["iv"] = "00" * 12
+        assert verify_envelope(tampered_iv, TEST_MASTER_KEY, now_ms=now_ms).valid is False
+
+        wrong_key = verify_envelope(env_json, other_key, now_ms=now_ms)
+        assert wrong_key.valid is False
+        assert "signature" in wrong_key.reason.lower()
 
         cache = NonceReplayCache(max_size=2)
-        assert verify_envelope(env_json, "482910", replay_cache=cache, now_ms=now_ms).valid is True
-        replay = verify_envelope(env_json, "482910", replay_cache=cache, now_ms=now_ms + 1000)
+        assert verify_envelope(env_json, TEST_MASTER_KEY, replay_cache=cache, now_ms=now_ms).valid is True
+        replay = verify_envelope(env_json, TEST_MASTER_KEY, replay_cache=cache, now_ms=now_ms + 1000)
         assert replay.valid is False
         assert "replay" in replay.reason.lower()
 
         # Bounded FIFO eviction
-        env2 = sign_envelope({"cmd": "PAUSE"}, "482910", now_ms=now_ms)
-        env3 = sign_envelope({"cmd": "STATUS"}, "482910", now_ms=now_ms)
-        assert verify_envelope(env2, "482910", replay_cache=cache, now_ms=now_ms).valid is True
-        assert verify_envelope(env3, "482910", replay_cache=cache, now_ms=now_ms).valid is True
+        env2 = sign_envelope({"cmd": "PAUSE"}, TEST_MASTER_KEY, now_ms=now_ms)
+        env3 = sign_envelope({"cmd": "STATUS"}, TEST_MASTER_KEY, now_ms=now_ms)
+        assert verify_envelope(env2, TEST_MASTER_KEY, replay_cache=cache, now_ms=now_ms).valid is True
+        assert verify_envelope(env3, TEST_MASTER_KEY, replay_cache=cache, now_ms=now_ms).valid is True
         assert len(cache) == 2
         assert cache.contains(json.loads(env_json)["nonce"]) is False
 
         # Clock skew window +/- 180,000 ms
-        assert verify_envelope(env_json, "482910", now_ms=now_ms + 180_001).valid is False
-        assert verify_envelope(env_json, "482910", now_ms=now_ms - 180_001).valid is False
+        assert verify_envelope(env_json, TEST_MASTER_KEY, now_ms=now_ms + 180_001).valid is False
+        assert verify_envelope(env_json, TEST_MASTER_KEY, now_ms=now_ms - 180_001).valid is False
 
     def test_pqc_registry_and_unsupported_alg_dispatch(self) -> None:
-        assert SUPPORTED_ALGORITHMS == (ALG_HMAC_SHA256,)
-        assert set(REGISTERED_ALGORITHMS) == {ALG_HMAC_SHA256, ALG_ML_DSA_65, ALG_ML_KEM_768_AES_GCM}
+        assert SUPPORTED_ALGORITHMS == (ALG_AES_GCM_HMAC_SHA256, ALG_HMAC_SHA256)
+        assert set(REGISTERED_ALGORITHMS) == {
+            ALG_AES_GCM_HMAC_SHA256,
+            ALG_HMAC_SHA256,
+            ALG_ML_DSA_65,
+            ALG_ML_KEM_768_AES_GCM,
+        }
 
         with pytest.raises(NotImplementedError, match="PQC provider not yet enabled"):
-            sign_envelope({"msg": "hi"}, "482910", alg=ALG_ML_DSA_65)
+            sign_envelope({"msg": "hi"}, TEST_MASTER_KEY, alg=ALG_ML_DSA_65)
 
         with pytest.raises(NotImplementedError, match="PQC provider not yet enabled"):
-            get_provider(ALG_ML_KEM_768_AES_GCM).verify(b"abc", "00" * 32, "482910")
+            get_provider(ALG_ML_KEM_768_AES_GCM).verify(b"abc", "00" * 32, TEST_MASTER_KEY)
 
         pqc_env = {
-            "v": 1,
+            "v": 2,
             "alg": ALG_ML_DSA_65,
             "ts": 1_797_300_000_000,
             "nonce": "0123456789abcdef0123456789abcdef",
-            "payload": {"msg": "hi"},
+            "iv": "aabbccddeeff001122334455",
+            "ct": "AAAA",
             "sig": "a" * 64,
         }
-        pqc_res = verify_envelope(pqc_env, "482910", now_ms=1_797_300_000_000)
+        pqc_res = verify_envelope(pqc_env, TEST_MASTER_KEY, now_ms=1_797_300_000_000)
         assert pqc_res.valid is False
         assert "PQC provider not yet enabled" in pqc_res.reason
 
         bad_env = dict(pqc_env, alg="RSA-2048")
-        bad_res = verify_envelope(bad_env, "482910", now_ms=1_797_300_000_000)
+        bad_res = verify_envelope(bad_env, TEST_MASTER_KEY, now_ms=1_797_300_000_000)
         assert bad_res.valid is False
         assert "Unsupported algorithm" in bad_res.reason
 
-    def test_cross_platform_golden_vector_matches_js_and_kotlin(self) -> None:
-        golden_env = (
+    def test_cross_platform_golden_v2_and_legacy_v1_vectors_match_js_and_kotlin(self) -> None:
+        payload = {
+            "title": "SEAT LOCKED",
+            "message": "PVR Palazzo ₹508",
+            "click": "https://www.district.in/checkout/abc",
+            "priority": 5,
+            "tags": ["rotating_light", "ticket"],
+        }
+        signed_v2 = sign_envelope(
+            payload,
+            TEST_MASTER_KEY,
+            now_ms=1_797_300_000_000,
+            nonce="0123456789abcdef0123456789abcdef",
+            iv="aabbccddeeff001122334455",
+        )
+        assert signed_v2 == GOLDEN_V2_ENV
+        verified_v2 = verify_envelope(GOLDEN_V2_ENV, TEST_MASTER_KEY, now_ms=1_797_300_000_000)
+        assert verified_v2.valid is True
+        assert verified_v2.version == 2
+        assert verified_v2.payload == payload
+
+        # Legacy v1 HMAC-SHA256 verification backward compatibility
+        golden_v1 = (
             '{"alg":"HMAC-SHA256","nonce":"0123456789abcdef0123456789abcdef",'
             '"payload":{"click":"https://www.district.in/checkout/abc",'
             '"message":"PVR Palazzo ₹508","priority":5,'
@@ -142,40 +240,37 @@ class TestCryptoAuth:
             '"sig":"047d02f3292acfe7f35ede429ed908c36d70dbb951bedc73169dacc081e22cd2",'
             '"ts":1797300000000,"v":1}'
         )
-        signed = sign_envelope(
-            {
-                "title": "SEAT LOCKED",
-                "message": "PVR Palazzo ₹508",
-                "click": "https://www.district.in/checkout/abc",
-                "priority": 5,
-                "tags": ["rotating_light", "ticket"],
-            },
+        signed_v1 = sign_envelope(
+            payload,
             "482910",
+            version=ENVELOPE_VERSION_V1,
             now_ms=1_797_300_000_000,
             nonce="0123456789abcdef0123456789abcdef",
         )
-        assert signed == golden_env
-        assert verify_envelope(golden_env, "482910", now_ms=1_797_300_000_000).valid is True
+        assert signed_v1 == golden_v1
+        verified_v1 = verify_envelope(golden_v1, "482910", now_ms=1_797_300_000_000)
+        assert verified_v1.valid is True
+        assert verified_v1.version == 1
 
 
 class TestSignedNotifierPayloads:
-    def test_notifier_signs_all_alert_types_when_remote_pin_is_set(
+    def test_notifier_encrypts_all_alert_types_and_hides_metadata_from_ntfy_headers(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        custom = tmp_path / "signed.json"
+        custom = tmp_path / "encrypted.json"
         custom.write_text(
             json.dumps(
                 {
                     "mode": "demo",
                     "target": {"movie_names": ["Dune: Part Three"]},
-                    "notifications": {"ntfy_topic": "signed-topic"},
+                    "notifications": {"ntfy_topic": "encrypted-topic"},
                 }
             ),
             encoding="utf-8",
         )
-        monkeypatch.setenv("DISTRICT_REMOTE_PIN", "482910")
+        monkeypatch.setenv("DISTRICT_AUTH_KEY", TEST_MASTER_KEY)
         cfg = load_config(custom)
-        assert cfg.notifications.remote_pin == "482910"
+        assert cfg.notifications.effective_auth_key == TEST_MASTER_KEY
 
         ncfg: NotificationConfig = cfg.notifications
         builders = [
@@ -210,8 +305,19 @@ class TestSignedNotifierPayloads:
 
         for p in builders:
             assert p.headers["Content-Type"] == "text/plain; charset=utf-8"
-            assert "482910" not in p.body
-            verified = verify_envelope(p.body, "482910")
+            assert p.headers["Title"] == "Encrypted Ticket Alert"
+            assert p.headers["Tags"] == "lock"
+            assert "Click" not in p.headers
+            # Zero plaintext movie/theatre/seat/key leakage on ntfy.sh wire
+            wire_dump = json.dumps(p.headers) + "\n" + p.body
+            for secret_or_plain in (TEST_MASTER_KEY, "Dune", "Palazzo", "H15", "district.in", "Turnstile"):
+                assert secret_or_plain not in wire_dump
+
+            env_obj = json.loads(p.body)
+            assert env_obj["v"] == 2
+            assert env_obj["alg"] == ALG_AES_GCM_HMAC_SHA256
+
+            verified = verify_envelope(p.body, TEST_MASTER_KEY)
             assert verified.valid is True
             assert verified.payload is not None
             assert verified.payload["source"] == "python-bot"

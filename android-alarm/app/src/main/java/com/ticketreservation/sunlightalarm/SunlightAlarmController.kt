@@ -129,7 +129,7 @@ class SunlightAlarmController(
                 }
             }
         } else {
-            Toast.makeText(appContext, "Remote PIN not set — dismissed alarm", Toast.LENGTH_SHORT).show()
+            Toast.makeText(appContext, "Phone key not paired — dismissed alarm", Toast.LENGTH_SHORT).show()
         }
 
         dismiss()

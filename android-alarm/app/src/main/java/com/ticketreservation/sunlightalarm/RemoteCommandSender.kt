@@ -20,7 +20,7 @@ data class RemoteCommandResult(
 )
 
 /**
- * Pure-Kotlin/Java helper for sending PIN-authenticated remote bot control
+ * Pure-Kotlin/Java helper for sending E2E encrypted & authenticated remote bot control
  * commands (STOP, PAUSE, RESUME, STATUS) to `<topic>-cmd` on ntfy.sh.
  */
 object RemoteCommandSender {
@@ -43,21 +43,22 @@ object RemoteCommandSender {
         cmd: String,
         pin: String,
         nowMs: Long = System.currentTimeMillis(),
-        nonce: String? = null
+        nonce: String? = null,
+        iv: String? = null
     ): String {
         val normalizedCmd = normalizeCommand(cmd)
-        val cleanPin = pin.trim()
-        require(cleanPin.isNotEmpty()) { "Remote PIN cannot be blank." }
+        val cleanKey = CryptoAuth.normalizeAuthKey(pin)
+        require(cleanKey.isNotEmpty()) { "Auth key cannot be blank." }
 
         val innerPayload = JSONObject()
         innerPayload.put("cmd", normalizedCmd)
-        innerPayload.put("pin_hash", CryptoAuth.sha256Hex(cleanPin))
         innerPayload.put("source", "android")
         return CryptoAuth.signEnvelope(
             payload = innerPayload,
-            secret = cleanPin,
+            secret = cleanKey,
             nowMs = nowMs,
-            nonce = nonce
+            nonce = nonce,
+            iv = iv
         )
     }
 
@@ -91,7 +92,7 @@ object RemoteCommandSender {
         val payload = try {
             buildCommandPayload(normalizedCmd, pin)
         } catch (e: IllegalArgumentException) {
-            return RemoteCommandResult(false, 0, normalizedCmd, commandTopic.trim(), e.message ?: "Enter Remote PIN first")
+            return RemoteCommandResult(false, 0, normalizedCmd, commandTopic.trim(), e.message ?: "Pair phone key first")
         }
 
         val cleanTopic = commandTopic.trim().trimStart('/')
@@ -109,7 +110,8 @@ object RemoteCommandSender {
                 readTimeout = timeoutMs
                 doOutput = true
                 setRequestProperty("Content-Type", "text/plain; charset=utf-8")
-                setRequestProperty("Title", "Remote $normalizedCmd")
+                setRequestProperty("Title", "Encrypted Remote Command")
+                setRequestProperty("Tags", "lock")
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->

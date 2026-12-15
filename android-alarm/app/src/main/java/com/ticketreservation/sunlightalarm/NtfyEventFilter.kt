@@ -60,7 +60,7 @@ object NtfyEventFilter {
     }
 
     private fun isSignedEnvelopeShape(obj: JSONObject): Boolean {
-        return obj.has("v") && obj.has("alg") && obj.has("payload") && obj.has("sig")
+        return obj.has("v") && obj.has("alg") && obj.has("sig") && (obj.has("ct") || obj.has("payload"))
     }
 
     fun parseAndFilter(
@@ -139,6 +139,9 @@ object NtfyEventFilter {
             if (payloadObj.has("cmd")) {
                 return null
             }
+            if (payloadObj.optNonNullString("type").equals("REMOTE_STATUS", ignoreCase = true)) {
+                return null
+            }
 
             tagsList = parseTags(payloadObj.opt("tags")).ifEmpty { outerTagsList }
             if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
@@ -155,8 +158,13 @@ object NtfyEventFilter {
                 .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
             authenticated = true
         } else {
-            val signedPayloadObj = if (innerJsonObj != null && isSignedEnvelopeShape(innerJsonObj)) {
-                innerJsonObj.optJSONObject("payload")
+            val isEnvelope = innerJsonObj != null && isSignedEnvelopeShape(innerJsonObj)
+            if (isEnvelope && !innerJsonObj!!.has("payload")) {
+                // v2 encrypted envelope cannot be displayed without verifying & decrypting
+                return null
+            }
+            val signedPayloadObj = if (isEnvelope) {
+                innerJsonObj!!.optJSONObject("payload")
             } else {
                 null
             }
