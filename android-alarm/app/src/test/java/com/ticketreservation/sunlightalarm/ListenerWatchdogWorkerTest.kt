@@ -12,8 +12,14 @@ class ListenerWatchdogWorkerTest {
         assertEquals("ntfy_listener_watchdog_periodic", ListenerWatchdogPolicy.PERIODIC_WORK_NAME)
         assertEquals("ntfy_listener_watchdog_immediate", ListenerWatchdogPolicy.IMMEDIATE_WORK_NAME)
         assertEquals(15L, ListenerWatchdogPolicy.PERIODIC_INTERVAL_MINUTES)
+        assertEquals(900_000L, ListenerWatchdogPolicy.WATCHDOG_ALARM_INTERVAL_MS)
         assertEquals(30L, ListenerWatchdogPolicy.BACKOFF_DELAY_SECONDS)
         assertEquals(2_000L, ListenerWatchdogPolicy.TASK_REMOVED_ALARM_DELAY_MS)
+        assertEquals(60_000L, ListenerWatchdogPolicy.FGS_BLOCKED_RETRY_DELAY_MS)
+        assertEquals(120_000L, ListenerWatchdogPolicy.STALE_STREAM_TIMEOUT_MS)
+        assertEquals(45_000L, ListenerWatchdogPolicy.STALE_CONNECT_TIMEOUT_MS)
+        assertEquals(60_000L, ListenerWatchdogPolicy.IN_PROCESS_HEARTBEAT_INTERVAL_MS)
+        assertEquals(10_000L, ListenerWatchdogPolicy.WAKE_LOCK_HANDOFF_TIMEOUT_MS)
         assertTrue(ListenerWatchdogPolicy.MAX_RETRY_ATTEMPTS >= 1)
     }
 
@@ -222,6 +228,338 @@ class ListenerWatchdogWorkerTest {
                 hasInternet = true,
                 isValidated = true,
                 hasActiveReader = true
+            )
+        )
+        assertTrue(
+            ListenerWatchdogPolicy.shouldWakeOnCapabilitiesChanged(
+                wasValidated = false,
+                hasInternet = true,
+                isValidated = true,
+                hasActiveReader = true,
+                streamStale = true
+            )
+        )
+    }
+
+    @Test
+    fun isStreamStale_detectsDeadSocketOnlyWhenOnlineActiveAndPastThreshold() {
+        val t0 = 1_000_000L
+        assertFalse(
+            ListenerWatchdogPolicy.isStreamStale(
+                hasUsableNetwork = false,
+                hasActiveReader = true,
+                lastStreamActivityElapsedMs = t0,
+                nowElapsedMs = t0 + 300_000L
+            )
+        )
+        assertFalse(
+            ListenerWatchdogPolicy.isStreamStale(
+                hasUsableNetwork = true,
+                hasActiveReader = false,
+                lastStreamActivityElapsedMs = t0,
+                nowElapsedMs = t0 + 300_000L
+            )
+        )
+        assertFalse(
+            ListenerWatchdogPolicy.isStreamStale(
+                hasUsableNetwork = true,
+                hasActiveReader = true,
+                lastStreamActivityElapsedMs = 0L,
+                nowElapsedMs = t0 + 300_000L
+            )
+        )
+        assertFalse(
+            ListenerWatchdogPolicy.isStreamStale(
+                hasUsableNetwork = true,
+                hasActiveReader = true,
+                lastStreamActivityElapsedMs = t0,
+                nowElapsedMs = t0 + 119_999L
+            )
+        )
+        assertTrue(
+            ListenerWatchdogPolicy.isStreamStale(
+                hasUsableNetwork = true,
+                hasActiveReader = true,
+                lastStreamActivityElapsedMs = t0,
+                nowElapsedMs = t0 + 120_000L
+            )
+        )
+    }
+
+    @Test
+    fun evaluateWakeAction_handlesDeadWorkerBackoffStaleSocketAndEscalation() {
+        val base = 500_000L
+
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.RESTART_LOOP,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = false,
+                hasActiveConnection = false,
+                hasActiveReader = false,
+                activeConnectionNetworkHandle = null,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 5_000L
+            )
+        )
+
+        // Offline with lingering socket closes socket cleanly; offline without socket stays idle
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.INTERRUPT_AND_RECONNECT,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = false,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = true,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = null,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 5_000L
+            )
+        )
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.NONE,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = false,
+                workerAlive = true,
+                hasActiveConnection = false,
+                hasActiveReader = false,
+                activeConnectionNetworkHandle = null,
+                currentNetworkHandle = null,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 300_000L
+            )
+        )
+
+        // Online while sleeping in backoff wait -> wake backoff immediately
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.WAKE_BACKOFF,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = false,
+                hasActiveReader = false,
+                activeConnectionNetworkHandle = null,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 10_000L
+            )
+        )
+
+        // Online mid-connect: fresh connect waits, hung >= 45s restarts loop
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.NONE,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = false,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = base,
+                nowElapsedMs = base + 10_000L
+            )
+        )
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.RESTART_LOOP,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = false,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = base,
+                nowElapsedMs = base + 45_000L
+            )
+        )
+
+        // Online streaming on same network: healthy (< 120s) stays NONE; stale (>= 120s) interrupts!
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.NONE,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = true,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 45_000L
+            )
+        )
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.INTERRUPT_AND_RECONNECT,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = true,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 120_000L
+            )
+        )
+
+        // Escalate to full loop restart if force-disconnect failed to unblock within 20s
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.RESTART_LOOP,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = true,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 150_000L,
+                lastForceDisconnectElapsedMs = base + 125_000L
+            )
+        )
+
+        // If stream did recover after prior force-disconnect and later went stale again, interrupt first
+        assertEquals(
+            ListenerWatchdogPolicy.WakeAction.INTERRUPT_AND_RECONNECT,
+            ListenerWatchdogPolicy.evaluateWakeAction(
+                hasUsableNetwork = true,
+                workerAlive = true,
+                hasActiveConnection = true,
+                hasActiveReader = true,
+                activeConnectionNetworkHandle = 10L,
+                currentNetworkHandle = 10L,
+                lastStreamActivityElapsedMs = base + 200_000L,
+                connectAttemptStartedElapsedMs = 0L,
+                nowElapsedMs = base + 330_000L,
+                lastForceDisconnectElapsedMs = base + 125_000L
+            )
+        )
+    }
+
+    @Test
+    fun shouldScheduleWatchdogAlarm_handlesDisabledRestartedAndValidSchedules() {
+        val now = 1_000_000L
+        assertFalse(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = false,
+                existingPendingIntentPresent = false,
+                nextScheduledElapsedMs = 0L,
+                nowElapsedMs = now
+            )
+        )
+        assertTrue(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = false,
+                nextScheduledElapsedMs = now + 600_000L,
+                nowElapsedMs = now
+            )
+        )
+        // After process death, PendingIntent may exist in AMS while in-memory nextScheduledElapsedMs is 0 -> reschedule!
+        assertTrue(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = true,
+                nextScheduledElapsedMs = 0L,
+                nowElapsedMs = now
+            )
+        )
+        // Expired -> reschedule
+        assertTrue(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = true,
+                nextScheduledElapsedMs = now,
+                nowElapsedMs = now
+            )
+        )
+        // Already armed within interval -> keep existing deadline
+        assertFalse(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = true,
+                nextScheduledElapsedMs = now + 600_000L,
+                nowElapsedMs = now
+            )
+        )
+        // Far-future anomaly -> reschedule
+        assertTrue(
+            ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = true,
+                nextScheduledElapsedMs = now + 2_000_000L,
+                nowElapsedMs = now
+            )
+        )
+    }
+
+    @Test
+    fun keepaliveAgeAndHealthSummary_formatsDiagnosticStringsClearly() {
+        assertEquals("never", ListenerWatchdogPolicy.formatKeepaliveAge(null))
+        assertEquals("never", ListenerWatchdogPolicy.formatKeepaliveAge(-50L))
+        assertEquals("0s ago", ListenerWatchdogPolicy.formatKeepaliveAge(0L))
+        assertEquals("44s ago", ListenerWatchdogPolicy.formatKeepaliveAge(44_999L))
+        assertEquals("2m 5s ago", ListenerWatchdogPolicy.formatKeepaliveAge(125_000L))
+        assertEquals("2h 2m ago", ListenerWatchdogPolicy.formatKeepaliveAge(7_320_000L))
+
+        assertEquals(
+            "Service alive: Yes (SSE active) • Last keepalive: 12s ago",
+            ListenerWatchdogPolicy.formatHealthSummary(
+                serviceAlive = true,
+                streamConnected = true,
+                streamStale = false,
+                keepaliveAgeMs = 12_000L,
+                listenerEnabled = true
+            )
+        )
+        assertEquals(
+            "Service alive: Yes (stale — refreshing) • Last keepalive: 2m 15s ago",
+            ListenerWatchdogPolicy.formatHealthSummary(
+                serviceAlive = true,
+                streamConnected = true,
+                streamStale = true,
+                keepaliveAgeMs = 135_000L,
+                listenerEnabled = true
+            )
+        )
+        assertEquals(
+            "Service alive: Yes (reconnecting) • Last keepalive: 35s ago",
+            ListenerWatchdogPolicy.formatHealthSummary(
+                serviceAlive = true,
+                streamConnected = false,
+                streamStale = false,
+                keepaliveAgeMs = 35_000L,
+                listenerEnabled = true
+            )
+        )
+        assertEquals(
+            "Service alive: No (recovering) • Last keepalive: 15m 2s ago",
+            ListenerWatchdogPolicy.formatHealthSummary(
+                serviceAlive = false,
+                streamConnected = false,
+                streamStale = false,
+                keepaliveAgeMs = 902_000L,
+                listenerEnabled = true
+            )
+        )
+        assertEquals(
+            "Service alive: No • Last keepalive: never",
+            ListenerWatchdogPolicy.formatHealthSummary(
+                serviceAlive = false,
+                streamConnected = false,
+                streamStale = false,
+                keepaliveAgeMs = null,
+                listenerEnabled = false
             )
         )
     }

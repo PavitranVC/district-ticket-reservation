@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
@@ -31,6 +32,10 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -45,6 +50,7 @@ class NtfyListenerService : Service() {
         private const val MAX_BACKOFF_MS = 60_000L
         private const val OFFLINE_WAIT_MS = 60_000L
         private const val HEALTHY_CONNECTION_MS = 30_000L
+        private const val KEEPALIVE_PERSIST_INTERVAL_MS = 60_000L
 
         const val ACTION_START = "com.ticketreservation.sunlightalarm.START"
         const val ACTION_STOP = "com.ticketreservation.sunlightalarm.STOP"
@@ -56,6 +62,13 @@ class NtfyListenerService : Service() {
         const val NOTIFICATION_ID_ALARM = 2002
 
         private val serviceRunning = AtomicBoolean(false)
+        private val streamConnected = AtomicBoolean(false)
+        private val lastStreamActivityElapsedMs = AtomicLong(0L)
+        private val lastKeepaliveElapsedMs = AtomicLong(0L)
+        private val lastPersistedKeepaliveEpochMs = AtomicLong(0L)
+        private val connectAttemptStartedElapsedMs = AtomicLong(0L)
+        private val lastForceDisconnectElapsedMs = AtomicLong(0L)
+        private val handoffWakeLock = TimedWakeLock("SunlightAlarm:WatchdogHandoff")
 
         @Volatile
         private var activeInstance: NtfyListenerService? = null
@@ -63,8 +76,40 @@ class NtfyListenerService : Service() {
         fun isRunning(): Boolean =
             serviceRunning.get() && (activeInstance?.isWorkerHealthy() ?: false)
 
+        fun isStreamConnected(): Boolean = isRunning() && streamConnected.get()
+
+        fun isStreamStaleNow(): Boolean = activeInstance?.isCurrentStreamStale() ?: false
+
+        fun getLastKeepaliveAgeMs(context: Context): Long? {
+            val inMemoryElapsed = lastKeepaliveElapsedMs.get()
+            if (inMemoryElapsed > 0L) {
+                return (SystemClock.elapsedRealtime() - inMemoryElapsed).coerceAtLeast(0L)
+            }
+            val persistedEpoch = AlarmPreferences.getLastKeepaliveEpochMs(context.applicationContext)
+            if (persistedEpoch > 0L) {
+                return (System.currentTimeMillis() - persistedEpoch).coerceAtLeast(0L)
+            }
+            return null
+        }
+
+        fun acquireHandoffWakeLock(
+            context: Context,
+            timeoutMs: Long = ListenerWatchdogPolicy.WAKE_LOCK_HANDOFF_TIMEOUT_MS
+        ) {
+            handoffWakeLock.acquire(context, timeoutMs)
+        }
+
+        fun releaseHandoffWakeLock() {
+            handoffWakeLock.release()
+        }
+
         fun wakeIfRunning() {
-            activeInstance?.wakeOrRefreshNetwork()
+            val instance = activeInstance
+            if (instance == null) {
+                handoffWakeLock.release()
+                return
+            }
+            instance.wakeOrRefreshNetwork()
         }
 
         fun isIgnoringBatteryOptimizations(context: Context): Boolean {
@@ -98,6 +143,7 @@ class NtfyListenerService : Service() {
                     appContext.startService(intent)
                 }
                 ListenerRestartReceiver.cancelBackupRestart(appContext)
+                ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
                 ListenerWatchdogPolicy.ServiceStartOutcome.STARTED
             } catch (e: Exception) {
                 val isFgsBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -111,6 +157,9 @@ class NtfyListenerService : Service() {
                 if (disableOnFailure) {
                     AlarmPreferences.setListenerEnabled(appContext, false)
                     ListenerWatchdogWorker.cancel(appContext)
+                } else {
+                    ListenerWatchdogWorker.ensureScheduled(appContext)
+                    ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
                 }
                 val errorDetail = if (disableOnFailure) {
                     "Could not start listener service: ${e.message ?: e.javaClass.simpleName}"
@@ -136,7 +185,8 @@ class NtfyListenerService : Service() {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, false)
             ListenerWatchdogWorker.cancel(appContext)
-            if (!isRunning()) {
+            handoffWakeLock.release()
+            if (!serviceRunning.get() && activeInstance == null) {
                 AlarmPreferences.setStatus(appContext, "STOPPED", "Listener stopped by user.")
                 appContext.sendBroadcast(
                     Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
@@ -150,10 +200,45 @@ class NtfyListenerService : Service() {
                 appContext.startService(intent)
             } catch (e: Exception) {
                 Log.w(TAG, "Service not running or failed to deliver STOP intent cleanly", e)
+                serviceRunning.set(false)
+                streamConnected.set(false)
                 AlarmPreferences.setStatus(appContext, "STOPPED", "Listener stopped.")
                 appContext.sendBroadcast(
                     Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
                 )
+            }
+        }
+    }
+
+    private class TimedWakeLock(private val lockTag: String) {
+        private val lock = Any()
+        private var wakeLock: PowerManager.WakeLock? = null
+
+        fun acquire(context: Context, timeoutMs: Long = ListenerWatchdogPolicy.WAKE_LOCK_HANDOFF_TIMEOUT_MS) {
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            synchronized(lock) {
+                try {
+                    val wl = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, lockTag).apply {
+                        setReferenceCounted(false)
+                        wakeLock = this
+                    }
+                    wl.acquire(timeoutMs)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to acquire $lockTag wake lock", e)
+                }
+            }
+        }
+
+        fun release() {
+            synchronized(lock) {
+                val wl = wakeLock ?: return
+                try {
+                    if (wl.isHeld) {
+                        wl.release()
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Ignoring $lockTag wake lock release error: ${e.message}")
+                }
             }
         }
     }
@@ -171,8 +256,19 @@ class NtfyListenerService : Service() {
     private val cursorTracker = SseCursorTracker()
     private val reconnectLock = Object()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val closeExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "NtfyStreamCloser").apply { isDaemon = true }
+    private val ioWakeLock = TimedWakeLock("SunlightAlarm:SseConnect")
+    private val eventWakeLock = TimedWakeLock("SunlightAlarm:SseEvent")
+    private val closeExecutor: ExecutorService = ThreadPoolExecutor(
+        0,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(16),
+        { r -> Thread(r, "NtfyStreamCloser").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy()
+    )
+    private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "NtfyHeartbeat").apply { isDaemon = true }
     }
 
     private var workerThread: Thread? = null
@@ -220,6 +316,16 @@ class NtfyListenerService : Service() {
         }
         nonceReplayCache.seed(AlarmPreferences.getSeenNonces(this))
         registerDefaultNetworkCallback()
+        try {
+            heartbeatExecutor.scheduleWithFixedDelay(
+                { runInProcessHeartbeat() },
+                ListenerWatchdogPolicy.IN_PROCESS_HEARTBEAT_INTERVAL_MS,
+                ListenerWatchdogPolicy.IN_PROCESS_HEARTBEAT_INTERVAL_MS,
+                TimeUnit.MILLISECONDS
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to schedule in-process heartbeat", e)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -249,11 +355,13 @@ class NtfyListenerService : Service() {
             serviceRunning.set(true)
             ListenerWatchdogWorker.ensureScheduled(this)
             ListenerRestartReceiver.cancelBackupRestart(this)
+            ListenerRestartReceiver.ensureWatchdogAlarm(this)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to promote NtfyListenerService to foreground", e)
             startForegroundFailed = true
             serviceRunning.set(false)
             stopStreamWorker()
+            handoffWakeLock.release()
             val batteryUnrestricted = isIgnoringBatteryOptimizations(this)
             publishStatus(
                 "START ERROR",
@@ -264,6 +372,11 @@ class NtfyListenerService : Service() {
             )
             if (AlarmPreferences.isListenerEnabled(this)) {
                 ListenerWatchdogWorker.ensureScheduled(this)
+                ListenerWatchdogWorker.scheduleImmediateReconnect(
+                    this,
+                    initialDelayMs = ListenerWatchdogPolicy.FGS_BLOCKED_RETRY_DELAY_MS
+                )
+                ListenerRestartReceiver.ensureWatchdogAlarm(this)
             }
             stopSelf()
             return START_NOT_STICKY
@@ -281,6 +394,7 @@ class NtfyListenerService : Service() {
             Log.i(TAG, "Task removed from Recents while listener enabled; scheduling watchdog and backup restart")
             ListenerWatchdogWorker.ensureScheduled(this)
             ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+            ListenerRestartReceiver.ensureWatchdogAlarm(this)
             ListenerRestartReceiver.scheduleBackupRestart(this)
         }
     }
@@ -300,6 +414,8 @@ class NtfyListenerService : Service() {
         if (AlarmPreferences.isListenerEnabled(this)) {
             ListenerWatchdogWorker.ensureScheduled(this)
             ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+            ListenerRestartReceiver.ensureWatchdogAlarm(this)
+            ListenerRestartReceiver.scheduleBackupRestart(this)
         }
     }
 
@@ -309,17 +425,28 @@ class NtfyListenerService : Service() {
             startForegroundFailed = startForegroundFailed
         )
         serviceRunning.set(false)
+        streamConnected.set(false)
+        lastStreamActivityElapsedMs.set(0L)
+        lastKeepaliveElapsedMs.set(0L)
+        connectAttemptStartedElapsedMs.set(0L)
+        lastForceDisconnectElapsedMs.set(0L)
         if (activeInstance === this) {
             activeInstance = null
         }
         unregisterDefaultNetworkCallback()
         stopStreamWorker()
+        ioWakeLock.release()
+        eventWakeLock.release()
+        handoffWakeLock.release()
         SunlightAlarmCoordinator.releaseWakeLock()
+        heartbeatExecutor.shutdownNow()
         closeExecutor.shutdown()
         if (shouldScheduleReconnect) {
-            Log.w(TAG, "NtfyListenerService destroyed while listener enabled; scheduling WorkManager reconnect")
+            Log.w(TAG, "NtfyListenerService destroyed while listener enabled; scheduling WorkManager and AlarmManager reconnect")
             ListenerWatchdogWorker.ensureScheduled(this)
             ListenerWatchdogWorker.scheduleImmediateReconnect(this)
+            ListenerRestartReceiver.ensureWatchdogAlarm(this)
+            ListenerRestartReceiver.scheduleBackupRestart(this)
         }
         super.onDestroy()
     }
@@ -328,9 +455,19 @@ class NtfyListenerService : Service() {
 
     private fun isWorkerHealthy(): Boolean = running.get() && (workerThread?.isAlive == true)
 
+    private fun isCurrentStreamStale(): Boolean = ListenerWatchdogPolicy.isStreamStale(
+        hasUsableNetwork = hasUsableNetwork(),
+        hasActiveReader = activeReader != null,
+        lastStreamActivityElapsedMs = lastStreamActivityElapsedMs.get(),
+        nowElapsedMs = SystemClock.elapsedRealtime()
+    )
+
     private fun stopEverything(preserveStatus: Boolean, disableListener: Boolean = !preserveStatus) {
         serviceRunning.set(false)
         stopStreamWorker()
+        ioWakeLock.release()
+        eventWakeLock.release()
+        handoffWakeLock.release()
         SunlightAlarmCoordinator.releaseWakeLock()
         if (disableListener) {
             AlarmPreferences.setListenerEnabled(this, false)
@@ -345,6 +482,9 @@ class NtfyListenerService : Service() {
 
     private fun stopStreamWorker() {
         running.set(false)
+        streamConnected.set(false)
+        connectAttemptStartedElapsedMs.set(0L)
+        lastForceDisconnectElapsedMs.set(0L)
         streamGeneration.incrementAndGet()
         synchronized(reconnectLock) {
             reconnectLock.notifyAll()
@@ -388,10 +528,11 @@ class NtfyListenerService : Service() {
                         hasActiveConnection = hasActiveConn,
                         activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
                         availableNetworkHandle = network.networkHandle
-                    )
+                    ) || isCurrentStreamStale()
                     wakeReconnect()
                     if (shouldInterrupt) {
-                        Log.i(TAG, "Default network available/switched; closing stale SSE socket to reconnect")
+                        Log.i(TAG, "Default network available/switched or stream stale; closing SSE socket to reconnect")
+                        ioWakeLock.acquire(this@NtfyListenerService)
                         interruptActiveConnection()
                     }
                 }
@@ -400,16 +541,18 @@ class NtfyListenerService : Service() {
                     if (!running.get()) return
                     val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    val streamStale = isCurrentStreamStale()
                     val shouldWake = ListenerWatchdogPolicy.shouldWakeOnCapabilitiesChanged(
                         wasValidated = lastDefaultNetworkValidated,
                         hasInternet = hasInternet,
                         isValidated = isValidated,
-                        hasActiveReader = activeReader != null
+                        hasActiveReader = activeReader != null,
+                        streamStale = streamStale
                     )
                     lastDefaultNetworkValidated = hasInternet && isValidated
                     if (shouldWake) {
-                        Log.i(TAG, "Default network became validated; waking SSE reconnect")
-                        wakeReconnect()
+                        Log.i(TAG, "Default network became validated (stale=$streamStale); refreshing SSE connection")
+                        wakeOrRefreshNetwork()
                     }
                 }
 
@@ -454,6 +597,14 @@ class NtfyListenerService : Service() {
         }
     }
 
+    private fun currentActiveNetworkHandle(): Long? {
+        val cm = connectivityManager
+            ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
+                connectivityManager = it
+            }
+        return cm?.activeNetwork?.networkHandle
+    }
+
     private fun wakeReconnect() {
         synchronized(reconnectLock) {
             reconnectWakeRequested = true
@@ -461,18 +612,53 @@ class NtfyListenerService : Service() {
         }
     }
 
+    private fun runInProcessHeartbeat() {
+        try {
+            if (!AlarmPreferences.isListenerEnabled(this) || !serviceRunning.get()) {
+                return
+            }
+            ListenerWatchdogWorker.ensureScheduled(this)
+            ListenerRestartReceiver.ensureWatchdogAlarm(this)
+            wakeOrRefreshNetwork()
+        } catch (t: Throwable) {
+            Log.w(TAG, "In-process heartbeat check encountered error", t)
+        }
+    }
+
     private fun wakeOrRefreshNetwork() {
-        wakeReconnect()
-        val currentActiveNetwork = connectivityManager?.activeNetwork ?: return
-        val hasActiveConn = activeConnection != null || activeReader != null
-        if (ListenerWatchdogPolicy.shouldInterruptActiveSocketOnAvailable(
-                hasActiveConnection = hasActiveConn,
-                activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
-                availableNetworkHandle = currentActiveNetwork.networkHandle
-            )
-        ) {
-            Log.i(TAG, "Watchdog detected stale SSE network handle; closing socket to reconnect")
-            interruptActiveConnection()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val action = ListenerWatchdogPolicy.evaluateWakeAction(
+            hasUsableNetwork = hasUsableNetwork(),
+            workerAlive = isWorkerHealthy(),
+            hasActiveConnection = activeConnection != null,
+            hasActiveReader = activeReader != null,
+            activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
+            currentNetworkHandle = currentActiveNetworkHandle(),
+            lastStreamActivityElapsedMs = lastStreamActivityElapsedMs.get(),
+            connectAttemptStartedElapsedMs = connectAttemptStartedElapsedMs.get(),
+            nowElapsedMs = nowElapsed,
+            lastForceDisconnectElapsedMs = lastForceDisconnectElapsedMs.get()
+        )
+        when (action) {
+            ListenerWatchdogPolicy.WakeAction.NONE -> {
+                handoffWakeLock.release()
+            }
+            ListenerWatchdogPolicy.WakeAction.WAKE_BACKOFF -> {
+                handoffWakeLock.acquire(this)
+                wakeReconnect()
+            }
+            ListenerWatchdogPolicy.WakeAction.INTERRUPT_AND_RECONNECT -> {
+                handoffWakeLock.acquire(this)
+                lastForceDisconnectElapsedMs.compareAndSet(0L, nowElapsed)
+                Log.i(TAG, "Watchdog detected stale/switched SSE socket; forcing reconnect")
+                wakeReconnect()
+                interruptActiveConnection()
+            }
+            ListenerWatchdogPolicy.WakeAction.RESTART_LOOP -> {
+                handoffWakeLock.acquire(this)
+                Log.w(TAG, "Watchdog detected wedged SSE worker/connect; restarting SSE worker loop")
+                restartStreamLoop()
+            }
         }
     }
 
@@ -512,6 +698,7 @@ class NtfyListenerService : Service() {
     private fun restartStreamLoop() {
         stopStreamWorker()
         running.set(true)
+        lastStreamActivityElapsedMs.set(SystemClock.elapsedRealtime())
         val gen = streamGeneration.incrementAndGet()
         workerThread = Thread({ runSseLoop(gen) }, "NtfySseWorker-$gen").apply {
             isDaemon = true
@@ -521,6 +708,22 @@ class NtfyListenerService : Service() {
 
     private fun isCurrentWorker(gen: Long): Boolean =
         running.get() && streamGeneration.get() == gen
+
+    private fun recordKeepaliveActivity(persistImmediately: Boolean) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        lastStreamActivityElapsedMs.set(nowElapsed)
+        lastKeepaliveElapsedMs.set(nowElapsed)
+        val nowEpoch = System.currentTimeMillis()
+        val prevPersisted = lastPersistedKeepaliveEpochMs.get()
+        if (persistImmediately || nowEpoch - prevPersisted >= KEEPALIVE_PERSIST_INTERVAL_MS) {
+            if (persistImmediately) {
+                lastPersistedKeepaliveEpochMs.set(nowEpoch)
+                AlarmPreferences.setLastKeepaliveEpochMs(this, nowEpoch)
+            } else if (lastPersistedKeepaliveEpochMs.compareAndSet(prevPersisted, nowEpoch)) {
+                AlarmPreferences.setLastKeepaliveEpochMs(this, nowEpoch)
+            }
+        }
+    }
 
     private fun runSseLoop(gen: Long) {
         var backoffMs = INITIAL_BACKOFF_MS
@@ -537,6 +740,7 @@ class NtfyListenerService : Service() {
             }
 
             if (!hasUsableNetwork()) {
+                handoffWakeLock.release()
                 Log.i(TAG, "No active internet network; waiting for Wi-Fi or mobile data")
                 publishStatusIfCurrent(gen, "RECONNECTING", "Offline — waiting for Wi-Fi or mobile data...")
                 if (isCurrentWorker(gen)) {
@@ -551,18 +755,27 @@ class NtfyListenerService : Service() {
             }
 
             try {
+                connectAttemptStartedElapsedMs.set(SystemClock.elapsedRealtime())
+                ioWakeLock.acquire(this)
+                handoffWakeLock.release()
+
                 publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
                 val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
                 val sinceValue = URLEncoder.encode(cursorTracker.buildSinceQueryValue(), "UTF-8")
                 val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse?since=$sinceValue"
 
-                activeConnectionNetwork = connectivityManager?.activeNetwork
+                val cm = connectivityManager
+                    ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
+                        connectivityManager = it
+                    }
+                activeConnectionNetwork = cm?.activeNetwork
                 conn = (URL(sseUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = CONNECT_TIMEOUT_MS
                     readTimeout = READ_TIMEOUT_MS
                     useCaches = false
                     setRequestProperty("Accept", "text/event-stream")
+                    setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
                 if (!isCurrentWorker(gen)) {
@@ -586,16 +799,30 @@ class NtfyListenerService : Service() {
                 }
 
                 reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
+                val openElapsed = SystemClock.elapsedRealtime()
+                connectAttemptStartedElapsedMs.set(0L)
+                lastForceDisconnectElapsedMs.set(0L)
+                lastStreamActivityElapsedMs.set(openElapsed)
                 activeReader = reader
+                streamConnected.set(true)
+                ioWakeLock.release()
+
                 val accumulator = SseLineAccumulator()
                 while (isCurrentWorker(gen)) {
                     val line = reader.readLine() ?: break
+                    lastStreamActivityElapsedMs.set(SystemClock.elapsedRealtime())
+                    if (line.startsWith(":")) {
+                        recordKeepaliveActivity(persistImmediately = false)
+                    }
                     if (backoffMs != INITIAL_BACKOFF_MS &&
                         System.currentTimeMillis() - connectedAtMs >= HEALTHY_CONNECTION_MS
                     ) {
                         backoffMs = INITIAL_BACKOFF_MS
                     }
                     val frame = accumulator.feedLine(line) ?: continue
+                    if (frame.event == "open" || frame.event == "keepalive" || frame.event == "message") {
+                        recordKeepaliveActivity(persistImmediately = frame.event != "keepalive")
+                    }
                     if (frame.event == "message" || frame.event == "keepalive") {
                         backoffMs = INITIAL_BACKOFF_MS
                     }
@@ -639,6 +866,9 @@ class NtfyListenerService : Service() {
                     BackoffWaitResult.ELAPSED -> backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                 }
             } finally {
+                ioWakeLock.release()
+                streamConnected.set(false)
+                connectAttemptStartedElapsedMs.set(0L)
                 closeStreamResources(reader, conn)
                 if (activeReader === reader) {
                     activeReader = null
@@ -674,32 +904,41 @@ class NtfyListenerService : Service() {
         if (!isCurrentWorker(gen)) return
         cursorTracker.recordFrame(frame)
         if (!SseCursorTracker.isMessageFrame(frame)) return
+        handleSseData(gen, frame)
+    }
 
-        val remotePin = AlarmPreferences.getRemotePin(this)
-        val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
-        val payload = NtfyEventFilter.parseAndFilter(
-            jsonLine = frame.data,
-            remotePin = remotePin,
-            requireSignedAlerts = requireSigned,
-            replayCache = nonceReplayCache,
-            onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(this, nonce) }
-        ) ?: return
-        if (payload.id.isNotBlank()) {
-            synchronized(seenIds) {
-                if (seenIds.contains(payload.id)) return
-                seenIds.add(payload.id)
-                while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
-                    val first = seenIds.first()
-                    seenIds.remove(first)
+    private fun handleSseData(gen: Long, frame: SseFrame) {
+        eventWakeLock.acquire(this)
+        try {
+            if (!isCurrentWorker(gen)) return
+            val remotePin = AlarmPreferences.getRemotePin(this)
+            val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+            val payload = NtfyEventFilter.parseAndFilter(
+                jsonLine = frame.data,
+                remotePin = remotePin,
+                requireSignedAlerts = requireSigned,
+                replayCache = nonceReplayCache,
+                onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(this, nonce) }
+            ) ?: return
+            if (payload.id.isNotBlank()) {
+                synchronized(seenIds) {
+                    if (seenIds.contains(payload.id)) return
+                    seenIds.add(payload.id)
+                    while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
+                        val first = seenIds.first()
+                        seenIds.remove(first)
+                    }
                 }
+                AlarmPreferences.recordAlertId(this, payload.id)
             }
-            AlarmPreferences.recordAlertId(this, payload.id)
-        }
 
-        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        AlarmPreferences.setLastEvent(this, "Last alert ($ts): ${payload.title}")
-        publishStatusIfCurrent(gen, "LISTENING", "Alert received at $ts — launching sunlight alarm!")
-        triggerSilentSunlightAlarm(payload)
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            AlarmPreferences.setLastEvent(this, "Last alert ($ts): ${payload.title}")
+            publishStatusIfCurrent(gen, "LISTENING", "Alert received at $ts — launching sunlight alarm!")
+            triggerSilentSunlightAlarm(payload)
+        } finally {
+            eventWakeLock.release()
+        }
     }
 
     private fun triggerSilentSunlightAlarm(payload: NtfyAlarmPayload) {

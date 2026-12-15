@@ -90,6 +90,15 @@
                 android:text="Last alert: none"
                 android:textColor="#7D8BA1"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/healthDiagnosticText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Service alive: No • Last keepalive: never"
+                android:textColor="#98A4B8"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <LinearLayout
@@ -426,6 +435,17 @@
                     android:textColor="#FFD54F"
                     android:textSize="12sp" />
             </LinearLayout>
+
+            <Button
+                android:id="@+id/appInfoSettingsBtn"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/bg_input"
+                android:text="App Info (Battery Unrestricted / Pause if Unused)"
+                android:textAllCaps="false"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

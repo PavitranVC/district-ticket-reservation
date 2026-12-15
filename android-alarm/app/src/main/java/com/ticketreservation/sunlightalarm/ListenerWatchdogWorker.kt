@@ -63,9 +63,10 @@ class ListenerWatchdogWorker(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to schedule periodic listener watchdog", e)
             }
+            ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
         }
 
-        fun scheduleImmediateReconnect(context: Context) {
+        fun scheduleImmediateReconnect(context: Context, initialDelayMs: Long = 0L) {
             val appContext = context.applicationContext
             if (!AlarmPreferences.isListenerEnabled(appContext)) {
                 return
@@ -74,7 +75,7 @@ class ListenerWatchdogWorker(
             ensureScheduled(appContext)
 
             try {
-                val request = OneTimeWorkRequestBuilder<ListenerWatchdogWorker>()
+                val builder = OneTimeWorkRequestBuilder<ListenerWatchdogWorker>()
                     .setConstraints(connectedConstraints())
                     .setBackoffCriteria(
                         BackoffPolicy.EXPONENTIAL,
@@ -82,7 +83,10 @@ class ListenerWatchdogWorker(
                         TimeUnit.SECONDS
                     )
                     .addTag(ListenerWatchdogPolicy.WORK_TAG)
-                    .build()
+                if (initialDelayMs > 0L) {
+                    builder.setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
+                }
+                val request = builder.build()
 
                 WorkManager.getInstance(appContext).enqueueUniqueWork(
                     ListenerWatchdogPolicy.IMMEDIATE_WORK_NAME,
@@ -96,7 +100,7 @@ class ListenerWatchdogWorker(
 
         fun cancel(context: Context) {
             val appContext = context.applicationContext
-            ListenerRestartReceiver.cancelBackupRestart(appContext)
+            ListenerRestartReceiver.cancelAll(appContext)
             try {
                 val wm = WorkManager.getInstance(appContext)
                 wm.cancelUniqueWork(ListenerWatchdogPolicy.PERIODIC_WORK_NAME)
@@ -121,12 +125,16 @@ class ListenerWatchdogWorker(
             }
 
             ListenerWatchdogPolicy.WatchdogWorkDecision.WAKE_RUNNING_SERVICE -> {
+                ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
+                NtfyListenerService.acquireHandoffWakeLock(appContext)
                 NtfyListenerService.wakeIfRunning()
                 Result.success()
             }
 
             ListenerWatchdogPolicy.WatchdogWorkDecision.START_SERVICE -> {
                 Log.i(TAG, "Network connected & listener enabled; starting NtfyListenerService from watchdog")
+                ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
+                NtfyListenerService.acquireHandoffWakeLock(appContext)
                 val outcome = NtfyListenerService.startServiceWithOutcome(
                     context = appContext,
                     disableOnFailure = false
@@ -134,6 +142,7 @@ class ListenerWatchdogWorker(
                 if (outcome == ListenerWatchdogPolicy.ServiceStartOutcome.STARTED) {
                     return Result.success()
                 }
+                NtfyListenerService.releaseHandoffWakeLock()
 
                 val batteryUnrestricted = NtfyListenerService.isIgnoringBatteryOptimizations(appContext)
                 val failureDecision = ListenerWatchdogPolicy.evaluateStartFailure(

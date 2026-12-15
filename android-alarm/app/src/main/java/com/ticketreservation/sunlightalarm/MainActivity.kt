@@ -1,6 +1,7 @@
 package com.ticketreservation.sunlightalarm
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,6 +12,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
@@ -43,9 +46,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusBadge: TextView
     private lateinit var statusDetail: TextView
     private lateinit var lastEventText: TextView
+    private lateinit var healthDiagnosticText: TextView
     private lateinit var permissionsSummary: TextView
     private lateinit var fixFullScreenBtn: Button
     private lateinit var fixBatteryBtn: Button
+    private lateinit var appInfoSettingsBtn: Button
     private lateinit var remoteTopicHint: TextView
     private lateinit var pairedKeyStatusText: TextView
     private lateinit var scanQrBtn: Button
@@ -61,6 +66,13 @@ class MainActivity : AppCompatActivity() {
     private var updatingSignedUi = false
     private var statusReceiverRegistered = false
     private var remoteReqSeq = 0L
+    private val healthHandler = Handler(Looper.getMainLooper())
+    private val healthTickerRunnable = object : Runnable {
+        override fun run() {
+            updateHealthDiagnostics()
+            healthHandler.postDelayed(this, 1_000L)
+        }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -120,9 +132,11 @@ class MainActivity : AppCompatActivity() {
         statusBadge = findViewById(R.id.statusBadge)
         statusDetail = findViewById(R.id.statusDetail)
         lastEventText = findViewById(R.id.lastEventText)
+        healthDiagnosticText = findViewById(R.id.healthDiagnosticText)
         permissionsSummary = findViewById(R.id.permissionsSummary)
         fixFullScreenBtn = findViewById(R.id.fixFullScreenBtn)
         fixBatteryBtn = findViewById(R.id.fixBatteryBtn)
+        appInfoSettingsBtn = findViewById(R.id.appInfoSettingsBtn)
         remoteTopicHint = findViewById(R.id.remoteTopicHint)
         pairedKeyStatusText = findViewById(R.id.pairedKeyStatusText)
         scanQrBtn = findViewById(R.id.scanQrBtn)
@@ -207,21 +221,49 @@ class MainActivity : AppCompatActivity() {
         }
 
         fixBatteryBtn.setOnClickListener {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            try {
-                startActivity(intent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Direct battery exemption intent unavailable; opening general battery settings", e)
-                launchSettingsOrActivity(
-                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-                    "Unable to open Battery Optimization settings"
-                )
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                try {
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Direct battery exemption intent unavailable; opening general battery settings", e)
+                    launchSettingsOrActivity(
+                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                        "Unable to open Battery Optimization settings"
+                    )
+                }
+            } else {
+                openAppInfoSettings()
             }
         }
 
+        appInfoSettingsBtn.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !packageManager.isAutoRevokeWhitelisted) {
+                val revokeIntent = Intent(
+                    Intent.ACTION_AUTO_REVOKE_PERMISSIONS,
+                    Uri.fromParts("package", packageName, null)
+                )
+                try {
+                    startActivity(revokeIntent)
+                    return@setOnClickListener
+                } catch (e: Exception) {
+                    Log.w(TAG, "ACTION_AUTO_REVOKE_PERMISSIONS unavailable; falling back to App Info", e)
+                }
+            }
+            openAppInfoSettings()
+        }
+
         refreshUi()
+    }
+
+    private fun openAppInfoSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+        launchSettingsOrActivity(intent, "Unable to open App Info settings")
     }
 
     override fun onStart() {
@@ -237,6 +279,8 @@ class MainActivity : AppCompatActivity() {
         }
         ensureEnabledListenerRunning()
         refreshUi()
+        healthHandler.removeCallbacks(healthTickerRunnable)
+        healthHandler.post(healthTickerRunnable)
     }
 
     override fun onResume() {
@@ -249,7 +293,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         ListenerWatchdogWorker.ensureScheduled(this)
+        ListenerRestartReceiver.ensureWatchdogAlarm(this)
         if (NtfyListenerService.isRunning()) {
+            NtfyListenerService.wakeIfRunning()
             return
         }
         val notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -269,6 +315,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        healthHandler.removeCallbacks(healthTickerRunnable)
         if (statusReceiverRegistered) {
             try {
                 unregisterReceiver(statusReceiver)
@@ -560,6 +607,7 @@ class MainActivity : AppCompatActivity() {
         )
         statusDetail.text = detail
         lastEventText.text = AlarmPreferences.getLastEvent(this)
+        updateHealthDiagnostics()
         remoteTopicHint.text = "Command topic: ${AlarmPreferences.getCommandTopic(this)}"
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -576,6 +624,17 @@ class MainActivity : AppCompatActivity() {
         val overlayOk = Settings.canDrawOverlays(this)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryOk = pm.isIgnoringBatteryOptimizations(packageName)
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val bgRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            am?.isBackgroundRestricted == true
+        } else {
+            false
+        }
+        val autoRevokeExempt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            packageManager.isAutoRevokeWhitelisted
+        } else {
+            true
+        }
 
         fixFullScreenBtn.text = when {
             !overlayOk -> "Grant Overlay"
@@ -586,9 +645,28 @@ class MainActivity : AppCompatActivity() {
             Color.parseColor(if (overlayOk && fullScreenOk) "#34D399" else "#FFD54F")
         )
 
-        fixBatteryBtn.text = if (batteryOk) "Battery Unrestricted OK" else "Set Battery Unrestricted"
+        fixBatteryBtn.text = if (batteryOk && !bgRestricted) {
+            "Battery Unrestricted OK"
+        } else {
+            "Set Battery Unrestricted"
+        }
         fixBatteryBtn.setTextColor(
-            Color.parseColor(if (batteryOk) "#34D399" else "#F87171")
+            Color.parseColor(if (batteryOk && !bgRestricted) "#34D399" else "#F87171")
+        )
+
+        appInfoSettingsBtn.text = when {
+            bgRestricted -> "Fix Background Restricted in App Info"
+            !autoRevokeExempt -> "Disable 'Pause app if unused' in App Info"
+            else -> "App Info (AutoStart / Pause if Unused OK)"
+        }
+        appInfoSettingsBtn.setTextColor(
+            Color.parseColor(
+                when {
+                    bgRestricted -> "#F87171"
+                    !autoRevokeExempt -> "#FFD54F"
+                    else -> "#34D399"
+                }
+            )
         )
 
         permissionsSummary.text = buildString {
@@ -598,9 +676,44 @@ class MainActivity : AppCompatActivity() {
             append(" • Battery: ").append(
                 if (batteryOk) "UNRESTRICTED (OK)" else "RESTRICTED — SET UNRESTRICTED BELOW"
             )
+            append(" • Background Usage: ").append(
+                if (!bgRestricted) "ALLOWED (OK)" else "RESTRICTED — ENABLE IN APP INFO"
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                append(" • Pause if Unused: ").append(
+                    if (autoRevokeExempt) "OFF (OK)" else "ON — TURN OFF IN APP INFO"
+                )
+            }
         }
         permissionsSummary.setTextColor(
-            Color.parseColor(if (!notifOk || !batteryOk) "#FBBF24" else "#CBD5E1")
+            Color.parseColor(
+                if (!notifOk || !batteryOk || bgRestricted || !autoRevokeExempt) "#FBBF24" else "#CBD5E1"
+            )
+        )
+    }
+
+    private fun updateHealthDiagnostics() {
+        val enabled = AlarmPreferences.isListenerEnabled(this)
+        val serviceAlive = NtfyListenerService.isRunning()
+        val streamConnected = NtfyListenerService.isStreamConnected()
+        val streamStale = NtfyListenerService.isStreamStaleNow()
+        val keepaliveAgeMs = NtfyListenerService.getLastKeepaliveAgeMs(this)
+        healthDiagnosticText.text = ListenerWatchdogPolicy.formatHealthSummary(
+            serviceAlive = serviceAlive,
+            streamConnected = streamConnected,
+            streamStale = streamStale,
+            keepaliveAgeMs = keepaliveAgeMs,
+            listenerEnabled = enabled
+        )
+        healthDiagnosticText.setTextColor(
+            Color.parseColor(
+                when {
+                    serviceAlive && streamConnected && !streamStale -> "#34D399"
+                    serviceAlive -> "#FFD54F"
+                    enabled -> "#F87171"
+                    else -> "#98A4B8"
+                }
+            )
         )
     }
 }

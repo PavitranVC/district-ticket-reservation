@@ -17,6 +17,7 @@ object AlarmPreferences {
     private const val KEY_TOPIC_LOCKED = "topic_locked"
     private const val KEY_REQUIRE_SIGNED_ALERTS = "require_signed_alerts"
     private const val KEY_SEEN_NONCES = "seen_nonces"
+    private const val KEY_LAST_KEEPALIVE_EPOCH_MS = "last_keepalive_epoch_ms"
     private const val MAX_PERSISTED_NONCES = 200
 
     const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
@@ -64,6 +65,13 @@ object AlarmPreferences {
 
     fun setLastEvent(context: Context, summary: String) {
         prefs(context).edit().putString(KEY_LAST_EVENT, summary).apply()
+    }
+
+    fun getLastKeepaliveEpochMs(context: Context): Long =
+        prefs(context).getLong(KEY_LAST_KEEPALIVE_EPOCH_MS, 0L)
+
+    fun setLastKeepaliveEpochMs(context: Context, epochMs: Long) {
+        prefs(context).edit().putLong(KEY_LAST_KEEPALIVE_EPOCH_MS, epochMs.coerceAtLeast(0L)).apply()
     }
 
     fun getAuthKey(context: Context): String {

@@ -7,70 +7,162 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Non-exported backup restart receiver scheduled by [NtfyListenerService.onTaskRemoved]
- * so swiping the app out of Recents on aggressive OEM ROMs (such as Motorola) quickly
- * recovers the foreground listener even if process termination races WorkManager scheduling.
+ * Non-exported Doze-capable [AlarmManager.setAndAllowWhileIdle] receiver serving two roles:
+ * 1. Short backup restart after [NtfyListenerService.onTaskRemoved] / service destruction / OS timeout.
+ * 2. Persistent 15-minute repeating Doze-immune heartbeat while the listener is enabled so
+ *    Motorola App Standby / JobScheduler deferrals can never leave the SSE socket dead or unrecovered.
  */
 class ListenerRestartReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "ListenerRestartReceiver"
-        private const val REQUEST_CODE = 3107
+        private const val REQUEST_CODE_BACKUP = 3107
+        private const val REQUEST_CODE_WATCHDOG = 3108
         const val ACTION_BACKUP_RESTART = "com.ticketreservation.sunlightalarm.BACKUP_RESTART"
+        const val ACTION_WATCHDOG_HEARTBEAT = "com.ticketreservation.sunlightalarm.WATCHDOG_HEARTBEAT"
 
-        private fun createPendingIntent(context: Context, flags: Int): PendingIntent? {
+        private val nextWatchdogElapsedMs = AtomicLong(0L)
+
+        private fun createPendingIntent(
+            context: Context,
+            action: String,
+            requestCode: Int,
+            flags: Int
+        ): PendingIntent? {
             val appContext = context.applicationContext
             val intent = Intent(appContext, ListenerRestartReceiver::class.java).apply {
-                action = ACTION_BACKUP_RESTART
+                this.action = action
             }
             return PendingIntent.getBroadcast(
                 appContext,
-                REQUEST_CODE,
+                requestCode,
                 intent,
                 flags or PendingIntent.FLAG_IMMUTABLE
             )
+        }
+
+        private fun scheduleAlarm(
+            context: Context,
+            action: String,
+            requestCode: Int,
+            delayMs: Long
+        ): Long? {
+            val appContext = context.applicationContext
+            if (!AlarmPreferences.isListenerEnabled(appContext)) return null
+            val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return null
+            val pi = createPendingIntent(
+                appContext,
+                action,
+                requestCode,
+                PendingIntent.FLAG_UPDATE_CURRENT
+            ) ?: return null
+            val triggerAtMs = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1_000L)
+            return try {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtMs, pi)
+                triggerAtMs
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not schedule AlarmManager $action", e)
+                null
+            }
+        }
+
+        private fun cancelAlarm(context: Context, action: String, requestCode: Int) {
+            val appContext = context.applicationContext
+            val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            val pi = createPendingIntent(
+                appContext,
+                action,
+                requestCode,
+                PendingIntent.FLAG_NO_CREATE
+            ) ?: return
+            try {
+                am?.cancel(pi)
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring $action cancel exception: ${e.message}")
+            } finally {
+                pi.cancel()
+            }
         }
 
         fun scheduleBackupRestart(
             context: Context,
             delayMs: Long = ListenerWatchdogPolicy.TASK_REMOVED_ALARM_DELAY_MS
         ) {
-            val appContext = context.applicationContext
-            if (!AlarmPreferences.isListenerEnabled(appContext)) return
-            val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val pi = createPendingIntent(appContext, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
-            val triggerAtMs = SystemClock.elapsedRealtime() + delayMs.coerceAtLeast(1_000L)
-            try {
-                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtMs, pi)
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not schedule AlarmManager backup restart", e)
-            }
+            scheduleAlarm(context, ACTION_BACKUP_RESTART, REQUEST_CODE_BACKUP, delayMs)
         }
 
         fun cancelBackupRestart(context: Context) {
+            cancelAlarm(context, ACTION_BACKUP_RESTART, REQUEST_CODE_BACKUP)
+        }
+
+        fun ensureWatchdogAlarm(context: Context) {
             val appContext = context.applicationContext
-            val am = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val pi = createPendingIntent(appContext, PendingIntent.FLAG_NO_CREATE) ?: return
-            try {
-                am.cancel(pi)
-            } catch (e: Exception) {
-                Log.d(TAG, "Ignoring backup restart cancel exception: ${e.message}")
-            } finally {
-                pi.cancel()
+            val enabled = AlarmPreferences.isListenerEnabled(appContext)
+            if (!enabled) {
+                cancelWatchdogAlarm(appContext)
+                return
             }
+            val existingPi = createPendingIntent(
+                appContext,
+                ACTION_WATCHDOG_HEARTBEAT,
+                REQUEST_CODE_WATCHDOG,
+                PendingIntent.FLAG_NO_CREATE
+            )
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val shouldSchedule = ListenerWatchdogPolicy.shouldScheduleWatchdogAlarm(
+                listenerEnabled = true,
+                existingPendingIntentPresent = existingPi != null,
+                nextScheduledElapsedMs = nextWatchdogElapsedMs.get(),
+                nowElapsedMs = nowElapsed
+            )
+            if (shouldSchedule) {
+                scheduleWatchdogAlarm(appContext)
+            }
+        }
+
+        fun scheduleWatchdogAlarm(
+            context: Context,
+            delayMs: Long = ListenerWatchdogPolicy.WATCHDOG_ALARM_INTERVAL_MS
+        ) {
+            val triggerAt = scheduleAlarm(context, ACTION_WATCHDOG_HEARTBEAT, REQUEST_CODE_WATCHDOG, delayMs)
+            if (triggerAt != null) {
+                nextWatchdogElapsedMs.set(triggerAt)
+            }
+        }
+
+        fun cancelWatchdogAlarm(context: Context) {
+            nextWatchdogElapsedMs.set(0L)
+            cancelAlarm(context, ACTION_WATCHDOG_HEARTBEAT, REQUEST_CODE_WATCHDOG)
+        }
+
+        fun cancelAll(context: Context) {
+            cancelBackupRestart(context)
+            cancelWatchdogAlarm(context)
         }
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != ACTION_BACKUP_RESTART) return
+        val action = intent?.action ?: return
+        if (action != ACTION_BACKUP_RESTART && action != ACTION_WATCHDOG_HEARTBEAT) return
+
         val appContext = context.applicationContext
         if (!AlarmPreferences.isListenerEnabled(appContext)) {
+            cancelAll(appContext)
             return
         }
 
+        if (action == ACTION_WATCHDOG_HEARTBEAT) {
+            scheduleWatchdogAlarm(appContext)
+        } else {
+            ensureWatchdogAlarm(appContext)
+        }
+
+        NtfyListenerService.acquireHandoffWakeLock(appContext)
         ListenerWatchdogWorker.ensureScheduled(appContext)
+
         if (NtfyListenerService.isRunning()) {
             NtfyListenerService.wakeIfRunning()
             return
@@ -78,7 +170,8 @@ class ListenerRestartReceiver : BroadcastReceiver() {
 
         val outcome = NtfyListenerService.startServiceWithOutcome(appContext, disableOnFailure = false)
         if (outcome != ListenerWatchdogPolicy.ServiceStartOutcome.STARTED) {
-            Log.w(TAG, "Backup restart could not start FGS immediately ($outcome); ensuring WorkManager reconnect")
+            NtfyListenerService.releaseHandoffWakeLock()
+            Log.w(TAG, "Alarm watchdog ($action) could not start FGS immediately ($outcome); scheduling WorkManager reconnect")
             ListenerWatchdogWorker.scheduleImmediateReconnect(appContext)
         }
     }
