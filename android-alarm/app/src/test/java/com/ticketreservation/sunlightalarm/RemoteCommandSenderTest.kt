@@ -91,13 +91,24 @@ class RemoteCommandSenderTest {
     }
 
     @Test
-    fun buildCommandPayload_serializesValidCommandsAndTrimsPin() {
+    fun buildCommandPayload_serializesSignedEnvelopeWithoutPlaintextPin() {
+        val now = 1_797_300_000_000L
         for (cmd in listOf("STOP", "pause", " Resume ", "STATUS")) {
-            val jsonText = RemoteCommandSender.buildCommandPayload(cmd, " 482910 ")
-            val obj = JSONObject(jsonText)
-            assertEquals(cmd.trim().uppercase(), obj.getString("cmd"))
-            assertEquals("482910", obj.getString("pin"))
-            assertEquals("android", obj.getString("source"))
+            val jsonText = RemoteCommandSender.buildCommandPayload(cmd, " 482910 ", nowMs = now)
+            assertFalse("Plaintext PIN must never appear on the wire", jsonText.contains("482910"))
+
+            val env = JSONObject(jsonText)
+            assertEquals(1, env.getInt("v"))
+            assertEquals("HMAC-SHA256", env.getString("alg"))
+            val inner = env.getJSONObject("payload")
+            assertEquals(cmd.trim().uppercase(), inner.getString("cmd"))
+            assertEquals(CryptoAuth.sha256Hex("482910"), inner.getString("pin_hash"))
+            assertFalse(inner.has("pin"))
+            assertEquals("android", inner.getString("source"))
+
+            val verified = CryptoAuth.verifyEnvelope(jsonText, secret = "482910", nowMs = now)
+            assertTrue(verified.valid)
+            assertFalse(CryptoAuth.verifyEnvelope(jsonText, secret = "000000", nowMs = now).valid)
         }
     }
 
@@ -154,10 +165,15 @@ class RemoteCommandSenderTest {
             val req = capturedRef.get()
             assertNotNull(req)
             assertTrue(req.requestLine.startsWith("POST /dune3-alert-cmd "))
-            val parsedBody = JSONObject(req.body)
+            assertFalse("Plaintext PIN must never be sent over HTTP", req.body.contains("901234"))
+            val parsedEnv = JSONObject(req.body)
+            assertEquals(1, parsedEnv.getInt("v"))
+            assertEquals("HMAC-SHA256", parsedEnv.getString("alg"))
+            val parsedBody = parsedEnv.getJSONObject("payload")
             assertEquals("STOP", parsedBody.getString("cmd"))
-            assertEquals("901234", parsedBody.getString("pin"))
+            assertEquals(CryptoAuth.sha256Hex("901234"), parsedBody.getString("pin_hash"))
             assertEquals("android", parsedBody.getString("source"))
+            assertTrue(CryptoAuth.verifyEnvelope(req.body, "901234").valid)
         } finally {
             serverSocket.close()
         }

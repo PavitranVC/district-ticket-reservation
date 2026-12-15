@@ -188,15 +188,24 @@
           <span id="remoteSseBadge" class="pill">OFF</span>
         </div>
         <div class="grid-2">
-          <label class="field">
-            <span>ntfy.sh Topic</span>
+          <div class="field">
+            <div class="field-label-row">
+              <span>ntfy.sh Topic</span>
+              <button id="toggleTopicLockBtn" type="button" class="btn-mini">Lock Topic</button>
+            </div>
             <input id="ntfyTopic" type="text" placeholder="district-palazzo-dune3-chennai-alert">
-          </label>
+          </div>
           <label class="field">
             <span>ntfy Server</span>
             <input id="ntfyServer" type="url" placeholder="https://ntfy.sh">
           </label>
         </div>
+        <div id="topicUnlockBox" class="topic-unlock-box hidden">
+          <input id="topicUnlockPinInput" type="password" maxlength="24" placeholder="Enter Remote PIN to unlock topic">
+          <button id="confirmUnlockTopicBtn" type="button" class="btn-mini">Unlock</button>
+          <button id="cancelUnlockTopicBtn" type="button" class="btn-mini">Cancel</button>
+        </div>
+        <div id="topicLockStatusText" class="topic-lock-status"></div>
 
         <div class="remote-box">
           <div class="remote-top-row">
@@ -231,6 +240,7 @@
 
   <script src="lib/theatres.js"></script>
   <script src="lib/matcher.js"></script>
+  <script src="lib/crypto_auth.js"></script>
   <script src="lib/hold_hygiene.js"></script>
   <script src="lib/pattern_tracker.js"></script>
   <script src="popup.js"></script>

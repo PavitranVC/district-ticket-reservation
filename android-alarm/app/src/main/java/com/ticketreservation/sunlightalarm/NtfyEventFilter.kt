@@ -10,7 +10,8 @@ data class NtfyAlarmPayload(
     val message: String,
     val priority: Int,
     val tags: List<String>,
-    val clickUrl: String?
+    val clickUrl: String?,
+    val authenticated: Boolean = false
 )
 
 object NtfyEventFilter {
@@ -20,7 +21,56 @@ object NtfyEventFilter {
     private fun JSONObject.optNonNullString(key: String): String =
         if (isNull(key)) "" else optString(key, "")
 
-    fun parseAndFilter(jsonLine: String): NtfyAlarmPayload? {
+    private fun parseTags(rawTags: Any?): List<String> {
+        val out = mutableListOf<String>()
+        when (rawTags) {
+            is JSONArray -> {
+                for (i in 0 until rawTags.length()) {
+                    if (!rawTags.isNull(i)) {
+                        val tag = rawTags.optString(i, "").trim()
+                        if (tag.isNotEmpty()) out.add(tag)
+                    }
+                }
+            }
+            is String -> {
+                for (part in rawTags.split(",")) {
+                    val tag = part.trim()
+                    if (tag.isNotEmpty()) out.add(tag)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parsePriority(rawPriority: Any?, fallback: Int): Int {
+        return when (rawPriority) {
+            is Number -> rawPriority.toInt().coerceIn(1, 5)
+            is String -> {
+                when (rawPriority.trim().lowercase()) {
+                    "max", "urgent", "5" -> 5
+                    "high", "4" -> 4
+                    "default", "3" -> 3
+                    "low", "2" -> 2
+                    "min", "1" -> 1
+                    else -> rawPriority.trim().toIntOrNull()?.coerceIn(1, 5) ?: fallback
+                }
+            }
+            else -> fallback
+        }
+    }
+
+    private fun isSignedEnvelopeShape(obj: JSONObject): Boolean {
+        return obj.has("v") && obj.has("alg") && obj.has("payload") && obj.has("sig")
+    }
+
+    fun parseAndFilter(
+        jsonLine: String,
+        remotePin: String = "",
+        requireSignedAlerts: Boolean = true,
+        replayCache: NonceReplayCache? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        onVerifiedNonce: ((String) -> Unit)? = null
+    ): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
         if (!trimmed.startsWith("{")) return null
 
@@ -37,33 +87,108 @@ object NtfyEventFilter {
         if (topic.endsWith("-cmd", ignoreCase = true)) return null
 
         val rawMessage = obj.optNonNullString("message").trim()
-        if (rawMessage.startsWith("{")) {
+        val innerJsonObj: JSONObject? = if (rawMessage.startsWith("{")) {
             try {
-                val cmdObj = JSONObject(rawMessage)
-                if (cmdObj.has("cmd") && cmdObj.has("pin")) return null
+                JSONObject(rawMessage)
             } catch (_: JSONException) {
-                // Normal non-command message
+                null
             }
+        } else {
+            null
+        }
+
+        if (innerJsonObj != null && innerJsonObj.has("cmd") &&
+            (innerJsonObj.has("pin") || innerJsonObj.has("pin_hash"))
+        ) {
+            return null
+        }
+
+        val outerTagsList = parseTags(obj.optJSONArray("tags"))
+        if (outerTagsList.any { it.equals("remote-status", ignoreCase = true) }) {
+            return null
         }
 
         val id = obj.optNonNullString("id")
-        val priority = if (obj.isNull("priority")) 3 else obj.optInt("priority", 3)
-        val title = obj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
-        val message = rawMessage.ifBlank { title }
+        val outerPriority = if (obj.isNull("priority")) 3 else obj.optInt("priority", 3)
+        val cleanPin = remotePin.trim()
+        val enforceSignature = cleanPin.isNotEmpty() && requireSignedAlerts
 
-        val tagsList = mutableListOf<String>()
-        val tagsArr: JSONArray? = obj.optJSONArray("tags")
-        if (tagsArr != null) {
-            for (i in 0 until tagsArr.length()) {
-                if (!tagsArr.isNull(i)) {
-                    val tag = tagsArr.optString(i, "").trim()
-                    if (tag.isNotEmpty()) tagsList.add(tag)
+        val title: String
+        val message: String
+        val priority: Int
+        val tagsList: List<String>
+        val rawClickCandidate: String?
+        val authenticated: Boolean
+
+        if (enforceSignature) {
+            if (innerJsonObj == null) {
+                return null
+            }
+            val verification = CryptoAuth.verifyEnvelope(
+                envelopeJson = rawMessage,
+                secret = cleanPin,
+                replayCache = replayCache,
+                nowMs = nowMs
+            )
+            if (!verification.valid || verification.payload == null) {
+                return null
+            }
+            onVerifiedNonce?.invoke(verification.nonce)
+
+            val payloadObj = verification.payload
+            if (payloadObj.has("cmd")) {
+                return null
+            }
+
+            tagsList = parseTags(payloadObj.opt("tags")).ifEmpty { outerTagsList }
+            if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
+                return null
+            }
+
+            title = payloadObj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
+            message = payloadObj.optNonNullString("message").trim()
+                .ifBlank { payloadObj.optNonNullString("body").trim() }
+                .ifBlank { title }
+            priority = parsePriority(payloadObj.opt("priority"), outerPriority)
+            rawClickCandidate = payloadObj.optNonNullString("click").trim()
+                .ifBlank { payloadObj.optNonNullString("clickUrl").trim() }
+                .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
+            authenticated = true
+        } else {
+            val signedPayloadObj = if (innerJsonObj != null && isSignedEnvelopeShape(innerJsonObj)) {
+                innerJsonObj.optJSONObject("payload")
+            } else {
+                null
+            }
+
+            if (signedPayloadObj != null) {
+                if (signedPayloadObj.has("cmd")) {
+                    return null
+                }
+                tagsList = parseTags(signedPayloadObj.opt("tags")).ifEmpty { outerTagsList }
+                if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
+                    return null
+                }
+                title = signedPayloadObj.optNonNullString("title").trim()
+                    .ifBlank { obj.optNonNullString("title").trim() }
+                    .ifBlank { "Ticket Alert" }
+                message = signedPayloadObj.optNonNullString("message").trim()
+                    .ifBlank { signedPayloadObj.optNonNullString("body").trim() }
+                    .ifBlank { title }
+                priority = parsePriority(signedPayloadObj.opt("priority"), outerPriority)
+                rawClickCandidate = signedPayloadObj.optNonNullString("click").trim()
+                    .ifBlank { obj.optNonNullString("click").trim() }
+                    .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
+            } else {
+                tagsList = outerTagsList
+                title = obj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
+                message = rawMessage.ifBlank { title }
+                priority = outerPriority
+                rawClickCandidate = obj.optNonNullString("click").trim().ifBlank {
+                    CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?')
                 }
             }
-        }
-
-        if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
-            return null
+            authenticated = false
         }
 
         val combinedText = buildString {
@@ -79,10 +204,7 @@ object NtfyEventFilter {
             return null
         }
 
-        val rawClick = obj.optNonNullString("click").trim().ifBlank {
-            CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?')
-        }
-        val validClick = rawClick?.takeIf {
+        val validClick = rawClickCandidate?.takeIf {
             it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
         }
 
@@ -92,7 +214,8 @@ object NtfyEventFilter {
             message = message,
             priority = priority,
             tags = tagsList,
-            clickUrl = validClick
+            clickUrl = validClick,
+            authenticated = authenticated
         )
     }
 }

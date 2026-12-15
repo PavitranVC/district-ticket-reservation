@@ -503,3 +503,50 @@ input:focus, select:focus {
   color: var(--muted);
   word-break: break-all;
 }
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.topic-unlock-box {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 179, 0, 0.45);
+  background: rgba(255, 179, 0, 0.08);
+}
+
+.topic-unlock-box input {
+  flex: 1;
+  padding: 4px 6px;
+  font-size: 11px;
+}
+
+.topic-lock-status {
+  margin-bottom: 6px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.topic-lock-status.locked {
+  color: #34d399;
+}
+
+.topic-lock-status.warn {
+  color: #fbbf24;
+}
+
+input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

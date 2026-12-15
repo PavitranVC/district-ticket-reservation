@@ -2,6 +2,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
 const holdHygiene = require("../lib/hold_hygiene.js");
+const cryptoAuth = require("../lib/crypto_auth.js");
 
 describe("checkout MM:SS countdown parsing & hold deadline fallback", () => {
   it("parses valid hold countdowns near timer keywords and rejects non-timer numbers", () => {
@@ -241,6 +242,9 @@ describe("popup UI wiring for hold wait, pattern insights, and remote control", 
     assert.match(html, /id="remoteControlEnabled"/);
     assert.match(html, /id="remotePin"/);
     assert.match(html, /id="remoteCmdTopicText"/);
+    assert.match(html, /id="toggleTopicLockBtn"/);
+    assert.match(html, /id="topicUnlockBox"/);
+    assert.match(html, /id="topicUnlockPinInput"/);
     assert.match(js, /seatHoldMinutes/);
     assert.match(js, /autoRebookOnExpire/);
     assert.match(js, /HOLD_MONITORING/);
@@ -248,10 +252,12 @@ describe("popup UI wiring for hold wait, pattern insights, and remote control", 
     assert.match(js, /applyRecommendedBtn/);
     assert.match(js, /remoteControlEnabled/);
     assert.match(js, /remotePin/);
+    assert.match(js, /topicLocked/);
+    assert.match(js, /DistrictCryptoAuth/);
   });
 });
 
-describe("remote command PIN validation and status summary formatting", () => {
+describe("remote command cryptographic verification and status summary formatting", () => {
   it("derives <topic>-cmd without double suffixing", () => {
     assert.equal(holdHygiene.getCommandTopic("my-topic"), "my-topic-cmd");
     assert.equal(holdHygiene.getCommandTopic("/my-topic/"), "my-topic-cmd");
@@ -259,40 +265,102 @@ describe("remote command PIN validation and status summary formatting", () => {
     assert.equal(holdHygiene.getCommandTopic(""), "");
   });
 
-  it("strictly validates PIN and command inside ntfy SSE envelopes and direct payloads", () => {
+  it("verifies signed v1 command envelopes and rejects plaintext PINs, tampering, expiry, and replays", async () => {
+    const now = 1797300000000;
+    const pin = "482910";
+    const pinHash = await cryptoAuth.sha256Hex(pin);
+    const replayCache = cryptoAuth.createNonceReplayCache();
+
+    const signedStop = await cryptoAuth.signEnvelope(
+      { cmd: "stop", pin_hash: pinHash, source: "android" },
+      pin,
+      { nowMs: now }
+    );
     const validSse = JSON.stringify({
       id: "m1",
-      time: 1700000000,
+      time: 1797300000,
       event: "message",
       topic: "dune-cmd",
-      message: JSON.stringify({ cmd: "stop", pin: " 482910 ", source: "android" })
+      message: signedStop
     });
-    const parsed = holdHygiene.parseAndValidateRemoteCommand(validSse, "482910");
+    const parsed = await holdHygiene.parseAndValidateRemoteCommand(validSse, pin, {
+      replayCache,
+      nowMs: now + 1000
+    });
     assert.equal(parsed.valid, true);
     assert.equal(parsed.cmd, "STOP");
     assert.equal(parsed.source, "android");
 
+    // Replaying exact same SSE command must fail
+    const replayed = await holdHygiene.parseAndValidateRemoteCommand(validSse, pin, {
+      replayCache,
+      nowMs: now + 2000
+    });
+    assert.equal(replayed.valid, false);
+    assert.match(replayed.reason, /Replay/i);
+
     for (const cmd of ["PAUSE", "RESUME", "STATUS"]) {
-      const ok = holdHygiene.parseAndValidateRemoteCommand(
-        JSON.stringify({ cmd, pin: "482910" }),
-        "482910"
-      );
+      const signedCmd = await cryptoAuth.signEnvelope({ cmd, source: "android" }, pin, { nowMs: now });
+      const ok = await holdHygiene.parseAndValidateRemoteCommand(signedCmd, pin, { nowMs: now });
       assert.equal(ok.valid, true);
       assert.equal(ok.cmd, cmd);
     }
 
-    // Rejects missing, blank, numeric-coerced, or wrong PIN
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP" }), "482910").valid, false);
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "" }), "482910").valid, false);
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: 482910 }), "482910").valid, false);
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "999999" }), "482910").valid, false);
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "STOP", pin: "482910" }), "").valid, false);
-    assert.equal(holdHygiene.parseAndValidateRemoteCommand(JSON.stringify({ cmd: "KILL", pin: "482910" }), "482910").valid, false);
+    // Rejects plaintext PIN payloads (both unwrapped and inside ntfy SSE)
+    const plaintextDirect = await holdHygiene.parseAndValidateRemoteCommand(
+      JSON.stringify({ cmd: "STOP", pin: "482910" }),
+      pin,
+      { nowMs: now }
+    );
+    assert.equal(plaintextDirect.valid, false);
+    assert.match(plaintextDirect.reason, /Plaintext PIN/i);
+
+    const plaintextSse = await holdHygiene.parseAndValidateRemoteCommand(
+      JSON.stringify({ id: "p1", event: "message", message: JSON.stringify({ cmd: "STOP", pin: "482910" }) }),
+      pin,
+      { nowMs: now }
+    );
+    assert.equal(plaintextSse.valid, false);
+    assert.match(plaintextSse.reason, /Plaintext PIN/i);
+
+    // Rejects plaintext PIN even if signed in an envelope
+    const signedWithPlainPin = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", pin: "482910" },
+      pin,
+      { nowMs: now }
+    );
+    assert.equal((await holdHygiene.parseAndValidateRemoteCommand(signedWithPlainPin, pin, { nowMs: now })).valid, false);
+
+    // Rejects tampered payload, wrong PIN, expired timestamp, blank expected PIN, unsupported command
+    const tamperedEnv = JSON.parse(signedStop);
+    tamperedEnv.payload.cmd = "RESUME";
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(JSON.stringify(tamperedEnv), pin, { nowMs: now })).valid,
+      false
+    );
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(signedStop, "999999", { nowMs: now })).valid,
+      false
+    );
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(signedStop, pin, { nowMs: now + 200000 })).valid,
+      false
+    );
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(signedStop, "", { nowMs: now })).valid,
+      false
+    );
+    const badCmd = await cryptoAuth.signEnvelope({ cmd: "KILL" }, pin, { nowMs: now });
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(badCmd, pin, { nowMs: now })).valid,
+      false
+    );
 
     // Ignores ntfy open/keepalive events cleanly
-    const keepalive = holdHygiene.parseAndValidateRemoteCommand(
+    const keepalive = await holdHygiene.parseAndValidateRemoteCommand(
       JSON.stringify({ id: "k1", event: "keepalive" }),
-      "482910"
+      pin,
+      { nowMs: now }
     );
     assert.equal(keepalive.valid, false);
     assert.equal(keepalive.ignore, true);

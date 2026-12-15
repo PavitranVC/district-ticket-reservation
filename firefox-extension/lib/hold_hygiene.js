@@ -1,10 +1,10 @@
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require("./crypto_auth.js"));
   } else {
-    root.DistrictHoldHygiene = factory();
+    root.DistrictHoldHygiene = factory(root.DistrictCryptoAuth || null);
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function () {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (cryptoAuth) {
   "use strict";
 
   const DEFAULT_SEAT_HOLD_MINUTES = 8;
@@ -277,10 +277,13 @@
     return clean.endsWith("-cmd") ? clean : `${clean}-cmd`;
   }
 
-  function parseAndValidateRemoteCommand(rawSseData, expectedPin) {
+  async function parseAndValidateRemoteCommand(rawSseData, expectedPin, options = {}) {
     const cleanExpected = typeof expectedPin === "string" ? expectedPin.trim() : "";
     if (!cleanExpected) {
       return { valid: false, reason: "Remote PIN is not configured" };
+    }
+    if (!cryptoAuth) {
+      return { valid: false, reason: "CryptoAuth module unavailable" };
     }
 
     let envelope = rawSseData;
@@ -300,7 +303,7 @@
       return { valid: false, reason: "Invalid command envelope" };
     }
 
-    let payload = envelope;
+    let signedEnvelopeInput = envelope;
     if (Object.prototype.hasOwnProperty.call(envelope, "event")) {
       if (envelope.event !== "message") {
         return { valid: false, ignore: true, reason: `Ignored ntfy event "${envelope.event}"` };
@@ -313,21 +316,44 @@
         return { valid: false, reason: "Non-JSON command message body" };
       }
       try {
-        payload = JSON.parse(innerTrimmed);
+        signedEnvelopeInput = JSON.parse(innerTrimmed);
       } catch (_) {
         return { valid: false, reason: "Malformed JSON command body" };
       }
     }
 
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return { valid: false, reason: "Invalid command payload object" };
+    if (!signedEnvelopeInput || typeof signedEnvelopeInput !== "object" || Array.isArray(signedEnvelopeInput)) {
+      return { valid: false, reason: "Invalid signed command envelope" };
     }
 
-    if (typeof payload.pin !== "string" || payload.pin.trim() === "") {
-      return { valid: false, reason: "Missing remote PIN" };
+    if (
+      !Object.prototype.hasOwnProperty.call(signedEnvelopeInput, "v") &&
+      Object.prototype.hasOwnProperty.call(signedEnvelopeInput, "pin")
+    ) {
+      return { valid: false, reason: "Plaintext PIN rejected: signed v1 envelope required" };
     }
-    if (payload.pin.trim() !== cleanExpected) {
-      return { valid: false, reason: "Mismatched remote PIN" };
+
+    const verification = await cryptoAuth.verifyEnvelope(signedEnvelopeInput, cleanExpected, {
+      replayCache: options.replayCache || null,
+      nowMs: options.nowMs !== undefined ? options.nowMs : Date.now(),
+      maxClockSkewMs: options.maxClockSkewMs !== undefined ? options.maxClockSkewMs : cryptoAuth.MAX_CLOCK_SKEW_MS
+    });
+    if (!verification.valid || !verification.payload) {
+      return { valid: false, reason: verification.reason };
+    }
+
+    const payload = verification.payload;
+    if (Object.prototype.hasOwnProperty.call(payload, "pin")) {
+      return { valid: false, reason: "Plaintext PIN rejected inside signed command" };
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, "pin_hash") && payload.pin_hash !== undefined && payload.pin_hash !== null) {
+      if (typeof payload.pin_hash !== "string") {
+        return { valid: false, reason: "Invalid pin_hash format" };
+      }
+      const matchesPinHash = await cryptoAuth.constantTimeEqualSecrets(payload.pin_hash.trim().toLowerCase(), await cryptoAuth.sha256Hex(cleanExpected));
+      if (!matchesPinHash) {
+        return { valid: false, reason: "Mismatched pin_hash" };
+      }
     }
 
     if (typeof payload.cmd !== "string") {
@@ -343,6 +369,8 @@
       cmd: normalizedCmd,
       id: typeof envelope.id === "string" ? envelope.id : "",
       time: typeof envelope.time === "number" ? envelope.time : null,
+      nonce: verification.nonce,
+      ts: verification.ts,
       source: typeof payload.source === "string" ? payload.source.trim() : ""
     };
   }

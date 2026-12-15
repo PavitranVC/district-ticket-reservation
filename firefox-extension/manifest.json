@@ -28,6 +28,7 @@
       "lib/theatres.js",
       "lib/matcher.js",
       "lib/seat_scorer.js",
+      "lib/crypto_auth.js",
       "lib/hold_hygiene.js",
       "lib/pattern_tracker.js",
       "background.js"

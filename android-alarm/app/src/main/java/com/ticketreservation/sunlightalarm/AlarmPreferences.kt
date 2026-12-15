@@ -13,6 +13,10 @@ object AlarmPreferences {
     private const val KEY_REMOTE_PIN = "remote_pin"
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_RECENT_ALERT_IDS = "recent_alert_ids"
+    private const val KEY_TOPIC_LOCKED = "topic_locked"
+    private const val KEY_REQUIRE_SIGNED_ALERTS = "require_signed_alerts"
+    private const val KEY_SEEN_NONCES = "seen_nonces"
+    private const val MAX_PERSISTED_NONCES = 200
 
     const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
     const val DEFAULT_SERVER = "https://ntfy.sh"
@@ -71,6 +75,39 @@ object AlarmPreferences {
     }
 
     fun getCommandTopic(context: Context): String = "${getTopic(context)}-cmd"
+
+    fun isTopicLocked(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_TOPIC_LOCKED, false)
+
+    fun setTopicLocked(context: Context, locked: Boolean) {
+        prefs(context).edit().putBoolean(KEY_TOPIC_LOCKED, locked).apply()
+    }
+
+    fun isRequireSignedAlerts(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_REQUIRE_SIGNED_ALERTS, true)
+
+    fun setRequireSignedAlerts(context: Context, required: Boolean) {
+        prefs(context).edit().putBoolean(KEY_REQUIRE_SIGNED_ALERTS, required).apply()
+    }
+
+    @Synchronized
+    fun getSeenNonces(context: Context): List<String> {
+        val raw = prefs(context).getString(KEY_SEEN_NONCES, "")
+        return AlertIdHistory.parsePersistedIds(raw, null)
+    }
+
+    @Synchronized
+    fun recordSeenNonce(context: Context, nonce: String) {
+        val clean = nonce.trim()
+        if (clean.isEmpty()) return
+        val sp = prefs(context)
+        val updated = AlertIdHistory.appendPersistedId(
+            rawJson = sp.getString(KEY_SEEN_NONCES, ""),
+            newId = clean,
+            maxSize = MAX_PERSISTED_NONCES
+        )
+        sp.edit().putString(KEY_SEEN_NONCES, updated).commit()
+    }
 
     @Synchronized
     fun getLastAlertId(context: Context): String =

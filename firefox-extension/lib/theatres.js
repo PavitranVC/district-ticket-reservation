@@ -153,6 +153,7 @@
     patternWatchEnabled: false,
     remoteControlEnabled: true,
     remotePin: "",
+    topicLocked: false,
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert"
   };
@@ -249,6 +250,12 @@
 
     const rawPin = String(merged.remotePin ?? "").trim();
     merged.remotePin = rawPin || generateRemotePin();
+
+    const hasTopicLocked = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "topicLocked");
+    merged.topicLocked = parseBooleanFlag(
+      hasTopicLocked ? rawConfig.topicLocked : DEFAULT_CONFIG.topicLocked,
+      DEFAULT_CONFIG.topicLocked
+    );
 
     merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);

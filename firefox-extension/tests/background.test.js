@@ -2,6 +2,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { createWatcherController } = require("../background.js");
+const cryptoAuth = require("../lib/crypto_auth.js");
 
 function createMockEnvironment(initialStorage = {}) {
   const storageData = Object.assign({}, initialStorage);
@@ -160,7 +161,8 @@ function createMockEnvironment(initialStorage = {}) {
 }
 
 describe("background remote control SSE, pattern recording & Pattern Watch", () => {
-  it("generates PIN on init, connects EventSource to <topic>-cmd/sse, and rejects wrong/missing PIN", async () => {
+  it("generates PIN on init, connects EventSource to <topic>-cmd/sse, and rejects wrong/plaintext/expired/replayed commands", async () => {
+    const fixedNow = 1797300000000;
     const env = createMockEnvironment({
       watcherConfig: {
         ntfyTopic: "my-dune-topic",
@@ -175,7 +177,8 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
       EventSource: env.FakeEventSource,
       fetch: env.fakeFetch,
       setTimeout: env.fakeSetTimeout,
-      clearTimeout: env.fakeClearTimeout
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
     });
 
     await controller.init();
@@ -186,37 +189,76 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(env.storageData.remoteState.status, "LISTENING");
 
     controller.runtimeState.status = "WATCHING";
-    controller.runtimeState.holdDeadlineAt = Date.now() + 300000;
+    controller.runtimeState.holdDeadlineAt = fixedNow + 300000;
 
-    const wrongPinRes = await controller.handleRemoteSseMessage(
+    // Plaintext PIN must be rejected
+    const plaintextRes = await controller.handleRemoteSseMessage(
       JSON.stringify({
-        id: "e1",
+        id: "e0",
         event: "message",
-        message: JSON.stringify({ cmd: "STOP", pin: "000000", source: "android" })
+        message: JSON.stringify({ cmd: "STOP", pin: "482910", source: "android" })
       })
+    );
+    assert.equal(plaintextRes.ok, false);
+    assert.match(plaintextRes.reason, /Plaintext PIN/i);
+    assert.equal(controller.runtimeState.status, "WATCHING");
+
+    // Signed with wrong PIN must be rejected
+    const wrongSigned = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, "000000", { nowMs: fixedNow });
+    const wrongPinRes = await controller.handleRemoteSseMessage(
+      JSON.stringify({ id: "e1", event: "message", message: wrongSigned })
     );
     assert.equal(wrongPinRes.ok, false);
     assert.equal(controller.runtimeState.status, "WATCHING");
 
-    const missingPinRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({
-        id: "e2",
-        event: "message",
-        message: JSON.stringify({ cmd: "STOP", source: "android" })
-      })
+    // Expired timestamp must be rejected
+    const expiredSigned = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      "482910",
+      { nowMs: fixedNow - 200000 }
     );
-    assert.equal(missingPinRes.ok, false);
+    const expiredRes = await controller.handleRemoteSseMessage(
+      JSON.stringify({ id: "e2", event: "message", message: expiredSigned })
+    );
+    assert.equal(expiredRes.ok, false);
+    assert.match(expiredRes.reason, /skew/i);
+
+    // Tampered payload must be rejected
+    const validStop = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, "482910", { nowMs: fixedNow });
+    const tamperedStop = JSON.parse(validStop);
+    tamperedStop.payload.cmd = "PAUSE";
+    const tamperedRes = await controller.handleRemoteSseMessage(
+      JSON.stringify({ id: "e3", event: "message", message: JSON.stringify(tamperedStop) })
+    );
+    assert.equal(tamperedRes.ok, false);
     assert.equal(controller.runtimeState.status, "WATCHING");
+
+    // Valid signed STOP succeeds, then replaying same nonce (even under a new ntfy id) fails
+    const validSse1 = JSON.stringify({ id: "e4", event: "message", message: validStop });
+    const okRes = await controller.handleRemoteSseMessage(validSse1);
+    assert.equal(okRes.ok, true);
+    assert.equal(controller.runtimeState.status, "IDLE");
+
+    controller.runtimeState.status = "WATCHING";
+    const replayRes = await controller.handleRemoteSseMessage(
+      JSON.stringify({ id: "e5-different-id", event: "message", message: validStop })
+    );
+    assert.equal(replayRes.ok, false);
+    assert.match(replayRes.reason, /Replay/i);
+    assert.equal(controller.runtimeState.status, "WATCHING");
+
     controller.shutdown();
   });
 
-  it("handles PAUSE, RESUME, STATUS, STOP and SSE reconnect backoff", async () => {
+  it("auto-locks topic, handles signed PAUSE/RESUME/STATUS/STOP, signs outbound alerts, and handles SSE reconnect backoff", async () => {
+    const fixedNow = 1797300000000;
+    const pin = "654321";
     const env = createMockEnvironment({
       watcherConfig: {
         ntfyTopic: "my-dune-topic",
         ntfyServer: "https://ntfy.sh",
         remoteControlEnabled: true,
-        remotePin: "654321",
+        remotePin: pin,
         patternWatchEnabled: true
       }
     });
@@ -226,16 +268,19 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
       EventSource: env.FakeEventSource,
       fetch: env.fakeFetch,
       setTimeout: env.fakeSetTimeout,
-      clearTimeout: env.fakeClearTimeout
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
     });
 
     await controller.init();
+    assert.equal(controller.runtimeState.activeConfig.topicLocked, false);
     const es = env.eventSources[0];
     es.emitOpen();
 
-    // Start watcher (runs poll 1 -> records patternHistory & schedules 300-420s Pattern Watch sleep)
+    // Start watcher (auto-locks topicLocked, runs poll 1 -> records patternHistory & schedules 300-420s Pattern Watch sleep)
     await controller.startWatcher(env.storageData.watcherConfig);
     await new Promise((resolve) => globalThis.setTimeout(resolve, 15));
+    assert.equal(env.storageData.watcherConfig.topicLocked, true);
     assert.equal(controller.runtimeState.status, "WATCHING");
     assert.equal(env.storageData.patternHistory.length, 1);
     assert.deepEqual(env.storageData.patternHistory[0].open_dates, ["20 Sun"]);
@@ -245,52 +290,54 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.ok(pollTimers[0].delayMs >= 300000 && pollTimers[0].delayMs <= 448000);
 
     // PAUSE stops poll timer while keeping EventSource alive
+    const pauseEnvelope = await cryptoAuth.signEnvelope({ cmd: "PAUSE", source: "android" }, pin, { nowMs: fixedNow });
     const pauseRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({
-        id: "cmd1",
-        event: "message",
-        message: JSON.stringify({ cmd: "PAUSE", pin: "654321", source: "android" })
-      })
+      JSON.stringify({ id: "cmd1", event: "message", message: pauseEnvelope })
     );
     assert.equal(pauseRes.ok, true);
     assert.equal(controller.runtimeState.status, "PAUSED");
     assert.equal(env.scheduledTimers.size, 0);
     assert.equal(es.closed, false);
 
-    // STATUS posts summary back to main ntfyTopic
+    // STATUS posts signed v1 HMAC-SHA256 summary back to main ntfyTopic
+    const statusEnvelope = await cryptoAuth.signEnvelope({ cmd: "STATUS", source: "android" }, pin, { nowMs: fixedNow });
     const statusRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({
-        id: "cmd2",
-        event: "message",
-        message: JSON.stringify({ cmd: "STATUS", pin: "654321", source: "android" })
-      })
+      JSON.stringify({ id: "cmd2", event: "message", message: statusEnvelope })
     );
     assert.equal(statusRes.ok, true);
     assert.equal(env.fetchCalls.length, 1);
     assert.equal(env.fetchCalls[0].url, "https://ntfy.sh/my-dune-topic");
-    assert.match(env.fetchCalls[0].opts.body, /State: PAUSED/);
-    assert.match(env.fetchCalls[0].opts.body, /Open Dates: 20 Sun/);
+    const statusVerified = await cryptoAuth.verifyEnvelope(env.fetchCalls[0].opts.body, pin, { nowMs: fixedNow });
+    assert.equal(statusVerified.valid, true);
+    assert.match(statusVerified.payload.message, /State: PAUSED/);
+    assert.match(statusVerified.payload.message, /Open Dates: 20 Sun/);
+
+    // TEST_ALARM posts signed v1 HMAC-SHA256 envelope when remotePin is set
+    const testRes = await controller.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: env.storageData.watcherConfig
+    });
+    assert.equal(testRes.ok, true);
+    assert.equal(env.fetchCalls.length, 2);
+    const testVerified = await cryptoAuth.verifyEnvelope(env.fetchCalls[1].opts.body, pin, { nowMs: fixedNow });
+    assert.equal(testVerified.valid, true);
+    assert.equal(testVerified.payload.type, "TEST_ALARM");
+    assert.match(testVerified.payload.title, /TEST: SEAT LOCKED/);
 
     // RESUME restarts polling
+    const resumeEnvelope = await cryptoAuth.signEnvelope({ cmd: "RESUME", source: "android" }, pin, { nowMs: fixedNow });
     const resumeRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({
-        id: "cmd3",
-        event: "message",
-        message: JSON.stringify({ cmd: "RESUME", pin: "654321", source: "android" })
-      })
+      JSON.stringify({ id: "cmd3", event: "message", message: resumeEnvelope })
     );
     assert.equal(resumeRes.ok, true);
     await new Promise((resolve) => globalThis.setTimeout(resolve, 15));
     assert.equal(controller.runtimeState.status, "WATCHING");
 
     // STOP cleans up watcher & hold monitor
-    controller.runtimeState.holdDeadlineAt = Date.now() + 180000;
+    controller.runtimeState.holdDeadlineAt = fixedNow + 180000;
+    const stopEnvelope = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, pin, { nowMs: fixedNow });
     const stopRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({
-        id: "cmd4",
-        event: "message",
-        message: JSON.stringify({ cmd: "STOP", pin: "654321", source: "android" })
-      })
+      JSON.stringify({ id: "cmd4", event: "message", message: stopEnvelope })
     );
     assert.equal(stopRes.ok, true);
     assert.equal(controller.runtimeState.status, "IDLE");

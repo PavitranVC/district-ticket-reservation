@@ -39,16 +39,26 @@ object RemoteCommandSender {
         return normalized
     }
 
-    fun buildCommandPayload(cmd: String, pin: String): String {
+    fun buildCommandPayload(
+        cmd: String,
+        pin: String,
+        nowMs: Long = System.currentTimeMillis(),
+        nonce: String? = null
+    ): String {
         val normalizedCmd = normalizeCommand(cmd)
         val cleanPin = pin.trim()
         require(cleanPin.isNotEmpty()) { "Remote PIN cannot be blank." }
 
-        val json = JSONObject()
-        json.put("cmd", normalizedCmd)
-        json.put("pin", cleanPin)
-        json.put("source", "android")
-        return json.toString()
+        val innerPayload = JSONObject()
+        innerPayload.put("cmd", normalizedCmd)
+        innerPayload.put("pin_hash", CryptoAuth.sha256Hex(cleanPin))
+        innerPayload.put("source", "android")
+        return CryptoAuth.signEnvelope(
+            payload = innerPayload,
+            secret = cleanPin,
+            nowMs = nowMs,
+            nonce = nonce
+        )
     }
 
     fun buildCommandUrl(server: String, commandTopic: String): String {

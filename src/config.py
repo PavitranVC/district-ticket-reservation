@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Optional
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -113,6 +113,7 @@ class NotificationConfig:
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = "district-palazzo-ticket-alert"
     ntfy_token: str | None = None
+    remote_pin: Optional[str] = None
     seat_hold_minutes: int = 8
     notify_on_captcha: bool = True
     notify_on_start: bool = False
@@ -182,6 +183,9 @@ def validate_config(cfg: BotConfig) -> BotConfig:
     cfg.notifications.ntfy_topic = sanitize_ntfy_topic(cfg.notifications.ntfy_topic)
     if not cfg.notifications.ntfy_topic:
         raise ValueError("notifications.ntfy_topic cannot be empty.")
+    if cfg.notifications.remote_pin is not None:
+        cleaned_pin = cfg.notifications.remote_pin.strip()
+        cfg.notifications.remote_pin = cleaned_pin or None
     return cfg
 
 
@@ -240,6 +244,9 @@ def load_config(
     env_server = os.environ.get("NTFY_SERVER")
     if env_server:
         notifications.ntfy_server = env_server.strip()
+    env_pin = os.environ.get("DISTRICT_REMOTE_PIN") or os.environ.get("REMOTE_PIN")
+    if env_pin:
+        notifications.remote_pin = env_pin.strip()
 
     if ntfy_topic_override:
         notifications.ntfy_topic = ntfy_topic_override.strip()

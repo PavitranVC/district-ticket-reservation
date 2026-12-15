@@ -114,8 +114,10 @@ class TestConfigLoading:
     def test_sanitizes_ntfy_topic_across_config_and_notifier(self) -> None:
         assert sanitize_ntfy_topic("  ///my private topic!!  ") == "my-private-topic"
         ncfg = NotificationConfig(ntfy_server="https://ntfy.sh/", ntfy_topic="  /palazzo alert!  ")
+        assert ncfg.remote_pin is None
         payload = build_status_payload(ncfg, title="Ping", message="Hi")
         assert payload.url == "https://ntfy.sh/palazzo-alert"
+        assert payload.body == "Hi"
 
 
 class TestNtfyPayloads:

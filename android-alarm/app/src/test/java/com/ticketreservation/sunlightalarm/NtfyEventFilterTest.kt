@@ -113,4 +113,77 @@ class NtfyEventFilterTest {
         """.trimIndent()
         assertNull(NtfyEventFilter.parseAndFilter(remoteStatusReply))
     }
+
+    @Test
+    fun verifiesSignedAlertsWhenRemotePinIsConfiguredAndDropsForgedOrReplayedMessages() {
+        val now = 1_797_300_000_000L
+        val pin = "482910"
+        val replayCache = NonceReplayCache()
+
+        val inner = org.json.JSONObject()
+            .put("type", "SEAT_LOCKED")
+            .put("title", "SEAT LOCKED: Dune: Part Three (E7)")
+            .put("message", "Theatre: PVR Palazzo\nCheckout: https://www.district.in/checkout/xyz")
+            .put("priority", "urgent")
+            .put("tags", org.json.JSONArray(listOf("rotating_light", "ticket")))
+            .put("click", "https://www.district.in/checkout/xyz")
+            .put("source", "firefox-extension")
+
+        val signedMsg = CryptoAuth.signEnvelope(inner, secret = pin, nowMs = now)
+        val sseFrame = org.json.JSONObject()
+            .put("id", "s1")
+            .put("event", "message")
+            .put("topic", "district-palazzo-dune3-chennai-alert")
+            .put("priority", 5)
+            .put("title", "Forged Outer Header Should Be Ignored")
+            .put("message", signedMsg)
+            .toString()
+
+        val verified = NtfyEventFilter.parseAndFilter(
+            jsonLine = sseFrame,
+            remotePin = pin,
+            requireSignedAlerts = true,
+            replayCache = replayCache,
+            nowMs = now + 1_000L
+        )
+        assertNotNull(verified)
+        assertEquals(true, verified!!.authenticated)
+        assertEquals("SEAT LOCKED: Dune: Part Three (E7)", verified.title)
+        assertEquals("https://www.district.in/checkout/xyz", verified.clickUrl)
+        assertEquals(5, verified.priority)
+
+        // Replay of the exact same signed alert must be silently dropped
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = sseFrame,
+                remotePin = pin,
+                requireSignedAlerts = true,
+                replayCache = replayCache,
+                nowMs = now + 2_000L
+            )
+        )
+
+        // Unsigned forged alert must be dropped when remotePin is set
+        val forgedPlain = """{"id":"f1","event":"message","priority":5,"title":"SEAT LOCKED","message":"Fake"}"""
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = forgedPlain,
+                remotePin = pin,
+                requireSignedAlerts = true,
+                replayCache = replayCache,
+                nowMs = now + 2_000L
+            )
+        )
+
+        // Wrong PIN must drop valid signed message
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = sseFrame,
+                remotePin = "000000",
+                requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L
+            )
+        )
+    }
 }

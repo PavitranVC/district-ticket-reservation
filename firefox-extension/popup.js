@@ -14,6 +14,7 @@
   const matcher = globalThis.DistrictMatcher;
   const holdHygiene = globalThis.DistrictHoldHygiene;
   const patternTracker = globalThis.DistrictPatternTracker;
+  const cryptoAuth = globalThis.DistrictCryptoAuth;
 
   const els = {
     statusBadge: document.getElementById("statusBadge"),
@@ -48,6 +49,12 @@
     patternFeedback: document.getElementById("patternFeedback"),
     ntfyTopic: document.getElementById("ntfyTopic"),
     ntfyServer: document.getElementById("ntfyServer"),
+    toggleTopicLockBtn: document.getElementById("toggleTopicLockBtn"),
+    topicUnlockBox: document.getElementById("topicUnlockBox"),
+    topicUnlockPinInput: document.getElementById("topicUnlockPinInput"),
+    confirmUnlockTopicBtn: document.getElementById("confirmUnlockTopicBtn"),
+    cancelUnlockTopicBtn: document.getElementById("cancelUnlockTopicBtn"),
+    topicLockStatusText: document.getElementById("topicLockStatusText"),
     remoteControlEnabled: document.getElementById("remoteControlEnabled"),
     remotePin: document.getElementById("remotePin"),
     regeneratePinBtn: document.getElementById("regeneratePinBtn"),
@@ -91,7 +98,8 @@
       patternWatchEnabled: Boolean(els.patternWatchEnabled.checked),
       remoteControlEnabled: Boolean(els.remoteControlEnabled.checked),
       remotePin: els.remotePin.value.trim(),
-      ntfyTopic: sanitizeNtfyTopic(els.ntfyTopic.value),
+      topicLocked: Boolean(currentConfig.topicLocked),
+      ntfyTopic: els.ntfyTopic.disabled ? currentConfig.ntfyTopic : sanitizeNtfyTopic(els.ntfyTopic.value),
       ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
     };
   }
@@ -117,8 +125,47 @@
     els.remotePin.value = currentConfig.remotePin;
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
+    renderTopicLockUi(currentConfig, currentState);
     renderRemoteState(currentRemoteState, currentConfig);
     renderTheatreList();
+  }
+
+  function isActiveWatcherStatus(status) {
+    return ["WATCHING", "CHECKING", "HOLD_MONITORING", "COOLING_DOWN", "PAUSED"].includes(
+      String(status || "").toUpperCase()
+    );
+  }
+
+  function renderTopicLockUi(cfg, state) {
+    const effectiveCfg = cfg || currentConfig;
+    const isLocked = Boolean(effectiveCfg && effectiveCfg.topicLocked);
+    const hasPin = Boolean(effectiveCfg && String(effectiveCfg.remotePin || "").trim());
+    const activeWatcher = isActiveWatcherStatus(state && state.status);
+
+    els.ntfyTopic.disabled = isLocked;
+    els.toggleTopicLockBtn.textContent = isLocked ? "Unlock Topic" : "Lock Topic";
+    els.remotePin.disabled = isLocked && hasPin;
+    els.regeneratePinBtn.disabled = isLocked && hasPin;
+
+    if (!isLocked && els.topicUnlockBox) {
+      els.topicUnlockBox.classList.add("hidden");
+    }
+
+    if (!els.topicLockStatusText) return;
+    if (!hasPin) {
+      els.topicLockStatusText.className = "topic-lock-status warn";
+      els.topicLockStatusText.textContent = isLocked
+        ? "Topic locked • Unsigned mode (no Remote PIN)"
+        : "Unsigned mode (set Remote PIN for HMAC-SHA256)";
+    } else if (isLocked) {
+      els.topicLockStatusText.className = "topic-lock-status locked";
+      els.topicLockStatusText.textContent = activeWatcher
+        ? "Topic auto-locked while watcher active • HMAC-SHA256 signing ON"
+        : "Topic locked (PIN required to unlock) • HMAC-SHA256 signing ON";
+    } else {
+      els.topicLockStatusText.className = "topic-lock-status";
+      els.topicLockStatusText.textContent = "Topic unlocked • HMAC-SHA256 signing ON";
+    }
   }
 
   function getVisibleTheatres() {
@@ -226,16 +273,22 @@
   }
 
   function renderState(state) {
+    const prevStatus = String((currentState && currentState.status) || "IDLE").toUpperCase();
     currentState = state || { status: "IDLE", statusText: "Ready" };
     const status = String(currentState.status || "IDLE").toUpperCase();
     els.statusBadge.textContent = status.replace(/_/g, " ");
     els.statusBadge.className = `badge badge-${status.toLowerCase()}`;
     els.statusDetail.textContent = currentState.statusText || "Ready";
 
+    if (isActiveWatcherStatus(status) && !isActiveWatcherStatus(prevStatus) && !currentConfig.topicLocked) {
+      currentConfig.topicLocked = true;
+    }
+
     const isRunning = ["WATCHING", "CHECKING", "HOLD_MONITORING", "COOLING_DOWN"].includes(status);
     const isStoppable = isRunning || status === "PAUSED";
     els.startBtn.disabled = isRunning;
     els.stopBtn.disabled = !isStoppable;
+    renderTopicLockUi(currentConfig, currentState);
     updateCountdown();
   }
 
@@ -413,12 +466,82 @@
     }
 
     els.regeneratePinBtn.addEventListener("click", async () => {
+      if (currentConfig.topicLocked && currentConfig.remotePin) return;
       els.remotePin.value = generateRemotePin();
       await persistConfig({ syncPinField: true });
       try {
         await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: currentConfig });
       } catch (_) {
         // Ignore if background is sleeping
+      }
+    });
+
+    async function setTopicLockedAndSave(locked) {
+      currentConfig.topicLocked = Boolean(locked);
+      await persistConfig({ syncTopicField: true, syncPinField: true });
+      renderTopicLockUi(currentConfig, currentState);
+      try {
+        await browser.runtime.sendMessage({ type: "CONFIG_UPDATED", config: currentConfig });
+      } catch (_) {
+        // Ignore if background is sleeping
+      }
+    }
+
+    async function verifyAndUnlockTopic() {
+      const expectedPin = String(currentConfig.remotePin || "").trim();
+      if (!expectedPin) {
+        await setTopicLockedAndSave(false);
+        return;
+      }
+      const enteredPin = String(els.topicUnlockPinInput.value || "").trim();
+      if (!enteredPin) {
+        els.topicLockStatusText.className = "topic-lock-status warn";
+        els.topicLockStatusText.textContent = "Enter Remote PIN to unlock topic";
+        els.topicUnlockPinInput.focus();
+        return;
+      }
+      const matches = cryptoAuth
+        ? await cryptoAuth.constantTimeEqualSecrets(enteredPin, expectedPin)
+        : enteredPin === expectedPin;
+      if (!matches) {
+        els.topicLockStatusText.className = "topic-lock-status warn";
+        els.topicLockStatusText.textContent = "Incorrect Remote PIN — topic remains locked";
+        els.topicUnlockPinInput.select();
+        return;
+      }
+      els.topicUnlockPinInput.value = "";
+      els.topicUnlockBox.classList.add("hidden");
+      await setTopicLockedAndSave(false);
+    }
+
+    els.toggleTopicLockBtn.addEventListener("click", async () => {
+      if (!currentConfig.topicLocked) {
+        await setTopicLockedAndSave(true);
+        return;
+      }
+      if (!String(currentConfig.remotePin || "").trim()) {
+        await setTopicLockedAndSave(false);
+        return;
+      }
+      els.topicUnlockPinInput.value = "";
+      els.topicUnlockBox.classList.remove("hidden");
+      els.topicUnlockPinInput.focus();
+    });
+
+    els.confirmUnlockTopicBtn.addEventListener("click", verifyAndUnlockTopic);
+    els.cancelUnlockTopicBtn.addEventListener("click", () => {
+      els.topicUnlockPinInput.value = "";
+      els.topicUnlockBox.classList.add("hidden");
+      renderTopicLockUi(currentConfig, currentState);
+    });
+    els.topicUnlockPinInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        verifyAndUnlockTopic();
+      } else if (ev.key === "Escape") {
+        els.topicUnlockPinInput.value = "";
+        els.topicUnlockBox.classList.add("hidden");
+        renderTopicLockUi(currentConfig, currentState);
       }
     });
 
@@ -487,6 +610,10 @@
         showInlineValidationError(err);
         return;
       }
+      currentConfig.topicLocked = true;
+      normalized.topicLocked = true;
+      await browser.storage.local.set({ watcherConfig: normalized });
+      renderTopicLockUi(normalized, currentState);
       try {
         await browser.runtime.sendMessage({ type: "START_WATCHER", config: normalized });
       } catch (sendErr) {
@@ -528,6 +655,14 @@
 
     browser.storage.onChanged.addListener(async (changes, area) => {
       if (area !== "local") return;
+      if (changes.watcherConfig && changes.watcherConfig.newValue) {
+        currentConfig = normalizeConfig(changes.watcherConfig.newValue);
+        if (els.ntfyTopic.value !== currentConfig.ntfyTopic) {
+          els.ntfyTopic.value = currentConfig.ntfyTopic;
+        }
+        renderTopicLockUi(currentConfig, currentState);
+        renderRemoteState(currentRemoteState, currentConfig);
+      }
       if (changes.watcherState) renderState(changes.watcherState.newValue);
       if (changes.remoteState) renderRemoteState(changes.remoteState.newValue, currentConfig);
       if (changes.watcherLogs) renderLogs(changes.watcherLogs.newValue);

@@ -4,20 +4,22 @@
       require("./lib/theatres.js"),
       require("./lib/matcher.js"),
       require("./lib/hold_hygiene.js"),
-      require("./lib/pattern_tracker.js")
+      require("./lib/pattern_tracker.js"),
+      require("./lib/crypto_auth.js")
     );
   } else {
     const mod = factory(
       root.DistrictTheatres,
       root.DistrictMatcher,
       root.DistrictHoldHygiene,
-      root.DistrictPatternTracker
+      root.DistrictPatternTracker,
+      root.DistrictCryptoAuth
     );
     const controller = mod.createWatcherController();
     controller.init();
     root.DistrictBackground = controller;
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, holdHygiene, patternTracker) {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, holdHygiene, patternTracker, cryptoAuth) {
   "use strict";
 
   const {
@@ -46,6 +48,7 @@
     let remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
     let activeRemoteKey = "";
     const seenRemoteIds = new Set();
+    const remoteReplayCache = cryptoAuth ? cryptoAuth.createNonceReplayCache({ maxSize: 256 }) : null;
 
     const runtimeState = {
       status: "IDLE",
@@ -152,7 +155,7 @@
       }
     }
 
-    async function sendNtfy(config, { title, body, priority = "urgent", tags = "rotating_light,ticket", clickUrl = "" }) {
+    async function sendNtfy(config, { title, body, priority = "urgent", tags = "rotating_light,ticket", clickUrl = "", alertType = "ALERT" }) {
       const topic = sanitizeNtfyTopic(config && config.ntfyTopic);
       const server = String((config && config.ntfyServer) || "https://ntfy.sh").trim().replace(/\/+$/, "");
       if (!topic) {
@@ -160,6 +163,20 @@
       }
       if (!fetchFn) {
         throw new Error("fetch API unavailable.");
+      }
+      const cleanPin = String((config && config.remotePin) || "").trim();
+      let wireBody = body;
+      if (cleanPin && cryptoAuth) {
+        const innerPayload = {
+          type: alertType,
+          title: String(title || ""),
+          message: String(body || ""),
+          priority: String(priority || "urgent"),
+          tags: String(tags || "").split(",").map((s) => s.trim()).filter(Boolean),
+          click: String(clickUrl || ""),
+          source: "firefox-extension"
+        };
+        wireBody = await cryptoAuth.signEnvelope(innerPayload, cleanPin, { nowMs: nowFn() });
       }
       const url = `${server}/${encodeURIComponent(topic)}`;
       const headers = {
@@ -175,7 +192,7 @@
       const resp = await fetchFn(url, {
         method: "POST",
         headers,
-        body
+        body: wireBody
       });
       if (!resp.ok) {
         throw new Error(`ntfy HTTP ${resp.status}`);
@@ -466,6 +483,7 @@
         await trySendNtfyAndLog(
           norm,
           {
+            alertType: "HOLD_EXPIRED",
             title: "HOLD EXPIRED — Re-booking...",
             priority: "urgent",
             tags: "warning,rotating_light,ticket",
@@ -581,6 +599,7 @@
         await trySendNtfyAndLog(
           config,
           {
+            alertType: "CAPTCHA",
             title: "CAPTCHA / Verification needed (Extension)",
             priority: "urgent",
             tags: "warning,shield,lock",
@@ -613,6 +632,7 @@
         await trySendNtfyAndLog(
           config,
           {
+            alertType: "BOOKING_CONFIRMED",
             title: `BOOKING CONFIRMED: ${meta.movie || "Ticket"} (${seatSummary})`,
             priority: "high",
             tags: "white_check_mark,ticket,cinema",
@@ -695,6 +715,7 @@
       await trySendNtfyAndLog(
         norm,
         {
+          alertType: "SEAT_LOCKED",
           title: `SEAT LOCKED: ${res.movie || "Ticket"} (${seatSummary})`,
           priority: "urgent",
           tags: "rotating_light,ticket,cinema",
@@ -787,6 +808,7 @@
         await trySendNtfyAndLog(
           config,
           {
+            alertType: "CAPTCHA",
             title: "CAPTCHA / Verification needed (Extension)",
             priority: "urgent",
             tags: "warning,shield,lock",
@@ -823,6 +845,7 @@
         await trySendNtfyAndLog(
           config,
           {
+            alertType: "LOGIN_REQUIRED",
             title: "LOGIN REQUIRED on District.in",
             priority: "urgent",
             tags: "warning,lock",
@@ -1015,6 +1038,7 @@
       activeCycleToken += 1;
       const cycleToken = activeCycleToken;
       const cfg = normalizeConfig(rawConfig || runtimeState.activeConfig || DEFAULT_CONFIG);
+      cfg.topicLocked = true;
       runtimeState.activeConfig = cfg;
       runtimeState.pollCount = 0;
       runtimeState.pendingShowMeta = null;
@@ -1088,6 +1112,7 @@
       });
 
       await sendNtfy(cfg, {
+        alertType: "REMOTE_STATUS",
         title: `Bot Status: ${runtimeState.status}`,
         priority: "default",
         tags: "remote-status,information_source",
@@ -1109,7 +1134,10 @@
         return { ok: false, ignored: true, reason: "Remote control disabled" };
       }
 
-      const parsed = holdHygiene.parseAndValidateRemoteCommand(rawData, norm.remotePin);
+      const parsed = await holdHygiene.parseAndValidateRemoteCommand(rawData, norm.remotePin, {
+        replayCache: remoteReplayCache,
+        nowMs: nowFn()
+      });
       if (!parsed.valid) {
         if (parsed.ignore) {
           return { ok: false, ignored: true, reason: parsed.reason };
@@ -1117,6 +1145,10 @@
         await appendLog(`Rejected remote command (${parsed.reason}).`, "warn");
         await syncRemoteState({ lastError: parsed.reason });
         return { ok: false, reason: parsed.reason };
+      }
+
+      if (parsed.nonce && remoteReplayCache && browserApi && browserApi.storage && browserApi.storage.local) {
+        await browserApi.storage.local.set({ seenNonces: remoteReplayCache.snapshot() });
       }
 
       if (parsed.id) {
@@ -1163,6 +1195,11 @@
 
       if (parsed.cmd === "RESUME") {
         if (runtimeState.status === "PAUSED") {
+          norm.topicLocked = true;
+          runtimeState.activeConfig = norm;
+          if (browserApi && browserApi.storage && browserApi.storage.local) {
+            await browserApi.storage.local.set({ watcherConfig: norm });
+          }
           clearPollTimer();
           activeCycleToken += 1;
           const cycleToken = activeCycleToken;
@@ -1335,6 +1372,7 @@
         const firstMovie = matcher.parseCommaList(cfg.movieNames)[0] || "District Ticket";
         try {
           const url = await sendNtfy(cfg, {
+            alertType: "TEST_ALARM",
             title: `TEST: SEAT LOCKED: ${firstMovie} (E7)`,
             priority: "urgent",
             tags: "rotating_light,ticket,cinema,test",
@@ -1387,7 +1425,10 @@
       });
 
       if (browserApi.storage && browserApi.storage.local) {
-        const stored = await browserApi.storage.local.get("watcherConfig");
+        const stored = await browserApi.storage.local.get(["watcherConfig", "seenNonces"]);
+        if (remoteReplayCache && Array.isArray(stored.seenNonces)) {
+          remoteReplayCache.seed(stored.seenNonces);
+        }
         const rawStored = stored.watcherConfig;
         const hadPin = Boolean(rawStored && String(rawStored.remotePin || "").trim());
         const initialCfg = normalizeConfig(rawStored || DEFAULT_CONFIG);

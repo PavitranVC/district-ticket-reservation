@@ -8,6 +8,7 @@ from urllib.parse import quote
 import httpx
 
 from src.config import NotificationConfig, sanitize_ntfy_topic
+from src.crypto_auth import sign_envelope
 
 
 logger = logging.getLogger("ticket_bot.notifier")
@@ -54,7 +55,35 @@ def _base_headers(
             headers["Click"] = ascii_click
     if cfg.ntfy_token:
         headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    if (cfg.remote_pin or "").strip():
+        headers["Content-Type"] = "text/plain; charset=utf-8"
     return headers
+
+
+def _finalize_body(
+    cfg: NotificationConfig,
+    *,
+    alert_type: str,
+    title: str,
+    body: str,
+    priority: str,
+    tags: str,
+    click_url: str | None = None,
+) -> str:
+    """Sign alert body in a v1 HMAC-SHA256 envelope when ``remote_pin`` is configured."""
+    pin = (cfg.remote_pin or "").strip()
+    if not pin:
+        return body
+    payload = {
+        "type": alert_type,
+        "title": title,
+        "message": body,
+        "priority": priority,
+        "tags": [t.strip() for t in tags.split(",") if t.strip()],
+        "click": click_url or "",
+        "source": "python-bot",
+    }
+    return sign_envelope(payload, pin)
 
 
 def build_seat_locked_payload(
@@ -91,7 +120,17 @@ def build_seat_locked_payload(
     if checkout_url:
         lines.append(f"Checkout URL: {checkout_url}")
 
-    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+    plain_body = "\n".join(lines)
+    signed_body = _finalize_body(
+        cfg,
+        alert_type="SEAT_LOCKED",
+        title=f"SEAT LOCKED: {movie} ({seat_label})",
+        body=plain_body,
+        priority="urgent",
+        tags="rotating_light,ticket,cinema",
+        click_url=checkout_url,
+    )
+    return NtfyPayload(url=url, headers=headers, body=signed_body)
 
 
 def build_booking_confirmed_payload(
@@ -126,7 +165,17 @@ def build_booking_confirmed_payload(
     if confirmation_url:
         lines.append(f"Confirmation URL: {confirmation_url}")
 
-    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+    plain_body = "\n".join(lines)
+    signed_body = _finalize_body(
+        cfg,
+        alert_type="BOOKING_CONFIRMED",
+        title=f"BOOKING CONFIRMED: {movie} ({seat_label})",
+        body=plain_body,
+        priority="high",
+        tags="white_check_mark,ticket,cinema",
+        click_url=confirmation_url,
+    )
+    return NtfyPayload(url=url, headers=headers, body=signed_body)
 
 
 def build_hold_expired_payload(
@@ -165,7 +214,17 @@ def build_hold_expired_payload(
     else:
         lines.append("Auto-rebook disabled: watcher stopped cleanly.")
 
-    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+    plain_body = "\n".join(lines)
+    signed_body = _finalize_body(
+        cfg,
+        alert_type="HOLD_EXPIRED",
+        title=title,
+        body=plain_body,
+        priority="urgent" if auto_rebook else "high",
+        tags="warning,rotating_light,ticket",
+        click_url=resume_url,
+    )
+    return NtfyPayload(url=url, headers=headers, body=signed_body)
 
 
 def build_captcha_payload(
@@ -193,7 +252,17 @@ def build_captcha_payload(
         lines.append(f"Page: {page_url}")
     lines.append("Please solve the verification directly in the open Firefox window.")
 
-    return NtfyPayload(url=url, headers=headers, body="\n".join(lines))
+    plain_body = "\n".join(lines)
+    signed_body = _finalize_body(
+        cfg,
+        alert_type="CAPTCHA",
+        title=f"CAPTCHA / Verification needed ({mode.upper()})",
+        body=plain_body,
+        priority="urgent",
+        tags="warning,shield,lock",
+        click_url=page_url or None,
+    )
+    return NtfyPayload(url=url, headers=headers, body=signed_body)
 
 
 def build_status_payload(
@@ -212,7 +281,15 @@ def build_status_payload(
         priority=priority,
         tags=tags,
     )
-    return NtfyPayload(url=url, headers=headers, body=message)
+    signed_body = _finalize_body(
+        cfg,
+        alert_type="STATUS",
+        title=title,
+        body=message,
+        priority=priority,
+        tags=tags,
+    )
+    return NtfyPayload(url=url, headers=headers, body=signed_body)
 
 
 async def send_ntfy(payload: NtfyPayload, timeout_seconds: float = 10.0) -> bool:

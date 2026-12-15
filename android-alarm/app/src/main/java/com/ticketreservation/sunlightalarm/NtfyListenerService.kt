@@ -58,6 +58,7 @@ class NtfyListenerService : Service() {
         fun startService(context: Context, disableOnFailure: Boolean = true): Boolean {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, true)
+            AlarmPreferences.setTopicLocked(appContext, true)
             val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_START
             }
@@ -120,6 +121,7 @@ class NtfyListenerService : Service() {
     private val running = AtomicBoolean(false)
     private val streamGeneration = AtomicLong(0L)
     private val seenIds = LinkedHashSet<String>()
+    private val nonceReplayCache = NonceReplayCache()
     private val cursorTracker = SseCursorTracker()
     private val reconnectLock = Object()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -163,6 +165,7 @@ class NtfyListenerService : Service() {
                 seenIds.remove(first)
             }
         }
+        nonceReplayCache.seed(AlarmPreferences.getSeenNonces(this))
         registerDefaultNetworkCallback()
     }
 
@@ -505,7 +508,15 @@ class NtfyListenerService : Service() {
         cursorTracker.recordFrame(frame)
         if (!SseCursorTracker.isMessageFrame(frame)) return
 
-        val payload = NtfyEventFilter.parseAndFilter(frame.data) ?: return
+        val remotePin = AlarmPreferences.getRemotePin(this)
+        val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+        val payload = NtfyEventFilter.parseAndFilter(
+            jsonLine = frame.data,
+            remotePin = remotePin,
+            requireSignedAlerts = requireSigned,
+            replayCache = nonceReplayCache,
+            onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(this, nonce) }
+        ) ?: return
         if (payload.id.isNotBlank()) {
             synchronized(seenIds) {
                 if (seenIds.contains(payload.id)) return
