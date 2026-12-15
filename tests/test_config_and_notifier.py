@@ -10,9 +10,15 @@ from src.config import BotConfig, NotificationConfig, load_config, sanitize_ntfy
 from src.notifier import (
     build_booking_confirmed_payload,
     build_captcha_payload,
+    build_discord_request,
     build_hold_expired_payload,
+    build_pushover_request,
+    build_resend_email_request,
     build_seat_locked_payload,
     build_status_payload,
+    build_telegram_request,
+    build_whatsapp_request,
+    send_all_notifications,
     send_ntfy,
 )
 
@@ -31,6 +37,12 @@ class TestConfigLoading:
         assert cfg.polling.zero_sleep_on_match is True
         assert cfg.polling.auto_rebook_on_expire is True
         assert cfg.notifications.seat_hold_minutes == 8
+        assert cfg.notifications.telegram_enabled is False
+        assert cfg.notifications.discord_enabled is False
+        assert cfg.notifications.pushover_enabled is False
+        assert cfg.notifications.email_enabled is False
+        assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.laptop_chime_enabled is False
         assert cfg.safety.stop_at_checkout is True
         assert any("Dune" in name for name in cfg.target.movie_names)
         assert cfg.browser.profile_dir == "./ff_profile"
@@ -42,6 +54,12 @@ class TestConfigLoading:
         assert cfg.target.seat_count == 1
         assert cfg.polling.auto_rebook_on_expire is True
         assert cfg.notifications.seat_hold_minutes == 8
+        assert cfg.notifications.telegram_enabled is False
+        assert cfg.notifications.discord_enabled is False
+        assert cfg.notifications.pushover_enabled is False
+        assert cfg.notifications.email_enabled is False
+        assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.laptop_chime_enabled is False
         assert cfg.safety.stop_at_checkout is True
         assert cfg.browser.profile_dir == "./ff_profile"
 
@@ -255,3 +273,235 @@ class TestNtfyPayloads:
         )
         ok = asyncio.run(send_ntfy(payload))
         assert ok is False
+
+
+class TestBackupNotificationChannels:
+    def test_builders_for_telegram_discord_pushover_resend_whatsapp(self) -> None:
+        ncfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            telegram_enabled=True,
+            telegram_bot_token="123456:ABC-bot",
+            telegram_chat_id="999000",
+            discord_enabled=True,
+            discord_webhook_url="https://discord.com/api/webhooks/111/hooktok",
+            pushover_enabled=True,
+            pushover_app_token="app-tok",
+            pushover_user_key="usr-key",
+            pushover_priority=2,
+            email_enabled=True,
+            resend_api_key="re_12345",
+            email_to="buyer@example.com, backup@example.com",
+            email_from="onboarding@resend.dev",
+            whatsapp_enabled=True,
+            whatsapp_phone="+91 98765-43210",
+            whatsapp_api_key="wa-secret",
+        )
+
+        tg = build_telegram_request(ncfg, title="SEAT LOCKED", message="H15 locked", click_url="https://district.in/c")
+        assert tg is not None
+        assert tg.url == "https://api.telegram.org/bot123456:ABC-bot/sendMessage"
+        assert tg.json_body["chat_id"] == "999000"
+        assert "SEAT LOCKED" in tg.json_body["text"]
+
+        dc = build_discord_request(
+            ncfg,
+            title="SEAT LOCKED",
+            message="H15 locked",
+            priority="urgent",
+            click_url="https://district.in/c",
+            alert_type="SEAT_LOCKED",
+        )
+        assert dc is not None
+        assert dc.url == "https://discord.com/api/webhooks/111/hooktok"
+        assert dc.json_body["embeds"][0]["title"] == "SEAT LOCKED"
+        assert dc.json_body["embeds"][0]["url"] == "https://district.in/c"
+
+        po = build_pushover_request(ncfg, title="SEAT LOCKED", message="H15 locked", click_url="https://district.in/c")
+        assert po is not None
+        assert po.url == "https://api.pushover.net/1/messages.json"
+        assert po.json_body["priority"] == 2
+        assert po.json_body["retry"] == 30
+        assert po.json_body["expire"] == 300
+
+        em = build_resend_email_request(ncfg, title="SEAT LOCKED", message="H15 locked")
+        assert em is not None
+        assert em.url == "https://api.resend.com/emails"
+        assert em.headers["Authorization"] == "Bearer re_12345"
+        assert em.json_body["from"] == "onboarding@resend.dev"
+        assert em.json_body["to"] == ["buyer@example.com", "backup@example.com"]
+
+        wa = build_whatsapp_request(ncfg, title="SEAT LOCKED", message="H15 locked")
+        assert wa is not None
+        assert wa.method == "GET"
+        assert wa.url == "https://api.callmebot.com/whatsapp.php"
+        assert wa.params == {
+            "phone": "+919876543210",
+            "text": "SEAT LOCKED\n\nH15 locked",
+            "apikey": "wa-secret",
+        }
+
+    def test_send_all_notifications_parallel_mock_transport_with_encrypted_ntfy_and_error_isolation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured_requests: list[tuple[str, str, dict[str, str], dict[str, str], bytes]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_requests.append(
+                (
+                    request.method,
+                    str(request.url),
+                    dict(request.headers),
+                    dict(request.url.params),
+                    request.content,
+                )
+            )
+            if "discord.com" in str(request.url):
+                return httpx.Response(500, text="discord down")
+            return httpx.Response(200, json={"ok": True})
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+
+        ncfg = NotificationConfig(
+            ntfy_topic="dune-encrypted-topic",
+            auth_key="dtk_" + ("ab" * 32),
+            telegram_enabled=True,
+            telegram_bot_token="123:tg",
+            telegram_chat_id="777",
+            discord_enabled=True,
+            discord_webhook_url="https://discord.com/api/webhooks/1/tok",
+            pushover_enabled=True,
+            pushover_app_token="po-app",
+            pushover_user_key="po-usr",
+            pushover_priority=2,
+            email_enabled=True,
+            resend_api_key="re_tok",
+            email_to="user@example.com",
+            email_from="onboarding@resend.dev",
+            whatsapp_enabled=True,
+            whatsapp_phone="+919876543210",
+            whatsapp_api_key="cmb-api-key",
+            laptop_chime_enabled=False,
+        )
+
+        payload = build_seat_locked_payload(
+            ncfg,
+            movie="Dune: Part Three",
+            theatre="PVR Palazzo",
+            showtime="01:05 PM",
+            seat_label="H15",
+            tier_label="ELITE",
+            date_label="27 Dec",
+            format_label="IMAX 2D",
+            checkout_url="https://www.district.in/checkout/1",
+        )
+        results = asyncio.run(send_all_notifications(ncfg, payload))
+
+        assert results["ntfy"] is True
+        assert results["telegram"] is True
+        assert results["discord"] is False
+        assert results["pushover"] is True
+        assert results["email"] is True
+        assert results["whatsapp"] is True
+        assert "laptop_chime" not in results
+
+        assert len(captured_requests) == 6
+        urls = [r[1] for r in captured_requests]
+        assert any("https://ntfy.sh/dune-encrypted-topic" == u for u in urls)
+        assert any("https://api.telegram.org/bot123:tg/sendMessage" == u for u in urls)
+        assert any("https://discord.com/api/webhooks/1/tok" == u for u in urls)
+        assert any("https://api.pushover.net/1/messages.json" == u for u in urls)
+        assert any("https://api.resend.com/emails" == u for u in urls)
+        assert any(u.startswith("https://api.callmebot.com/whatsapp.php?") for u in urls)
+
+        # Backup channels receive plaintext movie/seat details even when ntfy is E2E encrypted
+        tg_req = next(r for r in captured_requests if "api.telegram.org" in r[1])
+        tg_body = json.loads(tg_req[4].decode("utf-8"))
+        assert "Dune: Part Three" in tg_body["text"]
+        assert "H15" in tg_body["text"]
+
+        ntfy_req = next(r for r in captured_requests if "ntfy.sh" in r[1])
+        assert "Dune: Part Three" not in ntfy_req[4].decode("utf-8")
+
+        po_req = next(r for r in captured_requests if "api.pushover.net" in r[1])
+        po_body = json.loads(po_req[4].decode("utf-8"))
+        assert po_body["priority"] == 2
+        assert po_body["retry"] == 30
+        assert po_body["expire"] == 300
+
+        em_req = next(r for r in captured_requests if "api.resend.com" in r[1])
+        assert em_req[2]["authorization"] == "Bearer re_tok"
+
+        wa_req = next(r for r in captured_requests if "api.callmebot.com" in r[1])
+        assert wa_req[0] == "GET"
+        assert wa_req[3]["phone"] == "+919876543210"
+        assert wa_req[3]["apikey"] == "cmb-api-key"
+        assert "Dune: Part Three" in wa_req[3]["text"]
+
+    def test_optional_smtp_fallback_chime_and_missing_credential_skipping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        smtp_sent: list[tuple[str, str, str]] = []
+
+        class FakeSMTP:
+            def __init__(self, host: str, port: int, timeout: float = 10.0) -> None:
+                self.host = host
+                self.port = port
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def starttls(self) -> None:
+                pass
+
+            def login(self, _u: str, _p: str) -> None:
+                pass
+
+            def send_message(self, msg) -> None:
+                smtp_sent.append((self.host, msg["Subject"], msg.get_content()))
+
+        chime_calls = {"count": 0}
+
+        async def fake_chime() -> bool:
+            chime_calls["count"] += 1
+            return True
+
+        monkeypatch.setattr("src.notifier.smtplib.SMTP", FakeSMTP)
+        monkeypatch.setattr("src.notifier.play_laptop_chime", fake_chime)
+
+        ncfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            telegram_enabled=True,
+            telegram_bot_token=None,  # missing -> skipped cleanly as False
+            email_enabled=True,
+            email_to="buyer@example.com",
+            smtp_host="smtp.example.com",
+            smtp_port=587,
+            smtp_username="u",
+            smtp_password="p",
+            laptop_chime_enabled=True,
+        )
+        results = asyncio.run(
+            send_all_notifications(
+                ncfg,
+                title="SEAT LOCKED: Dune",
+                message="H15 locked",
+                alert_type="SEAT_LOCKED",
+            )
+        )
+        assert results["telegram"] is False
+        assert results["email"] is True
+        assert results["laptop_chime"] is True
+        assert chime_calls["count"] == 1
+        assert len(smtp_sent) == 1
+        assert smtp_sent[0][0] == "smtp.example.com"
+        assert smtp_sent[0][1] == "SEAT LOCKED: Dune"

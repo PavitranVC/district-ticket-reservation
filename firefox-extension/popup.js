@@ -16,6 +16,7 @@
   const patternTracker = globalThis.DistrictPatternTracker;
   const cryptoAuth = globalThis.DistrictCryptoAuth;
   const qrCode = globalThis.DistrictQrCode;
+  const multiNotifier = globalThis.DistrictMultiNotifier;
 
   const QR_TTL_SECONDS = 30;
 
@@ -72,6 +73,25 @@
     pairingFeedbackText: document.getElementById("pairingFeedbackText"),
     remoteCmdTopicText: document.getElementById("remoteCmdTopicText"),
     remoteSseBadge: document.getElementById("remoteSseBadge"),
+    backupChannelsDetails: document.getElementById("backupChannelsDetails"),
+    backupActiveBadge: document.getElementById("backupActiveBadge"),
+    laptopChimeEnabled: document.getElementById("laptopChimeEnabled"),
+    telegramEnabled: document.getElementById("telegramEnabled"),
+    telegramBotToken: document.getElementById("telegramBotToken"),
+    telegramChatId: document.getElementById("telegramChatId"),
+    discordEnabled: document.getElementById("discordEnabled"),
+    discordWebhookUrl: document.getElementById("discordWebhookUrl"),
+    pushoverEnabled: document.getElementById("pushoverEnabled"),
+    pushoverAppToken: document.getElementById("pushoverAppToken"),
+    pushoverUserKey: document.getElementById("pushoverUserKey"),
+    pushoverPriority: document.getElementById("pushoverPriority"),
+    emailEnabled: document.getElementById("emailEnabled"),
+    resendApiKey: document.getElementById("resendApiKey"),
+    emailTo: document.getElementById("emailTo"),
+    emailFrom: document.getElementById("emailFrom"),
+    whatsappEnabled: document.getElementById("whatsappEnabled"),
+    whatsappPhone: document.getElementById("whatsappPhone"),
+    whatsappApiKey: document.getElementById("whatsappApiKey"),
     startBtn: document.getElementById("startBtn"),
     stopBtn: document.getElementById("stopBtn"),
     testAlarmBtn: document.getElementById("testAlarmBtn"),
@@ -183,8 +203,39 @@
       remotePin: activeKey,
       topicLocked: Boolean(currentConfig.topicLocked),
       ntfyTopic: els.ntfyTopic.disabled ? currentConfig.ntfyTopic : sanitizeNtfyTopic(els.ntfyTopic.value),
-      ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, "")
+      ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, ""),
+      laptopChimeEnabled: els.laptopChimeEnabled ? Boolean(els.laptopChimeEnabled.checked) : DEFAULT_CONFIG.laptopChimeEnabled,
+      telegramEnabled: els.telegramEnabled ? Boolean(els.telegramEnabled.checked) : false,
+      telegramBotToken: els.telegramBotToken ? els.telegramBotToken.value.trim() : "",
+      telegramChatId: els.telegramChatId ? els.telegramChatId.value.trim() : "",
+      discordEnabled: els.discordEnabled ? Boolean(els.discordEnabled.checked) : false,
+      discordWebhookUrl: els.discordWebhookUrl ? els.discordWebhookUrl.value.trim() : "",
+      pushoverEnabled: els.pushoverEnabled ? Boolean(els.pushoverEnabled.checked) : false,
+      pushoverAppToken: els.pushoverAppToken ? els.pushoverAppToken.value.trim() : "",
+      pushoverUserKey: els.pushoverUserKey ? els.pushoverUserKey.value.trim() : "",
+      pushoverPriority: els.pushoverPriority ? parseInt(els.pushoverPriority.value, 10) : DEFAULT_CONFIG.pushoverPriority,
+      emailEnabled: els.emailEnabled ? Boolean(els.emailEnabled.checked) : false,
+      resendApiKey: els.resendApiKey ? els.resendApiKey.value.trim() : "",
+      emailTo: els.emailTo ? els.emailTo.value.trim() : "",
+      emailFrom: (els.emailFrom ? els.emailFrom.value.trim() : "") || DEFAULT_CONFIG.emailFrom,
+      whatsappEnabled: els.whatsappEnabled ? Boolean(els.whatsappEnabled.checked) : false,
+      whatsappPhone: els.whatsappPhone ? els.whatsappPhone.value.trim() : "",
+      whatsappApiKey: els.whatsappApiKey ? els.whatsappApiKey.value.trim() : ""
     };
+  }
+
+  function renderBackupActiveBadge(cfg) {
+    if (!els.backupActiveBadge || !cfg) return;
+    const count = [
+      cfg.laptopChimeEnabled,
+      cfg.telegramEnabled,
+      cfg.discordEnabled,
+      cfg.pushoverEnabled,
+      cfg.emailEnabled,
+      cfg.whatsappEnabled
+    ].filter(Boolean).length;
+    els.backupActiveBadge.textContent = `${count} active`;
+    els.backupActiveBadge.className = count > 0 ? "pill pill-listening" : "pill";
   }
 
   function applyConfigToForm(cfg) {
@@ -207,6 +258,24 @@
     els.remoteControlEnabled.checked = Boolean(currentConfig.remoteControlEnabled);
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
+    if (els.laptopChimeEnabled) els.laptopChimeEnabled.checked = Boolean(currentConfig.laptopChimeEnabled);
+    if (els.telegramEnabled) els.telegramEnabled.checked = Boolean(currentConfig.telegramEnabled);
+    if (els.telegramBotToken) els.telegramBotToken.value = currentConfig.telegramBotToken;
+    if (els.telegramChatId) els.telegramChatId.value = currentConfig.telegramChatId;
+    if (els.discordEnabled) els.discordEnabled.checked = Boolean(currentConfig.discordEnabled);
+    if (els.discordWebhookUrl) els.discordWebhookUrl.value = currentConfig.discordWebhookUrl;
+    if (els.pushoverEnabled) els.pushoverEnabled.checked = Boolean(currentConfig.pushoverEnabled);
+    if (els.pushoverAppToken) els.pushoverAppToken.value = currentConfig.pushoverAppToken;
+    if (els.pushoverUserKey) els.pushoverUserKey.value = currentConfig.pushoverUserKey;
+    if (els.pushoverPriority) els.pushoverPriority.value = String(currentConfig.pushoverPriority);
+    if (els.emailEnabled) els.emailEnabled.checked = Boolean(currentConfig.emailEnabled);
+    if (els.resendApiKey) els.resendApiKey.value = currentConfig.resendApiKey;
+    if (els.emailTo) els.emailTo.value = currentConfig.emailTo;
+    if (els.emailFrom) els.emailFrom.value = currentConfig.emailFrom;
+    if (els.whatsappEnabled) els.whatsappEnabled.checked = Boolean(currentConfig.whatsappEnabled);
+    if (els.whatsappPhone) els.whatsappPhone.value = currentConfig.whatsappPhone;
+    if (els.whatsappApiKey) els.whatsappApiKey.value = currentConfig.whatsappApiKey;
+    renderBackupActiveBadge(currentConfig);
     renderTopicLockUi(currentConfig, currentState);
     renderRemoteState(currentRemoteState, currentConfig);
     renderKeyFingerprint(currentConfig);
@@ -313,6 +382,7 @@
     }
     renderRemoteState(currentRemoteState, currentConfig);
     renderKeyFingerprint(currentConfig);
+    renderBackupActiveBadge(currentConfig);
     await browser.storage.local.set({ watcherConfig: currentConfig });
     return { raw, normalized: currentConfig };
   }
@@ -679,15 +749,32 @@
       els.patternWatchEnabled,
       els.remoteControlEnabled,
       els.ntfyTopic,
-      els.ntfyServer
-    ];
+      els.ntfyServer,
+      els.laptopChimeEnabled,
+      els.telegramEnabled,
+      els.telegramBotToken,
+      els.telegramChatId,
+      els.discordEnabled,
+      els.discordWebhookUrl,
+      els.pushoverEnabled,
+      els.pushoverAppToken,
+      els.pushoverUserKey,
+      els.pushoverPriority,
+      els.emailEnabled,
+      els.resendApiKey,
+      els.emailTo,
+      els.emailFrom,
+      els.whatsappEnabled,
+      els.whatsappPhone,
+      els.whatsappApiKey
+    ].filter(Boolean);
 
     for (const field of autoSaveFields) {
       field.addEventListener("input", () => { persistConfig(); });
       field.addEventListener("change", () => {
         persistConfig({
           syncTopicField: field === els.ntfyTopic
-        });
+        }).then(({ normalized }) => notifyBackgroundConfigUpdated(normalized));
       });
     }
 
@@ -830,13 +917,24 @@
 
     els.testAlarmBtn.addEventListener("click", async () => {
       const { normalized } = await persistConfig({ syncTopicField: true });
-      if (!normalized.ntfyTopic) {
-        showInlineValidationError("Enter an ntfy.sh topic name before testing alarm.");
+      const hasBackupEnabled = Boolean(
+        normalized.telegramEnabled ||
+        normalized.discordEnabled ||
+        normalized.pushoverEnabled ||
+        normalized.emailEnabled ||
+        normalized.whatsappEnabled ||
+        normalized.laptopChimeEnabled
+      );
+      if (!normalized.ntfyTopic && !hasBackupEnabled) {
+        showInlineValidationError("Enter an ntfy.sh topic or enable a backup channel before testing alarm.");
         return;
       }
       els.testAlarmBtn.disabled = true;
       try {
         const res = await browser.runtime.sendMessage({ type: "TEST_ALARM", config: normalized });
+        if (normalized.laptopChimeEnabled && (!res || !res.chimePlayed) && multiNotifier) {
+          multiNotifier.playChime();
+        }
         if (!res || !res.ok) {
           showInlineValidationError((res && res.error) || "Failed to send test alarm.");
         }
@@ -862,6 +960,7 @@
         renderTopicLockUi(currentConfig, currentState);
         renderRemoteState(currentRemoteState, currentConfig);
         renderKeyFingerprint(currentConfig);
+        renderBackupActiveBadge(currentConfig);
       }
       if (changes.watcherState) renderState(changes.watcherState.newValue);
       if (changes.remoteState) renderRemoteState(changes.remoteState.newValue, currentConfig);

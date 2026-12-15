@@ -38,7 +38,7 @@ from src.matcher import (
     normalize_text,
     parse_time_to_minutes,
 )
-from src.notifier import NtfyPayload, build_captcha_payload, build_status_payload, send_ntfy
+from src.notifier import NtfyPayload, build_captcha_payload, build_status_payload, send_all_notifications, send_ntfy
 
 
 logger = logging.getLogger("ticket_bot.pattern_tracker")
@@ -1636,7 +1636,7 @@ async def run_pattern_tracker(
                             target_date=resolved_target,
                             movie_url=movie_url,
                         )
-                        await send_ntfy(payload)
+                        await send_all_notifications(cfg.notifications, payload, ntfy_sender=send_ntfy)
 
                     if once:
                         return PatternTrackerResult(
@@ -1662,13 +1662,15 @@ async def run_pattern_tracker(
                     )
                     await _save_screenshot(page, cfg, "pattern_captcha")
                     if cfg.notifications.notify_on_captcha:
-                        await send_ntfy(
+                        await send_all_notifications(
+                            cfg.notifications,
                             build_captcha_payload(
                                 cfg.notifications,
                                 reason=exc.reason,
                                 page_url=exc.page_url or page.url,
                                 mode="pattern-tracker",
-                            )
+                            ),
+                            ntfy_sender=send_ntfy,
                         )
                     if once:
                         return PatternTrackerResult(

@@ -12,6 +12,8 @@ function createMockEnvironment(initialStorage = {}) {
   const storageListeners = [];
   const messageListeners = [];
   const createdTabs = [];
+  const tabUpdates = [];
+  const tabMessages = [];
   const notifications = [];
   const fetchCalls = [];
   const eventSources = [];
@@ -100,6 +102,7 @@ function createMockEnvironment(initialStorage = {}) {
         return [{ id: 7, url: "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332", status: "complete" }];
       },
       async update(id, patch) {
+        tabUpdates.push({ id, patch });
         return { id, url: patch.url || "https://www.district.in/movies/test", status: "complete" };
       },
       async create(opts) {
@@ -107,7 +110,11 @@ function createMockEnvironment(initialStorage = {}) {
         createdTabs.push(tab);
         return tab;
       },
-      async sendMessage() {
+      async sendMessage(tabId, payload) {
+        tabMessages.push({ tabId, payload });
+        if (payload && payload.type === "PLAY_CHIME") {
+          return { ok: true, played: true };
+        }
         return {
           status: "NOT_OPEN_YET",
           detail: "Date 27 not open yet",
@@ -152,6 +159,8 @@ function createMockEnvironment(initialStorage = {}) {
   return {
     storageData,
     fetchCalls,
+    tabUpdates,
+    tabMessages,
     eventSources,
     scheduledTimers,
     notifications,
@@ -378,5 +387,155 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(env.eventSources.length, 2);
 
     controller.shutdown();
+  });
+
+  it("dispatches all 5 backup channels + laptop chime in parallel on SEAT_LOCKED, TEST_ALARM, and alert events with error isolation", async () => {
+    const oscillatorsCreated = [];
+    class FakeAudioContext {
+      constructor() {
+        this.currentTime = 0;
+        this.state = "running";
+        this.destination = {};
+      }
+      createOscillator() {
+        const osc = {
+          type: "sine",
+          frequency: { setValueAtTime() {} },
+          connect() {},
+          start() {},
+          stop() {}
+        };
+        oscillatorsCreated.push(osc);
+        return osc;
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime() {}, linearRampToValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {}
+        };
+      }
+    }
+
+    const fullBackupCfg = {
+      ntfyTopic: "my-dune-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY,
+      laptopChimeEnabled: true,
+      telegramEnabled: true,
+      telegramBotToken: "111:bot-tok",
+      telegramChatId: "555",
+      discordEnabled: true,
+      discordWebhookUrl: "https://discord.com/api/webhooks/99/hook",
+      pushoverEnabled: true,
+      pushoverAppToken: "po-app",
+      pushoverUserKey: "po-user",
+      pushoverPriority: 2,
+      emailEnabled: true,
+      resendApiKey: "re_key",
+      emailTo: "buyer@example.com",
+      emailFrom: "onboarding@resend.dev",
+      whatsappEnabled: true,
+      whatsappPhone: "+919876543210",
+      whatsappApiKey: "wa-key"
+    };
+
+    const env = createMockEnvironment({ watcherConfig: fullBackupCfg });
+    const failingFetch = async (url, opts) => {
+      env.fetchCalls.push({ url, opts });
+      if (url.includes("discord.com")) {
+        return { ok: false, status: 502 };
+      }
+      if (url.includes("ntfy.sh")) {
+        return { ok: false, status: 500 };
+      }
+      return { ok: true, status: 200 };
+    };
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: failingFetch,
+      AudioContext: FakeAudioContext,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    await controller.init();
+
+    // TEST_ALARM triggers ntfy + all 5 backup channels + chime concurrently, isolating ntfy/Discord errors
+    const testRes = await controller.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: fullBackupCfg
+    });
+    assert.equal(testRes.ok, false);
+    assert.equal(testRes.chimePlayed, true);
+    assert.equal(oscillatorsCreated.length, 4);
+    assert.equal(env.fetchCalls.length, 6);
+    assert.equal(testRes.backup.sentCount, 4);
+    assert.equal(testRes.backup.failedCount, 1);
+
+    // SEAT_LOCKED focuses tab, plays chime, and fires ntfy + all 5 backup channels
+    env.fetchCalls.length = 0;
+    oscillatorsCreated.length = 0;
+    await controller.handleContentResult(
+      {
+        status: "SEAT_LOCKED",
+        movie: "Dune: Part Three",
+        theatre: "PVR Palazzo",
+        dateLabel: "27 Dec",
+        showtime: "01:05 PM",
+        format: "IMAX 2D",
+        seats: ["H15"],
+        seatLabel: "H15",
+        tierLabel: "ELITE",
+        checkoutUrl: "https://www.district.in/checkout/xyz",
+        detectedHoldSeconds: 480
+      },
+      fullBackupCfg,
+      7,
+      0
+    );
+    assert.ok(env.tabUpdates.some((u) => u.id === 7 && u.patch.active === true));
+    assert.equal(oscillatorsCreated.length, 4);
+    assert.equal(env.fetchCalls.length, 6);
+
+    // CAPTCHA & LOGIN_REQUIRED also dispatch all 5 backup channels without playing SEAT_LOCKED chime
+    env.fetchCalls.length = 0;
+    oscillatorsCreated.length = 0;
+    await controller.handleContentResult(
+      { status: "CAPTCHA", reason: "Cloudflare Turnstile", url: "https://www.district.in/movies" },
+      fullBackupCfg,
+      7,
+      0
+    );
+    assert.equal(oscillatorsCreated.length, 0);
+    assert.equal(env.fetchCalls.length, 6);
+
+    env.fetchCalls.length = 0;
+    await controller.handleContentResult(
+      { status: "LOGIN_REQUIRED", seatLabel: "H15", url: "https://www.district.in/checkout/xyz" },
+      fullBackupCfg,
+      7,
+      0
+    );
+    assert.equal(env.fetchCalls.length, 6);
+
+    // Tab fallback when background AudioContext is unavailable
+    const fallbackCtrl = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      AudioContext: null,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+    const fallbackChime = await fallbackCtrl.playLaptopChime(fullBackupCfg, { tabId: 7 });
+    assert.equal(fallbackChime.played, true);
+    assert.equal(fallbackChime.source, "tab");
+    assert.ok(env.tabMessages.some((m) => m.tabId === 7 && m.payload.type === "PLAY_CHIME"));
+
+    controller.shutdown();
+    fallbackCtrl.shutdown();
   });
 });

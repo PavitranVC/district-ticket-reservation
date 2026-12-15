@@ -156,7 +156,24 @@
     remotePin: "",
     topicLocked: false,
     ntfyServer: "https://ntfy.sh",
-    ntfyTopic: "district-palazzo-dune3-chennai-alert"
+    ntfyTopic: "district-palazzo-dune3-chennai-alert",
+    telegramEnabled: false,
+    telegramBotToken: "",
+    telegramChatId: "",
+    discordEnabled: false,
+    discordWebhookUrl: "",
+    pushoverEnabled: false,
+    pushoverAppToken: "",
+    pushoverUserKey: "",
+    pushoverPriority: 2,
+    emailEnabled: false,
+    resendApiKey: "",
+    emailTo: "",
+    emailFrom: "onboarding@resend.dev",
+    whatsappEnabled: false,
+    whatsappPhone: "",
+    whatsappApiKey: "",
+    laptopChimeEnabled: true
   };
 
   function generateAuthKey() {
@@ -275,6 +292,49 @@
 
     merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
+
+    const hasBoolFlag = (key) => rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, key);
+    merged.telegramEnabled = parseBooleanFlag(
+      hasBoolFlag("telegramEnabled") ? rawConfig.telegramEnabled : DEFAULT_CONFIG.telegramEnabled,
+      DEFAULT_CONFIG.telegramEnabled
+    );
+    merged.telegramBotToken = String(merged.telegramBotToken ?? "").trim();
+    merged.telegramChatId = String(merged.telegramChatId ?? "").trim();
+
+    merged.discordEnabled = parseBooleanFlag(
+      hasBoolFlag("discordEnabled") ? rawConfig.discordEnabled : DEFAULT_CONFIG.discordEnabled,
+      DEFAULT_CONFIG.discordEnabled
+    );
+    merged.discordWebhookUrl = String(merged.discordWebhookUrl ?? "").trim();
+
+    merged.pushoverEnabled = parseBooleanFlag(
+      hasBoolFlag("pushoverEnabled") ? rawConfig.pushoverEnabled : DEFAULT_CONFIG.pushoverEnabled,
+      DEFAULT_CONFIG.pushoverEnabled
+    );
+    merged.pushoverAppToken = String(merged.pushoverAppToken ?? "").trim();
+    merged.pushoverUserKey = String(merged.pushoverUserKey ?? "").trim();
+    merged.pushoverPriority = parseBoundedInt(merged.pushoverPriority, DEFAULT_CONFIG.pushoverPriority, -2, 2);
+
+    merged.emailEnabled = parseBooleanFlag(
+      hasBoolFlag("emailEnabled") ? rawConfig.emailEnabled : DEFAULT_CONFIG.emailEnabled,
+      DEFAULT_CONFIG.emailEnabled
+    );
+    merged.resendApiKey = String(merged.resendApiKey ?? "").trim();
+    merged.emailTo = String(merged.emailTo ?? "").trim();
+    merged.emailFrom = String(merged.emailFrom ?? "").trim() || DEFAULT_CONFIG.emailFrom;
+
+    merged.whatsappEnabled = parseBooleanFlag(
+      hasBoolFlag("whatsappEnabled") ? rawConfig.whatsappEnabled : DEFAULT_CONFIG.whatsappEnabled,
+      DEFAULT_CONFIG.whatsappEnabled
+    );
+    merged.whatsappPhone = String(merged.whatsappPhone ?? "").trim();
+    merged.whatsappApiKey = String(merged.whatsappApiKey ?? "").trim();
+
+    merged.laptopChimeEnabled = parseBooleanFlag(
+      hasBoolFlag("laptopChimeEnabled") ? rawConfig.laptopChimeEnabled : DEFAULT_CONFIG.laptopChimeEnabled,
+      DEFAULT_CONFIG.laptopChimeEnabled
+    );
+
     return merged;
   }
 

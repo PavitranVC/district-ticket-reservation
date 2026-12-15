@@ -242,6 +242,114 @@
           <div id="remoteCmdTopicText" class="remote-topic-hint">Cmd topic: district-palazzo-dune3-chennai-alert-cmd</div>
         </div>
 
+        <details id="backupChannelsDetails" class="backup-details">
+          <summary class="backup-summary">
+            <span class="backup-summary-title">Backup Notification Channels (Telegram, Discord, Pushover, Email, WhatsApp, Laptop Chime)</span>
+            <span id="backupActiveBadge" class="pill">1 active</span>
+          </summary>
+
+          <div class="backup-channels-body">
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="laptopChimeEnabled" type="checkbox">
+                <span>Laptop Audio Chime + Auto-Focus Tab (WebAudio chime on lock/test)</span>
+              </label>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="telegramEnabled" type="checkbox">
+                <span>Telegram Bot</span>
+              </label>
+              <div class="grid-2 channel-fields">
+                <label class="field">
+                  <span>Bot Token</span>
+                  <input id="telegramBotToken" type="password" autocomplete="off" placeholder="123456:ABC-DEF...">
+                </label>
+                <label class="field">
+                  <span>Chat ID</span>
+                  <input id="telegramChatId" type="text" autocomplete="off" placeholder="e.g. 987654321">
+                </label>
+              </div>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="discordEnabled" type="checkbox">
+                <span>Discord Webhook</span>
+              </label>
+              <label class="field channel-fields">
+                <span>Webhook URL</span>
+                <input id="discordWebhookUrl" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+              </label>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="pushoverEnabled" type="checkbox">
+                <span>Pushover (Emergency / High Priority)</span>
+              </label>
+              <div class="grid-3 channel-fields">
+                <label class="field">
+                  <span>App Token</span>
+                  <input id="pushoverAppToken" type="password" autocomplete="off" placeholder="App Token">
+                </label>
+                <label class="field">
+                  <span>User Key</span>
+                  <input id="pushoverUserKey" type="password" autocomplete="off" placeholder="User Key">
+                </label>
+                <label class="field">
+                  <span>Priority</span>
+                  <select id="pushoverPriority">
+                    <option value="2">2 (Emergency)</option>
+                    <option value="1">1 (High)</option>
+                    <option value="0">0 (Normal)</option>
+                    <option value="-1">-1 (Low)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="emailEnabled" type="checkbox">
+                <span>Email (Resend API)</span>
+              </label>
+              <div class="grid-3 channel-fields">
+                <label class="field">
+                  <span>Resend API Key</span>
+                  <input id="resendApiKey" type="password" autocomplete="off" placeholder="re_...">
+                </label>
+                <label class="field">
+                  <span>To Email</span>
+                  <input id="emailTo" type="email" autocomplete="off" placeholder="you@example.com">
+                </label>
+                <label class="field">
+                  <span>From Email</span>
+                  <input id="emailFrom" type="email" autocomplete="off" placeholder="onboarding@resend.dev">
+                </label>
+              </div>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="whatsappEnabled" type="checkbox">
+                <span>WhatsApp (CallMeBot)</span>
+              </label>
+              <div class="grid-2 channel-fields">
+                <label class="field">
+                  <span>Phone (+CC...)</span>
+                  <input id="whatsappPhone" type="text" autocomplete="off" placeholder="+919876543210">
+                </label>
+                <label class="field">
+                  <span>CallMeBot API Key</span>
+                  <input id="whatsappApiKey" type="password" autocomplete="off" placeholder="API key">
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
+
         <div class="controls-row">
           <button id="startBtn" type="button" class="btn btn-primary">Start Watcher</button>
           <button id="stopBtn" type="button" class="btn btn-danger">Stop</button>
@@ -265,6 +373,7 @@
   <script src="lib/qrcode.js"></script>
   <script src="lib/hold_hygiene.js"></script>
   <script src="lib/pattern_tracker.js"></script>
+  <script src="lib/multi_notifier.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

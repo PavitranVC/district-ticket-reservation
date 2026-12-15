@@ -14,7 +14,13 @@
     "clipboardWrite",
     "https://www.district.in/*",
     "https://district.in/*",
-    "https://ntfy.sh/*"
+    "https://ntfy.sh/*",
+    "https://api.telegram.org/*",
+    "https://discord.com/*",
+    "https://discordapp.com/*",
+    "https://api.pushover.net/*",
+    "https://api.callmebot.com/*",
+    "https://api.resend.com/*"
   ],
   "browser_action": {
     "default_title": "District Ticket Watcher",
@@ -32,6 +38,7 @@
       "lib/crypto_auth.js",
       "lib/hold_hygiene.js",
       "lib/pattern_tracker.js",
+      "lib/multi_notifier.js",
       "background.js"
     ],
     "persistent": true

@@ -5,7 +5,8 @@
       require("./lib/matcher.js"),
       require("./lib/hold_hygiene.js"),
       require("./lib/pattern_tracker.js"),
-      require("./lib/crypto_auth.js")
+      require("./lib/crypto_auth.js"),
+      require("./lib/multi_notifier.js")
     );
   } else {
     const mod = factory(
@@ -13,13 +14,14 @@
       root.DistrictMatcher,
       root.DistrictHoldHygiene,
       root.DistrictPatternTracker,
-      root.DistrictCryptoAuth
+      root.DistrictCryptoAuth,
+      root.DistrictMultiNotifier
     );
     const controller = mod.createWatcherController();
     controller.init();
     root.DistrictBackground = controller;
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, holdHygiene, patternTracker, cryptoAuth) {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, matcher, holdHygiene, patternTracker, cryptoAuth, multiNotifier) {
   "use strict";
 
   const {
@@ -36,6 +38,11 @@
       ? overrides.EventSource
       : (typeof EventSource !== "undefined" ? EventSource : null);
     const fetchFn = overrides.fetch || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+    const AudioContextCtor = overrides.AudioContext !== undefined
+      ? overrides.AudioContext
+      : (typeof AudioContext !== "undefined"
+        ? AudioContext
+        : (typeof webkitAudioContext !== "undefined" ? webkitAudioContext : null));
     const setTimeoutFn = overrides.setTimeout || setTimeout;
     const clearTimeoutFn = overrides.clearTimeout || clearTimeout;
     const nowFn = overrides.now || (() => Date.now());
@@ -208,13 +215,86 @@
       return url;
     }
 
-    async function trySendNtfyAndLog(config, payload, successLabel, successLevel, failurePrefix) {
-      try {
-        await sendNtfy(config, payload);
-        await appendLog(successLabel, successLevel);
-      } catch (err) {
-        await appendLog(`${failurePrefix}: ${err && err.message ? err.message : err}`, "error");
+    async function playLaptopChime(config, { tabId = null } = {}) {
+      const cfg = normalizeConfig(config || DEFAULT_CONFIG);
+      if (!cfg.laptopChimeEnabled) {
+        return { ok: true, skipped: true, played: false };
       }
+
+      if (multiNotifier && typeof multiNotifier.playChime === "function") {
+        const bgRes = await multiNotifier.playChime({ AudioContextCtor });
+        if (bgRes && bgRes.played) {
+          return Object.assign({ source: "background" }, bgRes);
+        }
+      }
+
+      if (tabId !== null && tabId !== undefined && browserApi && browserApi.tabs && typeof browserApi.tabs.sendMessage === "function") {
+        try {
+          const tabRes = await browserApi.tabs.sendMessage(tabId, { type: "PLAY_CHIME" });
+          if (tabRes && tabRes.played) {
+            return { ok: true, played: true, source: "tab" };
+          }
+        } catch (_) {
+          // Tab might not have content script injected (e.g. external gateway)
+        }
+      }
+
+      return { ok: false, played: false, reason: "AudioContext unavailable or suspended" };
+    }
+
+    async function dispatchMultiAlerts(config, payload) {
+      if (!multiNotifier || typeof multiNotifier.dispatchAlerts !== "function") {
+        return { attemptedCount: 0, sentCount: 0, failedCount: 0, skippedCount: 0, results: {}, summaryList: [] };
+      }
+      return multiNotifier.dispatchAlerts(config, payload, { fetchFn });
+    }
+
+    async function logBackupDispatchResults(multiResult) {
+      if (!multiResult || !Array.isArray(multiResult.summaryList)) return;
+      for (const item of multiResult.summaryList) {
+        if (!item.enabled) continue;
+        if (item.status === "sent") {
+          await appendLog(`Backup alert delivered via ${item.label}.`, "success");
+        } else if (item.status === "failed") {
+          await appendLog(`Backup alert failed via ${item.label}: ${item.error || "Unknown error"}`, "warn");
+        } else if (item.skipped) {
+          await appendLog(`Backup alert skipped (${item.label}): ${item.reason || "incomplete config"}`, "warn");
+        }
+      }
+    }
+
+    async function dispatchAllAlertsAndLog(config, payload, successLabel, successLevel, failurePrefix) {
+      const [ntfySettled, multiSettled] = await Promise.allSettled([
+        sendNtfy(config, payload),
+        dispatchMultiAlerts(config, payload)
+      ]);
+
+      let ntfyOk = false;
+      let ntfyError = null;
+      if (ntfySettled.status === "fulfilled") {
+        ntfyOk = true;
+        await appendLog(successLabel, successLevel);
+      } else {
+        const err = ntfySettled.reason;
+        ntfyError = err && err.message ? err.message : String(err || "Unknown error");
+        await appendLog(`${failurePrefix}: ${ntfyError}`, "error");
+      }
+
+      let multiResult = null;
+      if (multiSettled.status === "fulfilled") {
+        multiResult = multiSettled.value;
+        await logBackupDispatchResults(multiResult);
+      } else {
+        const err = multiSettled.reason;
+        await appendLog(`Backup dispatch error: ${err && err.message ? err.message : err}`, "warn");
+      }
+
+      return {
+        ntfyOk,
+        ntfyUrl: ntfyOk ? ntfySettled.value : null,
+        ntfyError,
+        multiResult
+      };
     }
 
     function showDesktopNotification(title, message) {
@@ -488,7 +568,7 @@
 
       if (norm.autoRebookOnExpire) {
         await appendLog(`Hold expired or payment failed — cooling down before auto-rebook (${reason})`, "warn");
-        await trySendNtfyAndLog(
+        await dispatchAllAlertsAndLog(
           norm,
           {
             alertType: "HOLD_EXPIRED",
@@ -604,7 +684,7 @@
         });
         await appendLog(`CAPTCHA / Verification pause during hold: ${holdResult.reason}.`, "warn");
         await focusTab(tabId);
-        await trySendNtfyAndLog(
+        await dispatchAllAlertsAndLog(
           config,
           {
             alertType: "CAPTCHA",
@@ -637,7 +717,7 @@
           `BOOKING CONFIRMED! ${meta.movie || ""} | ${meta.theatre || ""} | ${meta.showtime || ""} | Seats: ${seatSummary}`,
           "success"
         );
-        await trySendNtfyAndLog(
+        await dispatchAllAlertsAndLog(
           config,
           {
             alertType: "BOOKING_CONFIRMED",
@@ -720,7 +800,8 @@
         "success"
       );
       await focusTab(tabId);
-      await trySendNtfyAndLog(
+      await playLaptopChime(norm, { tabId });
+      await dispatchAllAlertsAndLog(
         norm,
         {
           alertType: "SEAT_LOCKED",
@@ -813,7 +894,7 @@
         });
         await appendLog(`CAPTCHA / Verification pause: ${res.reason}. Solve manually in Firefox then click Start Watcher.`, "warn");
         await focusTab(tabId);
-        await trySendNtfyAndLog(
+        await dispatchAllAlertsAndLog(
           config,
           {
             alertType: "CAPTCHA",
@@ -850,7 +931,7 @@
         });
         await appendLog("District requested login at checkout. Log in on district.in in Firefox and restart watcher.", "warn");
         await focusTab(tabId);
-        await trySendNtfyAndLog(
+        await dispatchAllAlertsAndLog(
           config,
           {
             alertType: "LOGIN_REQUIRED",
@@ -1382,27 +1463,70 @@
       if (message.type === "TEST_ALARM") {
         const cfg = normalizeConfig(message.config || {});
         const firstMovie = matcher.parseCommaList(cfg.movieNames)[0] || "District Ticket";
-        try {
-          const url = await sendNtfy(cfg, {
-            alertType: "TEST_ALARM",
-            title: `TEST: SEAT LOCKED: ${firstMovie} (E7)`,
-            priority: "urgent",
-            tags: "rotating_light,ticket,cinema,test",
-            clickUrl: cfg.directMovieUrl || "https://www.district.in",
-            body: [
-              `Movie: ${firstMovie} (${cfg.showFormat})`,
-              `Target Date/Time: ${cfg.targetDate} ${cfg.targetMonthHint || ""} ${cfg.preferredTime}`.trim(),
-              `Seats: ${cfg.seatCount} adjacent seat(s) [TEST]`,
-              "This is a TEST notification from District Ticket Watcher Firefox extension."
-            ].join("\n")
-          });
-          await appendLog(`Test alarm sent to ${url}`, "success");
-          showDesktopNotification("Test Alarm Sent", `Sent urgent test alert to ntfy topic "${cfg.ntfyTopic}"`);
-          return { ok: true };
-        } catch (err) {
-          await appendLog(`Test alarm failed: ${err.message}`, "error");
-          return { ok: false, error: err.message };
+        const testPayload = {
+          alertType: "TEST_ALARM",
+          title: `TEST: SEAT LOCKED: ${firstMovie} (E7)`,
+          priority: "urgent",
+          tags: "rotating_light,ticket,cinema,test",
+          clickUrl: cfg.directMovieUrl || "https://www.district.in",
+          body: [
+            `Movie: ${firstMovie} (${cfg.showFormat})`,
+            `Target Date/Time: ${cfg.targetDate} ${cfg.targetMonthHint || ""} ${cfg.preferredTime}`.trim(),
+            `Seats: ${cfg.seatCount} adjacent seat(s) [TEST]`,
+            "This is a TEST notification from District Ticket Watcher Firefox extension."
+          ].join("\n")
+        };
+
+        const hasNtfyTopic = Boolean(sanitizeNtfyTopic(cfg.ntfyTopic));
+        const [ntfySettled, multiSettled, chimeSettled] = await Promise.allSettled([
+          hasNtfyTopic ? sendNtfy(cfg, testPayload) : Promise.resolve(null),
+          dispatchMultiAlerts(cfg, testPayload),
+          playLaptopChime(cfg, { tabId: runtimeState.tabId })
+        ]);
+
+        const multiResult = multiSettled.status === "fulfilled"
+          ? multiSettled.value
+          : { attemptedCount: 0, sentCount: 0, failedCount: 0, skippedCount: 0, results: {}, summaryList: [] };
+        const chimeResult = chimeSettled.status === "fulfilled"
+          ? chimeSettled.value
+          : { ok: false, played: false };
+
+        let ntfyOk = false;
+        let ntfyError = null;
+        if (hasNtfyTopic) {
+          if (ntfySettled.status === "fulfilled") {
+            ntfyOk = true;
+            await appendLog(`Test alarm sent to ${ntfySettled.value}`, "success");
+          } else {
+            ntfyError = ntfySettled.reason && ntfySettled.reason.message
+              ? ntfySettled.reason.message
+              : String(ntfySettled.reason || "ntfy failed");
+            await appendLog(`Test alarm failed: ${ntfyError}`, "error");
+          }
+        } else {
+          await appendLog("Test alarm: ntfy topic empty — skipped ntfy.", "warn");
         }
+
+        await logBackupDispatchResults(multiResult);
+
+        const anyBackupSent = multiResult.sentCount > 0;
+        const ok = hasNtfyTopic ? ntfyOk : (anyBackupSent || Boolean(chimeResult.played));
+
+        if (ok) {
+          showDesktopNotification(
+            "Test Alarm Sent",
+            hasNtfyTopic
+              ? `Sent urgent test alert to ntfy topic "${cfg.ntfyTopic}"`
+              : "Dispatched test alert to enabled backup channels"
+          );
+        }
+
+        return {
+          ok,
+          error: ntfyError || (!ok ? "No notification channels succeeded." : undefined),
+          chimePlayed: Boolean(chimeResult && chimeResult.played),
+          backup: multiResult
+        };
       }
 
       return undefined;
@@ -1472,7 +1596,9 @@
       handleRemoteSseMessage,
       handleRuntimeMessage,
       handleContentResult,
-      postRemoteStatus
+      postRemoteStatus,
+      dispatchMultiAlerts,
+      playLaptopChime
     };
   }
 

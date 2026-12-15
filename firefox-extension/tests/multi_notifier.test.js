@@ -1,0 +1,341 @@
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const multiNotifier = require("../lib/multi_notifier.js");
+const theatres = require("../lib/theatres.js");
+
+function createFakeAudioContext({ suspended = false } = {}) {
+  const oscillators = [];
+  const gains = [];
+  let closed = false;
+
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = 1.0;
+      this.state = suspended ? "suspended" : "running";
+      this.destination = { id: "speakers" };
+    }
+    async resume() {
+      // Remains suspended in suspended test mode
+    }
+    async close() {
+      closed = true;
+      this.state = "closed";
+    }
+    createOscillator() {
+      const osc = {
+        type: "sine",
+        startedAt: null,
+        stoppedAt: null,
+        connectedTo: null,
+        frequency: {
+          value: null,
+          at: null,
+          setValueAtTime(freq, t) {
+            this.value = freq;
+            this.at = t;
+          }
+        },
+        connect(target) {
+          this.connectedTo = target;
+        },
+        start(t) {
+          this.startedAt = t;
+        },
+        stop(t) {
+          this.stoppedAt = t;
+        }
+      };
+      oscillators.push(osc);
+      return osc;
+    }
+    createGain() {
+      const g = {
+        connectedTo: null,
+        ramps: [],
+        gain: {
+          setValueAtTime(v, t) {
+            g.ramps.push(["set", v, t]);
+          },
+          linearRampToValueAtTime(v, t) {
+            g.ramps.push(["linear", v, t]);
+          },
+          exponentialRampToValueAtTime(v, t) {
+            g.ramps.push(["exp", v, t]);
+          }
+        },
+        connect(target) {
+          this.connectedTo = target;
+        }
+      };
+      gains.push(g);
+      return g;
+    }
+  }
+
+  return {
+    FakeAudioContext,
+    oscillators,
+    gains,
+    isClosed: () => closed
+  };
+}
+
+describe("multi_notifier request builders and validation", () => {
+  const sampleAlert = {
+    alertType: "SEAT_LOCKED",
+    title: "SEAT LOCKED: Dune: Part Three (H15)",
+    priority: "urgent",
+    clickUrl: "https://www.district.in/checkout/order-1",
+    body: "Movie: Dune: Part Three (IMAX 2D)\nTheatre: PVR Palazzo\nSeats: H15"
+  };
+
+  it("skips disabled or incomplete channels cleanly without throwing", () => {
+    const disabled = theatres.normalizeConfig({});
+    assert.equal(multiNotifier.buildTelegramRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildDiscordRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildPushoverRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildEmailRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildWhatsappRequest(disabled, sampleAlert).enabled, false);
+
+    assert.equal(
+      multiNotifier.buildTelegramRequest({ telegramEnabled: true, telegramBotToken: "", telegramChatId: "123" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildDiscordRequest({ discordEnabled: true, discordWebhookUrl: "https://example.com/hook" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildPushoverRequest({ pushoverEnabled: true, pushoverAppToken: "tok", pushoverUserKey: "" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildEmailRequest({ emailEnabled: true, resendApiKey: "re_123", emailTo: "not-an-email" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildWhatsappRequest({ whatsappEnabled: true, whatsappPhone: "abc", whatsappApiKey: "k" }, sampleAlert).ready,
+      false
+    );
+  });
+
+  it("builds valid Telegram, Discord, Pushover, Email (Resend), and WhatsApp requests", () => {
+    const cfg = {
+      telegramEnabled: true,
+      telegramBotToken: "123456:ABC-token",
+      telegramChatId: "998877",
+      discordEnabled: true,
+      discordWebhookUrl: "https://discord.com/api/webhooks/111/secret-hook",
+      pushoverEnabled: true,
+      pushoverAppToken: "po-app",
+      pushoverUserKey: "po-user",
+      pushoverPriority: 2,
+      emailEnabled: true,
+      resendApiKey: "re_secret_123",
+      emailTo: "a@example.com, b@example.com",
+      emailFrom: "",
+      whatsappEnabled: true,
+      whatsappPhone: "+91 98765-43210",
+      whatsappApiKey: "cmb-key-99"
+    };
+
+    const tg = multiNotifier.buildTelegramRequest(cfg, sampleAlert);
+    assert.equal(tg.ready, true);
+    assert.equal(tg.url, "https://api.telegram.org/bot123456:ABC-token/sendMessage");
+    const tgBody = JSON.parse(tg.body);
+    assert.equal(tgBody.chat_id, "998877");
+    assert.match(tgBody.text, /SEAT LOCKED/);
+    assert.match(tgBody.text, /checkout\/order-1/);
+
+    const dc = multiNotifier.buildDiscordRequest(cfg, sampleAlert);
+    assert.equal(dc.ready, true);
+    assert.equal(dc.url, "https://discord.com/api/webhooks/111/secret-hook");
+    const dcBody = JSON.parse(dc.body);
+    assert.equal(dcBody.embeds[0].title, sampleAlert.title);
+    assert.equal(dcBody.embeds[0].url, sampleAlert.clickUrl);
+
+    const po = multiNotifier.buildPushoverRequest(cfg, sampleAlert);
+    assert.equal(po.ready, true);
+    assert.equal(po.url, "https://api.pushover.net/1/messages.json");
+    const poBody = JSON.parse(po.body);
+    assert.equal(poBody.priority, 2);
+    assert.equal(poBody.retry, 30);
+    assert.equal(poBody.expire, 300);
+
+    const poHigh = multiNotifier.buildPushoverRequest(
+      Object.assign({}, cfg, { pushoverPriority: 1 }),
+      sampleAlert
+    );
+    const poHighBody = JSON.parse(poHigh.body);
+    assert.equal(poHighBody.priority, 1);
+    assert.equal(poHighBody.retry, undefined);
+    assert.equal(poHighBody.expire, undefined);
+
+    const em = multiNotifier.buildEmailRequest(cfg, sampleAlert);
+    assert.equal(em.ready, true);
+    assert.equal(em.url, "https://api.resend.com/emails");
+    assert.equal(em.headers.Authorization, "Bearer re_secret_123");
+    const emBody = JSON.parse(em.body);
+    assert.equal(emBody.from, "onboarding@resend.dev");
+    assert.deepEqual(emBody.to, ["a@example.com", "b@example.com"]);
+    assert.equal(emBody.subject, sampleAlert.title);
+
+    const wa = multiNotifier.buildWhatsappRequest(cfg, sampleAlert);
+    assert.equal(wa.ready, true);
+    assert.equal(wa.method, "GET");
+    const parsedWa = new URL(wa.url);
+    assert.equal(parsedWa.origin + parsedWa.pathname, "https://api.callmebot.com/whatsapp.php");
+    assert.equal(parsedWa.searchParams.get("phone"), "+919876543210");
+    assert.equal(parsedWa.searchParams.get("apikey"), "cmb-key-99");
+    assert.match(parsedWa.searchParams.get("text"), /PVR Palazzo/);
+  });
+
+  it("dispatches all 5 channels in parallel and isolates per-channel HTTP/network errors", async () => {
+    const calls = [];
+    async function mockFetch(url, opts) {
+      calls.push({ url, opts });
+      if (url.includes("discord.com")) {
+        return { ok: false, status: 500 };
+      }
+      if (url.includes("callmebot.com")) {
+        throw new Error("Network timeout");
+      }
+      return { ok: true, status: 200 };
+    }
+
+    const cfg = {
+      telegramEnabled: true,
+      telegramBotToken: "111:tok",
+      telegramChatId: "222",
+      discordEnabled: true,
+      discordWebhookUrl: "https://discord.com/api/webhooks/1/a",
+      pushoverEnabled: true,
+      pushoverAppToken: "app",
+      pushoverUserKey: "usr",
+      pushoverPriority: 2,
+      emailEnabled: true,
+      resendApiKey: "re_123",
+      emailTo: "user@example.com",
+      emailFrom: "onboarding@resend.dev",
+      whatsappEnabled: true,
+      whatsappPhone: "+919876543210",
+      whatsappApiKey: "key123"
+    };
+
+    const res = await multiNotifier.dispatchAlerts(cfg, sampleAlert, { fetchFn: mockFetch });
+    assert.equal(calls.length, 5);
+    assert.equal(res.attemptedCount, 5);
+    assert.equal(res.sentCount, 3);
+    assert.equal(res.failedCount, 2);
+    assert.equal(res.results.telegram.ok, true);
+    assert.equal(res.results.discord.ok, false);
+    assert.equal(res.results.discord.error, "HTTP 500");
+    assert.equal(res.results.pushover.ok, true);
+    assert.equal(res.results.email.ok, true);
+    assert.equal(res.results.whatsapp.ok, false);
+    assert.match(res.results.whatsapp.error, /Network timeout/);
+  });
+});
+
+describe("WebAudio chime, config normalization, manifest & popup UI wiring", () => {
+  it("plays a 4-note synthesized WebAudio chime when AudioContext is active and handles unavailable/suspended cleanly", async () => {
+    const active = createFakeAudioContext({ suspended: false });
+    const okRes = await multiNotifier.playChime({ AudioContextCtor: active.FakeAudioContext, closeDelayMs: 0 });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.played, true);
+    assert.equal(okRes.notes, 4);
+    assert.equal(active.oscillators.length, 4);
+    assert.equal(active.gains.length, 4);
+    assert.equal(active.oscillators[0].frequency.value, 523.25);
+    assert.equal(active.oscillators[3].frequency.value, 1046.5);
+
+    const susp = createFakeAudioContext({ suspended: true });
+    const suspRes = await multiNotifier.playChime({ AudioContextCtor: susp.FakeAudioContext });
+    assert.equal(suspRes.played, false);
+    assert.equal(susp.isClosed(), true);
+
+    const missingRes = await multiNotifier.playChime({ AudioContextCtor: null });
+    assert.equal(missingRes.played, false);
+  });
+
+  it("normalizes backup notification fields and defaults in theatres.normalizeConfig", () => {
+    const defaults = theatres.normalizeConfig({});
+    assert.equal(defaults.telegramEnabled, false);
+    assert.equal(defaults.discordEnabled, false);
+    assert.equal(defaults.pushoverEnabled, false);
+    assert.equal(defaults.pushoverPriority, 2);
+    assert.equal(defaults.emailEnabled, false);
+    assert.equal(defaults.emailFrom, "onboarding@resend.dev");
+    assert.equal(defaults.whatsappEnabled, false);
+    assert.equal(defaults.laptopChimeEnabled, true);
+
+    const custom = theatres.normalizeConfig({
+      telegramEnabled: "true",
+      telegramBotToken: "  123:abc  ",
+      pushoverPriority: 99,
+      emailFrom: "   ",
+      laptopChimeEnabled: false
+    });
+    assert.equal(custom.telegramEnabled, true);
+    assert.equal(custom.telegramBotToken, "123:abc");
+    assert.equal(custom.pushoverPriority, 2);
+    assert.equal(custom.emailFrom, "onboarding@resend.dev");
+    assert.equal(custom.laptopChimeEnabled, false);
+  });
+
+  it("wires manifest permissions, background scripts, collapsible <details>, and masked password inputs", () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../manifest.json"), "utf8"));
+    for (const perm of [
+      "https://api.telegram.org/*",
+      "https://discord.com/*",
+      "https://discordapp.com/*",
+      "https://api.pushover.net/*",
+      "https://api.callmebot.com/*",
+      "https://api.resend.com/*"
+    ]) {
+      assert.ok(manifest.permissions.includes(perm), `Missing manifest permission ${perm}`);
+    }
+    assert.ok(manifest.background.scripts.includes("lib/multi_notifier.js"));
+
+    const html = fs.readFileSync(path.join(__dirname, "../popup.html"), "utf8");
+    const js = fs.readFileSync(path.join(__dirname, "../popup.js"), "utf8");
+
+    assert.match(html, /<details[^>]*id="backupChannelsDetails"/);
+    assert.match(
+      html,
+      /Backup Notification Channels \(Telegram, Discord, Pushover, Email, WhatsApp, Laptop Chime\)/
+    );
+    assert.match(html, /lib\/multi_notifier\.js/);
+
+    for (const maskedId of [
+      "telegramBotToken",
+      "discordWebhookUrl",
+      "pushoverAppToken",
+      "pushoverUserKey",
+      "resendApiKey",
+      "whatsappApiKey"
+    ]) {
+      const re = new RegExp(`id="${maskedId}"[^>]*type="password"|type="password"[^>]*id="${maskedId}"`);
+      assert.match(html, re, `Expected ${maskedId} to be type="password"`);
+    }
+
+    for (const field of [
+      "laptopChimeEnabled",
+      "telegramEnabled",
+      "discordEnabled",
+      "pushoverEnabled",
+      "pushoverPriority",
+      "emailEnabled",
+      "emailTo",
+      "emailFrom",
+      "whatsappEnabled",
+      "whatsappPhone"
+    ]) {
+      assert.match(html, new RegExp(`id="${field}"`));
+      assert.match(js, new RegExp(field));
+    }
+  });
+});

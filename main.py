@@ -10,7 +10,7 @@ import sys
 from src.config import load_config
 from src.district_bot import run_booking_loop, run_login_flow
 from src.logging_utils import setup_logging
-from src.notifier import build_seat_locked_payload, send_ntfy
+from src.notifier import build_seat_locked_payload, send_all_notifications, send_ntfy
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -106,8 +106,17 @@ async def _async_main(args: argparse.Namespace) -> int:
             format_label=cfg.target.format_strict or "",
             checkout_url=cfg.target.direct_movie_url or cfg.browser.base_url,
         )
-        ok = await send_ntfy(payload)
+        results = await send_all_notifications(
+            cfg.notifications,
+            payload,
+            alert_type="TEST_ALARM",
+            ntfy_sender=send_ntfy,
+        )
+        ok = results.get("ntfy", False)
         print(f"Test ntfy alert {'delivered' if ok else 'FAILED'} -> {payload.url}")
+        for ch, ch_ok in results.items():
+            if ch != "ntfy":
+                print(f"  Backup channel {ch}: {'delivered' if ch_ok else 'FAILED'}")
         return 0 if ok else 1
 
     if args.login:

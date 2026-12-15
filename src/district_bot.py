@@ -24,10 +24,12 @@ from src.matcher import (
     match_movie_title,
 )
 from src.notifier import (
+    NtfyPayload,
     build_booking_confirmed_payload,
     build_captcha_payload,
     build_hold_expired_payload,
     build_seat_locked_payload,
+    send_all_notifications,
     send_ntfy,
 )
 from src.seat_scorer import (
@@ -78,6 +80,11 @@ _REVERTED_URL_RE = re.compile(r"/seat-layout/|/movies/[^?#]*-MV", re.IGNORECASE)
 
 class _TransientPollError(Exception):
     """Recoverable transient/network/rate-limit/hydration failure during a poll."""
+
+
+async def _dispatch_notifications(cfg: BotConfig, payload: NtfyPayload) -> dict[str, bool]:
+    """Dispatch ntfy and any enabled backup notification channels in parallel."""
+    return await send_all_notifications(cfg.notifications, payload, ntfy_sender=send_ntfy)
 
 
 def _rand_float(rng: Any) -> float:
@@ -800,13 +807,14 @@ async def _handle_captcha_if_present(page: Page, cfg: BotConfig, *, http_status:
     logger.warning("CAPTCHA / anti-bot pause triggered: %s (url=%s)", reason, page.url)
     await _save_screenshot(page, cfg, "captcha")
     if cfg.notifications.notify_on_captcha:
-        await send_ntfy(
+        await _dispatch_notifications(
+            cfg,
             build_captcha_payload(
                 cfg.notifications,
                 reason=reason,
                 page_url=page.url,
                 mode=cfg.mode,
-            )
+            ),
         )
 
     if cfg.browser.headless:
@@ -1403,7 +1411,7 @@ async def run_booking_loop(
                                         checkout_url=checkout_url,
                                         hold_minutes=effective_hold_mins,
                                     )
-                                    await send_ntfy(payload)
+                                    await _dispatch_notifications(cfg, payload)
                                     logger.info("HARD STOP AT CHECKOUT (payment NOT submitted). %s", checkout_note)
 
                                     if not wait_on_lock:
@@ -1448,7 +1456,8 @@ async def run_booking_loop(
 
                                     if hold_state == "BOOKED":
                                         booked_shot = await _save_screenshot(page, cfg, "booking_confirmed")
-                                        await send_ntfy(
+                                        await _dispatch_notifications(
+                                            cfg,
                                             build_booking_confirmed_payload(
                                                 cfg.notifications,
                                                 movie=movie_name,
@@ -1459,7 +1468,7 @@ async def run_booking_loop(
                                                 date_label=date_label,
                                                 format_label=fmt_label,
                                                 confirmation_url=final_url,
-                                            )
+                                            ),
                                         )
                                         logger.info("BOOKED! %s", hold_reason)
                                         return BookingLockResult(
@@ -1484,7 +1493,8 @@ async def run_booking_loop(
                                             hold_reason,
                                         )
                                         cooldown_s = compute_rebook_cooldown_seconds()
-                                        await send_ntfy(
+                                        await _dispatch_notifications(
+                                            cfg,
                                             build_hold_expired_payload(
                                                 cfg.notifications,
                                                 movie=movie_name,
@@ -1495,7 +1505,7 @@ async def run_booking_loop(
                                                 auto_rebook=True,
                                                 cooldown_seconds=cooldown_s,
                                                 resume_url=movie_url,
-                                            )
+                                            ),
                                         )
                                         logger.info("Auto-rebook cooldown: sleeping %.1fs before resuming watch loop...", cooldown_s)
                                         await asyncio.sleep(cooldown_s)
@@ -1523,14 +1533,13 @@ async def run_booking_loop(
                                         dry_run=False,
                                     )
 
-                                await send_ntfy(
-                                    build_captcha_payload(
-                                        cfg.notifications,
-                                        reason=checkout_note,
-                                        page_url=checkout_url,
-                                        mode=cfg.mode,
-                                    )
+                                _dispatch_notifications_payload = build_captcha_payload(
+                                    cfg.notifications,
+                                    reason=checkout_note,
+                                    page_url=checkout_url,
+                                    mode=cfg.mode,
                                 )
+                                await _dispatch_notifications(cfg, _dispatch_notifications_payload)
                                 return BookingLockResult(
                                     success=False,
                                     reason=checkout_note,

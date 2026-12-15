@@ -110,7 +110,7 @@ class BrowserConfig:
 
 @dataclass(slots=True)
 class NotificationConfig:
-    """ntfy.sh push notification settings."""
+    """ntfy.sh and optional backup notification channel settings."""
 
     ntfy_server: str = "https://ntfy.sh"
     ntfy_topic: str = "district-palazzo-ticket-alert"
@@ -120,6 +120,36 @@ class NotificationConfig:
     seat_hold_minutes: int = 8
     notify_on_captcha: bool = True
     notify_on_start: bool = False
+
+    # Backup notification channels (all optional, default False / None)
+    telegram_enabled: bool = False
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+
+    discord_enabled: bool = False
+    discord_webhook_url: str | None = None
+
+    pushover_enabled: bool = False
+    pushover_app_token: str | None = None
+    pushover_user_key: str | None = None
+    pushover_priority: int = 2
+
+    email_enabled: bool = False
+    resend_api_key: str | None = None
+    email_to: str | None = None
+    email_from: str = "onboarding@resend.dev"
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_use_tls: bool = True
+    smtp_from: str | None = None
+
+    whatsapp_enabled: bool = False
+    whatsapp_phone: str | None = None
+    whatsapp_api_key: str | None = None
+
+    laptop_chime_enabled: bool = False
 
     @property
     def effective_auth_key(self) -> Optional[str]:
@@ -204,6 +234,30 @@ def validate_config(cfg: BotConfig) -> BotConfig:
     if eff_key:
         cfg.notifications.auth_key = eff_key
         cfg.notifications.remote_pin = eff_key
+
+    for attr in (
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "discord_webhook_url",
+        "pushover_app_token",
+        "pushover_user_key",
+        "resend_api_key",
+        "email_to",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "smtp_from",
+        "whatsapp_phone",
+        "whatsapp_api_key",
+    ):
+        val = getattr(cfg.notifications, attr)
+        if val is not None:
+            cleaned = str(val).strip()
+            setattr(cfg.notifications, attr, cleaned or None)
+
+    cfg.notifications.email_from = (cfg.notifications.email_from or "").strip() or "onboarding@resend.dev"
+    cfg.notifications.pushover_priority = max(-2, min(2, int(cfg.notifications.pushover_priority)))
+    cfg.notifications.smtp_port = max(1, min(65535, int(cfg.notifications.smtp_port)))
     return cfg
 
 
@@ -272,6 +326,26 @@ def load_config(
         cleaned_env_key = normalize_auth_key(env_key)
         notifications.auth_key = cleaned_env_key
         notifications.remote_pin = cleaned_env_key
+
+    env_str_overrides = {
+        "DISTRICT_TELEGRAM_BOT_TOKEN": "telegram_bot_token",
+        "DISTRICT_TELEGRAM_CHAT_ID": "telegram_chat_id",
+        "DISTRICT_DISCORD_WEBHOOK_URL": "discord_webhook_url",
+        "DISTRICT_PUSHOVER_APP_TOKEN": "pushover_app_token",
+        "DISTRICT_PUSHOVER_USER_KEY": "pushover_user_key",
+        "DISTRICT_RESEND_API_KEY": "resend_api_key",
+        "DISTRICT_EMAIL_TO": "email_to",
+        "DISTRICT_EMAIL_FROM": "email_from",
+        "DISTRICT_SMTP_HOST": "smtp_host",
+        "DISTRICT_SMTP_USERNAME": "smtp_username",
+        "DISTRICT_SMTP_PASSWORD": "smtp_password",
+        "DISTRICT_WHATSAPP_PHONE": "whatsapp_phone",
+        "DISTRICT_WHATSAPP_API_KEY": "whatsapp_api_key",
+    }
+    for env_name, attr in env_str_overrides.items():
+        env_val = os.environ.get(env_name)
+        if env_val and env_val.strip():
+            setattr(notifications, attr, env_val.strip())
 
     if ntfy_topic_override:
         notifications.ntfy_topic = ntfy_topic_override.strip()

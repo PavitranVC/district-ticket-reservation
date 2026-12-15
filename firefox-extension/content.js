@@ -1391,6 +1391,53 @@
         }
       }
 
+      if (message.type === "PLAY_CHIME") {
+        try {
+          const Ctor = typeof AudioContext !== "undefined"
+            ? AudioContext
+            : (typeof webkitAudioContext !== "undefined" ? webkitAudioContext : null);
+          if (typeof Ctor !== "function") {
+            return Promise.resolve({ ok: false, played: false });
+          }
+          const ctx = new Ctor();
+          const playNotes = () => {
+            const freqs = [523.25, 659.25, 783.99, 1046.5];
+            const base = ctx.currentTime || 0;
+            for (let i = 0; i < freqs.length; i++) {
+              const t = base + i * 0.11;
+              const osc = ctx.createOscillator();
+              const gain = ctx.createGain();
+              osc.type = i === freqs.length - 1 ? "sine" : "triangle";
+              osc.frequency.setValueAtTime(freqs[i], t);
+              gain.gain.setValueAtTime(0.0001, t);
+              gain.gain.linearRampToValueAtTime(0.22, t + 0.015);
+              gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.34);
+              osc.connect(gain);
+              gain.connect(ctx.destination);
+              osc.start(t);
+              osc.stop(t + 0.36);
+            }
+            const tmr = setTimeout(() => {
+              try { ctx.close(); } catch (_) {}
+            }, 1200);
+            if (tmr && typeof tmr.unref === "function") tmr.unref();
+          };
+          if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+            return ctx.resume()
+              .then(() => {
+                if (ctx.state === "suspended") return { ok: false, played: false };
+                playNotes();
+                return { ok: true, played: true };
+              })
+              .catch(() => ({ ok: false, played: false }));
+          }
+          playNotes();
+          return Promise.resolve({ ok: true, played: true });
+        } catch (_) {
+          return Promise.resolve({ ok: false, played: false });
+        }
+      }
+
       return undefined;
     });
   }
