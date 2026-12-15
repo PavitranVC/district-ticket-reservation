@@ -198,7 +198,28 @@ class MainActivity : AppCompatActivity() {
             )
             statusReceiverRegistered = true
         }
+        ensureEnabledListenerRunning()
         refreshUi()
+    }
+
+    private fun ensureEnabledListenerRunning() {
+        if (!AlarmPreferences.isListenerEnabled(this) || NtfyListenerService.isRunning()) {
+            return
+        }
+        val notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        if (notifGranted) {
+            NtfyListenerService.startService(this, disableOnFailure = false)
+        } else {
+            AlarmPreferences.setStatus(
+                this,
+                "PERMISSION NEEDED",
+                "Grant Notification permission to keep foreground service alive."
+            )
+        }
     }
 
     override fun onStop() {

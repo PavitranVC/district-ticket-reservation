@@ -9,6 +9,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -34,6 +36,11 @@ class NtfyListenerService : Service() {
     companion object {
         private const val TAG = "NtfyListenerService"
         private const val FSI_FALLBACK_DELAY_MS = 450L
+        private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val READ_TIMEOUT_MS = 90_000
+        private const val INITIAL_BACKOFF_MS = 1_000L
+        private const val MAX_BACKOFF_MS = 60_000L
+        private const val HEALTHY_CONNECTION_MS = 30_000L
 
         const val ACTION_START = "com.ticketreservation.sunlightalarm.START"
         const val ACTION_STOP = "com.ticketreservation.sunlightalarm.STOP"
@@ -44,35 +51,51 @@ class NtfyListenerService : Service() {
         const val NOTIFICATION_ID_LISTENER = 1001
         const val NOTIFICATION_ID_ALARM = 2002
 
-        fun startService(context: Context) {
+        private val serviceRunning = AtomicBoolean(false)
+
+        fun isRunning(): Boolean = serviceRunning.get()
+
+        fun startService(context: Context, disableOnFailure: Boolean = true): Boolean {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, true)
             val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_START
             }
-            try {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     appContext.startForegroundService(intent)
                 } else {
                     appContext.startService(intent)
                 }
+                true
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start NtfyListenerService", e)
-                AlarmPreferences.setListenerEnabled(appContext, false)
-                AlarmPreferences.setStatus(
-                    appContext,
-                    "START ERROR",
+                if (disableOnFailure) {
+                    AlarmPreferences.setListenerEnabled(appContext, false)
+                }
+                val errorDetail = if (disableOnFailure) {
                     "Could not start listener service: ${e.message ?: e.javaClass.simpleName}"
-                )
+                } else {
+                    "Auto-start blocked by OS (${e.javaClass.simpleName}). Open app to resume listener."
+                }
+                AlarmPreferences.setStatus(appContext, "START ERROR", errorDetail)
                 appContext.sendBroadcast(
                     Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
                 )
+                false
             }
         }
 
         fun stopService(context: Context) {
             val appContext = context.applicationContext
             AlarmPreferences.setListenerEnabled(appContext, false)
+            if (!isRunning()) {
+                AlarmPreferences.setStatus(appContext, "STOPPED", "Listener stopped by user.")
+                appContext.sendBroadcast(
+                    Intent(ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+                )
+                return
+            }
             val intent = Intent(appContext, NtfyListenerService::class.java).apply {
                 action = ACTION_STOP
             }
@@ -88,15 +111,25 @@ class NtfyListenerService : Service() {
         }
     }
 
+    private enum class BackoffWaitResult {
+        STOPPED,
+        ELAPSED,
+        WOKEN_BY_NETWORK
+    }
+
     private val running = AtomicBoolean(false)
     private val streamGeneration = AtomicLong(0L)
     private val seenIds = LinkedHashSet<String>()
+    private val cursorTracker = SseCursorTracker()
+    private val reconnectLock = Object()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val closeExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NtfyStreamCloser").apply { isDaemon = true }
     }
 
     private var workerThread: Thread? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var activeConnection: HttpURLConnection? = null
@@ -105,14 +138,32 @@ class NtfyListenerService : Service() {
     private var activeReader: BufferedReader? = null
 
     @Volatile
-    private var lastEventId: String? = null
+    private var activeConnectionNetwork: Network? = null
+
+    @Volatile
+    private var reconnectWakeRequested: Boolean = false
 
     @Volatile
     private var activeTopic: String? = null
 
+    @Volatile
+    private var lastListenerNotificationText: String = "Listening for ntfy.sh alerts"
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        val persistedIds = AlarmPreferences.getRecentAlertIds(this)
+        synchronized(seenIds) {
+            seenIds.clear()
+            for (id in persistedIds) {
+                seenIds.add(id)
+            }
+            while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
+                val first = seenIds.first()
+                seenIds.remove(first)
+            }
+        }
+        registerDefaultNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -127,37 +178,63 @@ class NtfyListenerService : Service() {
         }
 
         val topic = AlarmPreferences.getTopic(this)
-        if (activeTopic != topic) {
+        val topicChanged = activeTopic != topic
+        if (topicChanged) {
             activeTopic = topic
-            lastEventId = null
-            synchronized(seenIds) {
-                seenIds.clear()
-            }
+            cursorTracker.reset()
         }
 
+        val alreadyHealthy = !topicChanged && running.get() && (workerThread?.isAlive == true)
+        val notifText = if (alreadyHealthy) lastListenerNotificationText else "Listening on ntfy.sh/$topic"
         AlarmPreferences.setListenerEnabled(this, true)
-        promoteToForeground("Listening on ntfy.sh/$topic")
-        restartStreamLoop()
+        try {
+            promoteToForeground(notifText)
+            serviceRunning.set(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to promote NtfyListenerService to foreground", e)
+            serviceRunning.set(false)
+            stopStreamWorker()
+            publishStatus(
+                "START ERROR",
+                "Foreground listener blocked (${e.javaClass.simpleName}). Open app to resume."
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!alreadyHealthy) {
+            restartStreamLoop()
+        }
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        handleOsTimeout(startId, -1)
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "Foreground service dataSync timeout reached (startId=$startId, type=$fgsType)")
-        AlarmPreferences.setListenerEnabled(this, false)
-        publishStatus("TIMEOUT", "Android paused background sync after 6h limit. Toggle listener to resume.")
+        handleOsTimeout(startId, fgsType)
+    }
+
+    private fun handleOsTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId, type=$fgsType)")
+        publishStatus("TIMEOUT", "Android paused foreground listener (type=$fgsType). Toggle listener to resume.")
         stopEverything(preserveStatus = true)
     }
 
     override fun onDestroy() {
+        serviceRunning.set(false)
+        unregisterDefaultNetworkCallback()
         stopStreamWorker()
         SunlightAlarmCoordinator.releaseWakeLock()
-        closeExecutor.shutdownNow()
+        closeExecutor.shutdown()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun stopEverything(preserveStatus: Boolean) {
+        serviceRunning.set(false)
         stopStreamWorker()
         SunlightAlarmCoordinator.releaseWakeLock()
         AlarmPreferences.setListenerEnabled(this, false)
@@ -171,10 +248,14 @@ class NtfyListenerService : Service() {
     private fun stopStreamWorker() {
         running.set(false)
         streamGeneration.incrementAndGet()
+        synchronized(reconnectLock) {
+            reconnectLock.notifyAll()
+        }
         val connToClose = activeConnection
         val readerToClose = activeReader
         activeConnection = null
         activeReader = null
+        activeConnectionNetwork = null
         val threadToInterrupt = workerThread
         workerThread = null
 
@@ -188,6 +269,90 @@ class NtfyListenerService : Service() {
             }
         }
         threadToInterrupt?.interrupt()
+    }
+
+    private fun registerDefaultNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!running.get()) return
+                    val currentConnNetwork = activeConnectionNetwork
+                    val switchedNetwork = currentConnNetwork != null && currentConnNetwork != network
+                    wakeReconnect()
+                    if (switchedNetwork) {
+                        Log.i(TAG, "Default network switched; closing stale SSE socket to reconnect")
+                        interruptActiveConnection()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (!running.get()) return
+                    if (activeConnectionNetwork == network) {
+                        Log.w(TAG, "Active default network lost; closing stale SSE socket")
+                        interruptActiveConnection()
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            defaultNetworkCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register default network callback", e)
+        }
+    }
+
+    private fun unregisterDefaultNetworkCallback() {
+        val cm = connectivityManager
+        val callback = defaultNetworkCallback
+        defaultNetworkCallback = null
+        if (cm != null && callback != null) {
+            try {
+                cm.unregisterNetworkCallback(callback)
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring network callback unregister error: ${e.message}")
+            }
+        }
+    }
+
+    private fun wakeReconnect() {
+        synchronized(reconnectLock) {
+            reconnectWakeRequested = true
+            reconnectLock.notifyAll()
+        }
+    }
+
+    private fun interruptActiveConnection() {
+        val connToClose = activeConnection
+        val readerToClose = activeReader
+        if (connToClose != null || readerToClose != null) {
+            try {
+                closeExecutor.execute {
+                    closeStreamResources(readerToClose, connToClose)
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Ignoring network-change close schedule error: ${e.message}")
+            }
+        }
+    }
+
+    private fun waitForBackoffOrWake(gen: Long, delayMs: Long): BackoffWaitResult {
+        synchronized(reconnectLock) {
+            if (!isCurrentWorker(gen)) return BackoffWaitResult.STOPPED
+            if (reconnectWakeRequested) {
+                reconnectWakeRequested = false
+                return BackoffWaitResult.WOKEN_BY_NETWORK
+            }
+            try {
+                reconnectLock.wait(delayMs)
+            } catch (_: InterruptedException) {
+                return BackoffWaitResult.STOPPED
+            }
+            if (!isCurrentWorker(gen)) return BackoffWaitResult.STOPPED
+            val woken = reconnectWakeRequested
+            reconnectWakeRequested = false
+            return if (woken) BackoffWaitResult.WOKEN_BY_NETWORK else BackoffWaitResult.ELAPSED
+        }
     }
 
     private fun restartStreamLoop() {
@@ -204,22 +369,31 @@ class NtfyListenerService : Service() {
         running.get() && streamGeneration.get() == gen
 
     private fun runSseLoop(gen: Long) {
-        var backoffMs = 1000L
+        var backoffMs = INITIAL_BACKOFF_MS
 
         while (isCurrentWorker(gen)) {
             val topic = AlarmPreferences.getTopic(this)
             var conn: HttpURLConnection? = null
             var reader: BufferedReader? = null
+            var connectedAtMs = 0L
+            var retryAfterMsOverride: Long? = null
+
+            synchronized(reconnectLock) {
+                reconnectWakeRequested = false
+            }
+
             try {
                 publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
                 val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
-                val sinceParam = lastEventId?.takeIf { it.isNotBlank() }?.let { "?since=$it" } ?: ""
-                val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse$sinceParam"
+                val sinceValue = URLEncoder.encode(cursorTracker.buildSinceQueryValue(), "UTF-8")
+                val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse?since=$sinceValue"
 
+                activeConnectionNetwork = connectivityManager?.activeNetwork
                 conn = (URL(sseUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 15000
-                    readTimeout = 90000
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    useCaches = false
                     setRequestProperty("Accept", "text/event-stream")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
@@ -231,46 +405,71 @@ class NtfyListenerService : Service() {
 
                 val code = conn.responseCode
                 if (code !in 200..299) {
+                    if (code == 429 || code == 503) {
+                        retryAfterMsOverride = SseCursorTracker.parseRetryAfterMs(conn.getHeaderField("Retry-After"))
+                    }
                     throw IllegalStateException("HTTP $code from ntfy.sh")
                 }
 
+                connectedAtMs = System.currentTimeMillis()
                 publishStatusIfCurrent(gen, "LISTENING", "Live SSE connected to ntfy.sh/$topic")
                 if (isCurrentWorker(gen)) {
                     updateListenerNotification("Live SSE active: ntfy.sh/$topic")
                 }
-                backoffMs = 1000L
 
                 reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
                 activeReader = reader
-                val dataBuilder = StringBuilder()
+                val accumulator = SseLineAccumulator()
                 while (isCurrentWorker(gen)) {
                     val line = reader.readLine() ?: break
-                    if (line.isEmpty()) {
-                        if (dataBuilder.isNotEmpty()) {
-                            handleSseData(gen, dataBuilder.toString())
-                            dataBuilder.setLength(0)
-                        }
-                    } else if (line.startsWith("data:")) {
-                        if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
-                        dataBuilder.append(line.removePrefix("data:").trim())
+                    if (backoffMs != INITIAL_BACKOFF_MS &&
+                        System.currentTimeMillis() - connectedAtMs >= HEALTHY_CONNECTION_MS
+                    ) {
+                        backoffMs = INITIAL_BACKOFF_MS
                     }
+                    val frame = accumulator.feedLine(line) ?: continue
+                    if (frame.event == "message" || frame.event == "keepalive") {
+                        backoffMs = INITIAL_BACKOFF_MS
+                    }
+                    handleSseFrame(gen, frame)
+                }
+
+                if (!isCurrentWorker(gen)) break
+
+                val sessionDurationMs = if (connectedAtMs > 0L) System.currentTimeMillis() - connectedAtMs else 0L
+                if (sessionDurationMs >= HEALTHY_CONNECTION_MS) {
+                    backoffMs = INITIAL_BACKOFF_MS
+                }
+                Log.i(TAG, "SSE stream closed by server (EOF); reconnecting in ${backoffMs / 1000}s")
+                publishStatusIfCurrent(gen, "RECONNECTING", "Stream closed. Reconnecting in ${backoffMs / 1000}s...")
+                if (isCurrentWorker(gen)) {
+                    updateListenerNotification("Reconnecting in ${backoffMs / 1000}s (ntfy.sh/$topic)")
+                }
+                when (waitForBackoffOrWake(gen, backoffMs)) {
+                    BackoffWaitResult.STOPPED -> break
+                    BackoffWaitResult.WOKEN_BY_NETWORK -> backoffMs = INITIAL_BACKOFF_MS
+                    BackoffWaitResult.ELAPSED -> backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                 }
             } catch (_: InterruptedException) {
                 break
             } catch (e: Exception) {
                 if (!isCurrentWorker(gen)) break
                 val msg = e.message ?: e.javaClass.simpleName
+                val sessionDurationMs = if (connectedAtMs > 0L) System.currentTimeMillis() - connectedAtMs else 0L
+                if (sessionDurationMs >= HEALTHY_CONNECTION_MS) {
+                    backoffMs = INITIAL_BACKOFF_MS
+                }
+                val delayMs = (retryAfterMsOverride ?: backoffMs).coerceAtLeast(INITIAL_BACKOFF_MS)
                 Log.w(TAG, "SSE connection interrupted/failed: $msg", e)
-                publishStatusIfCurrent(gen, "RECONNECTING", "Disconnected ($msg). Retrying in ${backoffMs / 1000}s...")
+                publishStatusIfCurrent(gen, "RECONNECTING", "Disconnected ($msg). Retrying in ${delayMs / 1000}s...")
                 if (isCurrentWorker(gen)) {
-                    updateListenerNotification("Reconnecting in ${backoffMs / 1000}s (ntfy.sh/$topic)")
+                    updateListenerNotification("Reconnecting in ${delayMs / 1000}s (ntfy.sh/$topic)")
                 }
-                try {
-                    Thread.sleep(backoffMs)
-                } catch (_: InterruptedException) {
-                    break
+                when (waitForBackoffOrWake(gen, delayMs)) {
+                    BackoffWaitResult.STOPPED -> break
+                    BackoffWaitResult.WOKEN_BY_NETWORK -> backoffMs = INITIAL_BACKOFF_MS
+                    BackoffWaitResult.ELAPSED -> backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                 }
-                backoffMs = (backoffMs * 2).coerceAtMost(60000L)
             } finally {
                 closeStreamResources(reader, conn)
                 if (activeReader === reader) {
@@ -279,6 +478,7 @@ class NtfyListenerService : Service() {
                 if (activeConnection === conn) {
                     activeConnection = null
                 }
+                activeConnectionNetwork = null
             }
         }
     }
@@ -300,19 +500,22 @@ class NtfyListenerService : Service() {
         }
     }
 
-    private fun handleSseData(gen: Long, jsonText: String) {
+    private fun handleSseFrame(gen: Long, frame: SseFrame) {
         if (!isCurrentWorker(gen)) return
-        val payload = NtfyEventFilter.parseAndFilter(jsonText) ?: return
+        cursorTracker.recordFrame(frame)
+        if (!SseCursorTracker.isMessageFrame(frame)) return
+
+        val payload = NtfyEventFilter.parseAndFilter(frame.data) ?: return
         if (payload.id.isNotBlank()) {
-            lastEventId = payload.id
             synchronized(seenIds) {
                 if (seenIds.contains(payload.id)) return
                 seenIds.add(payload.id)
-                if (seenIds.size > 100) {
+                while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
                     val first = seenIds.first()
                     seenIds.remove(first)
                 }
             }
+            AlarmPreferences.recordAlertId(this, payload.id)
         }
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
@@ -489,18 +692,22 @@ class NtfyListenerService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openMainIntent)
             .build()
     }
 
     private fun promoteToForeground(text: String) {
+        lastListenerNotificationText = text
         val notification = buildListenerNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID_LISTENER,
                 notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             )
         } else {
             startForeground(NOTIFICATION_ID_LISTENER, notification)
@@ -508,6 +715,7 @@ class NtfyListenerService : Service() {
     }
 
     private fun updateListenerNotification(text: String) {
+        lastListenerNotificationText = text
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID_LISTENER, buildListenerNotification(text))

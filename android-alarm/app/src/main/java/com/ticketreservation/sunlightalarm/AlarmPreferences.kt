@@ -11,6 +11,8 @@ object AlarmPreferences {
     private const val KEY_STATUS_DETAIL = "listener_status_detail"
     private const val KEY_LAST_EVENT = "last_event_summary"
     private const val KEY_REMOTE_PIN = "remote_pin"
+    private const val KEY_LAST_ALERT_ID = "last_alert_id"
+    private const val KEY_RECENT_ALERT_IDS = "recent_alert_ids"
 
     const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
     const val DEFAULT_SERVER = "https://ntfy.sh"
@@ -69,4 +71,31 @@ object AlarmPreferences {
     }
 
     fun getCommandTopic(context: Context): String = "${getTopic(context)}-cmd"
+
+    @Synchronized
+    fun getLastAlertId(context: Context): String =
+        (prefs(context).getString(KEY_LAST_ALERT_ID, "") ?: "").trim()
+
+    @Synchronized
+    fun getRecentAlertIds(context: Context): List<String> {
+        val sp = prefs(context)
+        val raw = sp.getString(KEY_RECENT_ALERT_IDS, "")
+        val lastId = sp.getString(KEY_LAST_ALERT_ID, "")
+        return AlertIdHistory.parsePersistedIds(raw, lastId)
+    }
+
+    @Synchronized
+    fun recordAlertId(context: Context, alertId: String) {
+        val clean = alertId.trim()
+        if (clean.isEmpty()) return
+        val sp = prefs(context)
+        val updatedHistory = AlertIdHistory.appendPersistedId(
+            rawJson = sp.getString(KEY_RECENT_ALERT_IDS, ""),
+            newId = clean
+        )
+        sp.edit()
+            .putString(KEY_LAST_ALERT_ID, clean)
+            .putString(KEY_RECENT_ALERT_IDS, updatedHistory)
+            .commit()
+    }
 }
