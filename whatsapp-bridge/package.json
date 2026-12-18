@@ -1,0 +1,15 @@
+{
+  "name": "district-whatsapp-bridge",
+  "version": "1.0.0",
+  "description": "Local Baileys WebSocket WhatsApp bridge bound strictly to 127.0.0.1 for District Ticket Watcher",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/server.test.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.2.4",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

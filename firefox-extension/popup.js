@@ -7,6 +7,7 @@
     generateAuthKey,
     getTheatresByRegion,
     isStrictHttpsUrl,
+    isLoopbackBridgeUrl,
     normalizeConfig,
     sanitizeNtfyTopic,
     rewriteMovieUrlForCity,
@@ -91,9 +92,17 @@
     resendApiKey: document.getElementById("resendApiKey"),
     emailTo: document.getElementById("emailTo"),
     emailFrom: document.getElementById("emailFrom"),
+    gmailWebhookEnabled: document.getElementById("gmailWebhookEnabled"),
+    gmailWebhookUrl: document.getElementById("gmailWebhookUrl"),
+    gmailWebhookSecret: document.getElementById("gmailWebhookSecret"),
+    gmailTo: document.getElementById("gmailTo"),
     whatsappEnabled: document.getElementById("whatsappEnabled"),
     whatsappPhone: document.getElementById("whatsappPhone"),
     whatsappApiKey: document.getElementById("whatsappApiKey"),
+    whatsappBridgeEnabled: document.getElementById("whatsappBridgeEnabled"),
+    whatsappBridgeUrl: document.getElementById("whatsappBridgeUrl"),
+    whatsappBridgeToken: document.getElementById("whatsappBridgeToken"),
+    whatsappBridgeRecipients: document.getElementById("whatsappBridgeRecipients"),
     signalEnabled: document.getElementById("signalEnabled"),
     signalPhone: document.getElementById("signalPhone"),
     signalApiKey: document.getElementById("signalApiKey"),
@@ -224,9 +233,17 @@
       resendApiKey: els.resendApiKey ? els.resendApiKey.value.trim() : "",
       emailTo: els.emailTo ? els.emailTo.value.trim() : "",
       emailFrom: (els.emailFrom ? els.emailFrom.value.trim() : "") || DEFAULT_CONFIG.emailFrom,
+      gmailWebhookEnabled: els.gmailWebhookEnabled ? Boolean(els.gmailWebhookEnabled.checked) : false,
+      gmailWebhookUrl: els.gmailWebhookUrl ? els.gmailWebhookUrl.value.trim() : "",
+      gmailWebhookSecret: els.gmailWebhookSecret ? els.gmailWebhookSecret.value.trim() : "",
+      gmailTo: els.gmailTo ? els.gmailTo.value.trim() : "",
       whatsappEnabled: els.whatsappEnabled ? Boolean(els.whatsappEnabled.checked) : false,
       whatsappPhone: els.whatsappPhone ? els.whatsappPhone.value.trim() : "",
       whatsappApiKey: els.whatsappApiKey ? els.whatsappApiKey.value.trim() : "",
+      whatsappBridgeEnabled: els.whatsappBridgeEnabled ? Boolean(els.whatsappBridgeEnabled.checked) : false,
+      whatsappBridgeUrl: els.whatsappBridgeUrl ? els.whatsappBridgeUrl.value.trim() : DEFAULT_CONFIG.whatsappBridgeUrl,
+      whatsappBridgeToken: els.whatsappBridgeToken ? els.whatsappBridgeToken.value.trim() : "",
+      whatsappBridgeRecipients: els.whatsappBridgeRecipients ? els.whatsappBridgeRecipients.value.trim() : "",
       signalEnabled: els.signalEnabled ? Boolean(els.signalEnabled.checked) : false,
       signalPhone: els.signalPhone ? els.signalPhone.value.trim() : "",
       signalApiKey: els.signalApiKey ? els.signalApiKey.value.trim() : ""
@@ -241,7 +258,9 @@
       cfg.discordEnabled,
       cfg.pushoverEnabled,
       cfg.emailEnabled,
+      cfg.gmailWebhookEnabled,
       cfg.whatsappEnabled,
+      cfg.whatsappBridgeEnabled,
       cfg.signalEnabled
     ].filter(Boolean).length;
     els.backupActiveBadge.textContent = `${count} active`;
@@ -283,9 +302,17 @@
     if (els.resendApiKey) els.resendApiKey.value = currentConfig.resendApiKey;
     if (els.emailTo) els.emailTo.value = currentConfig.emailTo;
     if (els.emailFrom) els.emailFrom.value = currentConfig.emailFrom;
+    if (els.gmailWebhookEnabled) els.gmailWebhookEnabled.checked = Boolean(currentConfig.gmailWebhookEnabled);
+    if (els.gmailWebhookUrl) els.gmailWebhookUrl.value = currentConfig.gmailWebhookUrl;
+    if (els.gmailWebhookSecret) els.gmailWebhookSecret.value = currentConfig.gmailWebhookSecret;
+    if (els.gmailTo) els.gmailTo.value = currentConfig.gmailTo;
     if (els.whatsappEnabled) els.whatsappEnabled.checked = Boolean(currentConfig.whatsappEnabled);
     if (els.whatsappPhone) els.whatsappPhone.value = currentConfig.whatsappPhone;
     if (els.whatsappApiKey) els.whatsappApiKey.value = currentConfig.whatsappApiKey;
+    if (els.whatsappBridgeEnabled) els.whatsappBridgeEnabled.checked = Boolean(currentConfig.whatsappBridgeEnabled);
+    if (els.whatsappBridgeUrl) els.whatsappBridgeUrl.value = currentConfig.whatsappBridgeUrl;
+    if (els.whatsappBridgeToken) els.whatsappBridgeToken.value = currentConfig.whatsappBridgeToken;
+    if (els.whatsappBridgeRecipients) els.whatsappBridgeRecipients.value = currentConfig.whatsappBridgeRecipients;
     if (els.signalEnabled) els.signalEnabled.checked = Boolean(currentConfig.signalEnabled);
     if (els.signalPhone) els.signalPhone.value = currentConfig.signalPhone;
     if (els.signalApiKey) els.signalApiKey.value = currentConfig.signalApiKey;
@@ -442,6 +469,18 @@
       if (!dcBatch.ready || (dcBatch.invalidErrors && dcBatch.invalidErrors.length > 0)) {
         return "Discord Webhook URL(s) must use https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/.";
       }
+    }
+    if (normalized.gmailWebhookEnabled && raw && raw.gmailWebhookUrl && !isStrictHttpsUrl(raw.gmailWebhookUrl)) {
+      return "Gmail Webhook URL must use https:// (Apps Script /exec URL).";
+    }
+    if (
+      normalized.whatsappBridgeEnabled &&
+      raw &&
+      raw.whatsappBridgeUrl &&
+      !isLoopbackBridgeUrl(raw.whatsappBridgeUrl) &&
+      !isStrictHttpsUrl(raw.whatsappBridgeUrl)
+    ) {
+      return "WhatsApp Bridge URL must use http://127.0.0.1, http://localhost, or https://.";
     }
     return null;
   }
@@ -786,9 +825,17 @@
       els.resendApiKey,
       els.emailTo,
       els.emailFrom,
+      els.gmailWebhookEnabled,
+      els.gmailWebhookUrl,
+      els.gmailWebhookSecret,
+      els.gmailTo,
       els.whatsappEnabled,
       els.whatsappPhone,
       els.whatsappApiKey,
+      els.whatsappBridgeEnabled,
+      els.whatsappBridgeUrl,
+      els.whatsappBridgeToken,
+      els.whatsappBridgeRecipients,
       els.signalEnabled,
       els.signalPhone,
       els.signalApiKey
@@ -949,7 +996,9 @@
         normalized.discordEnabled ||
         normalized.pushoverEnabled ||
         normalized.emailEnabled ||
+        normalized.gmailWebhookEnabled ||
         normalized.whatsappEnabled ||
+        normalized.whatsappBridgeEnabled ||
         normalized.signalEnabled ||
         normalized.laptopChimeEnabled
       );

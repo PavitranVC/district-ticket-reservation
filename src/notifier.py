@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import quote
 import httpx
 
-from src.config import NotificationConfig, is_strict_https_url, sanitize_ntfy_topic
+from src.config import NotificationConfig, is_loopback_bridge_url, is_strict_https_url, sanitize_ntfy_topic
 from src.crypto_auth import sign_envelope
 
 
@@ -478,6 +478,12 @@ def _is_https_url(url: str) -> bool:
     return is_strict_https_url(url)
 
 
+def _is_allowed_channel_url(channel: str, url: str) -> bool:
+    if channel == "whatsapp_bridge":
+        return is_loopback_bridge_url(url) or is_strict_https_url(url)
+    return _is_https_url(url)
+
+
 def _split_multi_values(raw: str | None) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
@@ -802,6 +808,87 @@ def build_resend_email_request(
     return requests[0] if requests else None
 
 
+def _build_gmail_webhook_requests_with_errors(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> tuple[list[HttpNotificationRequest], int]:
+    if not cfg.gmail_webhook_enabled:
+        return [], 0
+    webhook_url = (cfg.gmail_webhook_url or "").strip()
+    secret = (cfg.gmail_webhook_secret or "").strip()
+    raw_recipients = _split_multi_values(cfg.gmail_to)
+    if not webhook_url or not _is_https_url(webhook_url):
+        logger.warning("Gmail Webhook enabled but URL is missing or non-HTTPS; skipping.")
+        return [], 1
+    if not secret:
+        logger.warning("Gmail Webhook enabled but secret is missing; skipping.")
+        return [], 1
+    if not raw_recipients:
+        logger.warning("Gmail Webhook enabled but gmail_to is empty; skipping.")
+        return [], 1
+
+    recipients: list[str] = []
+    invalid_count = 0
+    for addr in raw_recipients:
+        parts = addr.split("@")
+        if len(parts) == 2 and parts[0] and parts[1] and not any(ch.isspace() for ch in addr):
+            recipients.append(addr)
+        else:
+            logger.warning("Gmail Webhook recipient %r is invalid; skipping.", addr)
+            invalid_count += 1
+
+    if not recipients:
+        return [], max(1, invalid_count)
+
+    clean_title = (title or "").strip() or "District Ticket Alert"
+    text_body = _format_alert_text(clean_title, message, click_url)
+    requests = [
+        HttpNotificationRequest(
+            channel="gmail_webhook",
+            method="POST",
+            url=webhook_url,
+            headers={"Content-Type": "application/json"},
+            json_body={
+                "secret": secret,
+                "to": recipient,
+                "subject": clean_title[:250],
+                "body": text_body,
+            },
+        )
+        for recipient in recipients
+    ]
+    return requests, invalid_count
+
+
+def build_gmail_webhook_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build parallel Google Apps Script Gmail webhook POST requests for all recipients."""
+    requests, _ = _build_gmail_webhook_requests_with_errors(
+        cfg, title=title, message=message, click_url=click_url
+    )
+    return requests
+
+
+def build_gmail_webhook_request(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> HttpNotificationRequest | None:
+    """Build the first Google Apps Script Gmail webhook POST request when enabled and configured."""
+    requests = build_gmail_webhook_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
+
+
 def _normalize_callmebot_recipient(raw_recipient: str | None, *, allow_uuid: bool = False) -> str:
     cleaned = (raw_recipient or "").strip()
     if allow_uuid and _CALLMEBOT_UUID_RE.match(cleaned):
@@ -943,6 +1030,95 @@ def build_whatsapp_request(
     return requests[0] if requests else None
 
 
+def _build_whatsapp_bridge_requests_with_errors(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> tuple[list[HttpNotificationRequest], int]:
+    if not cfg.whatsapp_bridge_enabled:
+        return [], 0
+    bridge_url = (cfg.whatsapp_bridge_url or "").strip().rstrip("/")
+    token = (cfg.whatsapp_bridge_token or "").strip()
+    raw_recipients = _split_multi_values(cfg.whatsapp_bridge_recipients)
+    if not bridge_url or not (is_loopback_bridge_url(bridge_url) or _is_https_url(bridge_url)):
+        logger.warning(
+            "WhatsApp Bridge enabled but URL %r is invalid (must be loopback http://127.0.0.1|localhost or https://).",
+            bridge_url,
+        )
+        return [], 1
+    if not token:
+        logger.warning("WhatsApp Bridge enabled but token is missing; skipping.")
+        return [], 1
+    if not raw_recipients:
+        logger.warning("WhatsApp Bridge enabled but recipients are missing; skipping.")
+        return [], 1
+
+    recipients: list[str] = []
+    seen_digits: set[str] = set()
+    invalid_count = 0
+    for entry in raw_recipients:
+        cleaned_phone = _CALLMEBOT_PHONE_CLEAN_RE.sub("", entry)
+        if not _CALLMEBOT_PHONE_VALID_RE.match(cleaned_phone):
+            logger.warning("WhatsApp Bridge recipient %r is not a valid phone number; skipping.", entry)
+            invalid_count += 1
+            continue
+        digits = cleaned_phone.lstrip("+")
+        if digits not in seen_digits:
+            seen_digits.add(digits)
+            recipients.append(cleaned_phone)
+
+    if not recipients:
+        return [], max(1, invalid_count)
+
+    text_body = _format_alert_text(title, message, click_url)
+    return (
+        [
+            HttpNotificationRequest(
+                channel="whatsapp_bridge",
+                method="POST",
+                url=bridge_url,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Bridge-Token": token,
+                },
+                json_body={
+                    "recipients": recipients,
+                    "message": text_body,
+                },
+            )
+        ],
+        invalid_count,
+    )
+
+
+def build_whatsapp_bridge_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build local Baileys WhatsApp Bridge POST request for all configured phone numbers."""
+    requests, _ = _build_whatsapp_bridge_requests_with_errors(
+        cfg, title=title, message=message, click_url=click_url
+    )
+    return requests
+
+
+def build_whatsapp_bridge_request(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> HttpNotificationRequest | None:
+    """Build the local Baileys WhatsApp Bridge POST request when enabled and configured."""
+    requests = build_whatsapp_bridge_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
+
+
 def build_signal_requests(
     cfg: NotificationConfig,
     *,
@@ -1060,8 +1236,8 @@ async def send_http_request(
     timeout_seconds: float = 10.0,
 ) -> bool:
     """Execute one backup channel HTTP request safely and return True on 2xx."""
-    if not _is_https_url(req.url):
-        logger.error("Refusing insecure non-HTTPS URL for channel %s: %s", req.channel, req.url)
+    if not _is_allowed_channel_url(req.channel, req.url):
+        logger.error("Refusing insecure URL for channel %s: %s", req.channel, req.url)
         return False
 
     try:
@@ -1076,6 +1252,17 @@ async def send_http_request(
                 json=req.json_body,
             )
         resp.raise_for_status()
+        if req.channel == "gmail_webhook":
+            try:
+                resp_data = resp.json()
+            except ValueError:
+                resp_data = None
+            if isinstance(resp_data, dict) and resp_data.get("ok") is False:
+                logger.error(
+                    "Gmail Apps Script webhook rejected alert: %s",
+                    resp_data.get("error") or "ok=false",
+                )
+                return False
         logger.info("Backup alert delivered via %s (%s)", req.channel, resp.status_code)
         return True
     except Exception as exc:  # noqa: BLE001
@@ -1169,6 +1356,13 @@ async def send_all_notifications(
             ),
         ),
         (
+            "gmail_webhook",
+            bool(cfg.gmail_webhook_enabled),
+            lambda: _build_gmail_webhook_requests_with_errors(
+                cfg, title=eff_title, message=eff_message, click_url=eff_click
+            ),
+        ),
+        (
             "whatsapp",
             bool(cfg.whatsapp_enabled),
             lambda: _build_callmebot_requests(
@@ -1182,6 +1376,13 @@ async def send_all_notifications(
                 message=eff_message,
                 click_url=eff_click,
                 allow_uuid=False,
+            ),
+        ),
+        (
+            "whatsapp_bridge",
+            bool(cfg.whatsapp_bridge_enabled),
+            lambda: _build_whatsapp_bridge_requests_with_errors(
+                cfg, title=eff_title, message=eff_message, click_url=eff_click
             ),
         ),
         (

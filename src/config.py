@@ -27,6 +27,9 @@ def sanitize_ntfy_topic(raw: str | None) -> str:
     return cleaned.strip("-")
 
 
+_LOOPBACK_BRIDGE_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
 def is_strict_https_url(url: str | None) -> bool:
     """Return True only if ``url`` uses https:// with a valid non-empty host."""
     clean = (url or "").strip()
@@ -34,6 +37,24 @@ def is_strict_https_url(url: str | None) -> bool:
         return False
     parsed = urlparse(clean)
     return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def is_loopback_bridge_url(url: str | None) -> bool:
+    """Return True only if ``url`` uses http(s):// on a loopback host without credentials."""
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False
+    try:
+        parsed = urlparse(clean)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOOPBACK_BRIDGE_HOSTS
 
 
 @dataclass(slots=True)
@@ -156,9 +177,19 @@ class NotificationConfig:
     smtp_use_tls: bool = True
     smtp_from: str | None = None
 
+    gmail_webhook_enabled: bool = False
+    gmail_webhook_url: str | None = None
+    gmail_webhook_secret: str | None = None
+    gmail_to: str | None = None
+
     whatsapp_enabled: bool = False
     whatsapp_phone: str | None = None
     whatsapp_api_key: str | None = None
+
+    whatsapp_bridge_enabled: bool = False
+    whatsapp_bridge_url: str = "http://127.0.0.1:8787/send"
+    whatsapp_bridge_token: str | None = None
+    whatsapp_bridge_recipients: str | None = None
 
     signal_enabled: bool = False
     signal_phone: Optional[str] = None
@@ -297,8 +328,13 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         "smtp_username",
         "smtp_password",
         "smtp_from",
+        "gmail_webhook_url",
+        "gmail_webhook_secret",
+        "gmail_to",
         "whatsapp_phone",
         "whatsapp_api_key",
+        "whatsapp_bridge_token",
+        "whatsapp_bridge_recipients",
         "signal_phone",
         "signal_api_key",
     ):
@@ -306,6 +342,28 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         if val is not None:
             cleaned = str(val).strip()
             setattr(cfg.notifications, attr, cleaned or None)
+
+    cfg.notifications.gmail_webhook_enabled = _parse_bool_flag(
+        cfg.notifications.gmail_webhook_enabled,
+        field_name="notifications.gmail_webhook_enabled",
+    )
+    if cfg.notifications.gmail_webhook_url is not None and not is_strict_https_url(cfg.notifications.gmail_webhook_url):
+        raise ValueError("notifications.gmail_webhook_url must use https:// (insecure http:// is rejected).")
+
+    cfg.notifications.whatsapp_bridge_enabled = _parse_bool_flag(
+        cfg.notifications.whatsapp_bridge_enabled,
+        field_name="notifications.whatsapp_bridge_enabled",
+    )
+    raw_bridge_url = (cfg.notifications.whatsapp_bridge_url or "").strip().rstrip("/")
+    cfg.notifications.whatsapp_bridge_url = raw_bridge_url or "http://127.0.0.1:8787/send"
+    if not (
+        is_loopback_bridge_url(cfg.notifications.whatsapp_bridge_url)
+        or is_strict_https_url(cfg.notifications.whatsapp_bridge_url)
+    ):
+        raise ValueError(
+            "notifications.whatsapp_bridge_url must use http://127.0.0.1, http://localhost, or https:// "
+            "(insecure non-loopback http:// is rejected)."
+        )
 
     cfg.notifications.signal_enabled = _parse_bool_flag(
         cfg.notifications.signal_enabled,
@@ -387,6 +445,20 @@ def load_config(
             field_name="DISTRICT_STRICT_V2_ONLY/STRICT_V2_ONLY",
         )
 
+    env_gmail_enabled = _first_nonempty_env("DISTRICT_GMAIL_WEBHOOK_ENABLED", "DISTRICT_GMAIL_ENABLED")
+    if env_gmail_enabled is not None:
+        notifications.gmail_webhook_enabled = _parse_bool_flag(
+            env_gmail_enabled,
+            field_name="DISTRICT_GMAIL_WEBHOOK_ENABLED/DISTRICT_GMAIL_ENABLED",
+        )
+
+    env_bridge_enabled = _first_nonempty_env("DISTRICT_WHATSAPP_BRIDGE_ENABLED", "WHATSAPP_BRIDGE_ENABLED")
+    if env_bridge_enabled is not None:
+        notifications.whatsapp_bridge_enabled = _parse_bool_flag(
+            env_bridge_enabled,
+            field_name="DISTRICT_WHATSAPP_BRIDGE_ENABLED/WHATSAPP_BRIDGE_ENABLED",
+        )
+
     env_signal_enabled = _first_nonempty_env("DISTRICT_SIGNAL_ENABLED", "SIGNAL_ENABLED")
     if env_signal_enabled is not None:
         notifications.signal_enabled = _parse_bool_flag(
@@ -406,8 +478,14 @@ def load_config(
         "smtp_host": ("DISTRICT_SMTP_HOST",),
         "smtp_username": ("DISTRICT_SMTP_USERNAME",),
         "smtp_password": ("DISTRICT_SMTP_PASSWORD",),
+        "gmail_webhook_url": ("DISTRICT_GMAIL_WEBHOOK_URL", "DISTRICT_GMAIL_URL"),
+        "gmail_webhook_secret": ("DISTRICT_GMAIL_WEBHOOK_SECRET", "DISTRICT_GMAIL_SECRET"),
+        "gmail_to": ("DISTRICT_GMAIL_TO",),
         "whatsapp_phone": ("DISTRICT_WHATSAPP_PHONE",),
         "whatsapp_api_key": ("DISTRICT_WHATSAPP_API_KEY",),
+        "whatsapp_bridge_url": ("DISTRICT_WHATSAPP_BRIDGE_URL", "WHATSAPP_BRIDGE_URL"),
+        "whatsapp_bridge_token": ("DISTRICT_WHATSAPP_BRIDGE_TOKEN", "WHATSAPP_BRIDGE_TOKEN"),
+        "whatsapp_bridge_recipients": ("DISTRICT_WHATSAPP_BRIDGE_RECIPIENTS", "WHATSAPP_BRIDGE_RECIPIENTS"),
         "signal_phone": ("DISTRICT_SIGNAL_PHONE", "SIGNAL_PHONE"),
         "signal_api_key": ("DISTRICT_SIGNAL_API_KEY", "SIGNAL_API_KEY"),
     }

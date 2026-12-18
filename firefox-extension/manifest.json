@@ -21,7 +21,11 @@
     "https://api.pushover.net/*",
     "https://api.callmebot.com/*",
     "https://signal.callmebot.com/*",
-    "https://api.resend.com/*"
+    "https://api.resend.com/*",
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "browser_action": {
     "default_title": "District Ticket Watcher",

@@ -171,9 +171,17 @@
     resendApiKey: "",
     emailTo: "",
     emailFrom: "onboarding@resend.dev",
+    gmailWebhookEnabled: false,
+    gmailWebhookUrl: "",
+    gmailWebhookSecret: "",
+    gmailTo: "",
     whatsappEnabled: false,
     whatsappPhone: "",
     whatsappApiKey: "",
+    whatsappBridgeEnabled: false,
+    whatsappBridgeUrl: "http://127.0.0.1:8787/send",
+    whatsappBridgeToken: "",
+    whatsappBridgeRecipients: "",
     signalEnabled: false,
     signalPhone: "",
     signalApiKey: "",
@@ -212,12 +220,27 @@
     return Boolean(rawVal);
   }
 
+  const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
   function isStrictHttpsUrl(url) {
     const clean = String(url || "").trim();
     if (!clean || /\s/.test(clean)) return false;
     try {
       const parsed = new URL(clean);
       return parsed.protocol === "https:" && Boolean(parsed.hostname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isLoopbackBridgeUrl(url) {
+    const clean = String(url || "").trim();
+    if (!clean || /\s/.test(clean)) return false;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password) return false;
+      return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
     } catch (_) {
       return false;
     }
@@ -350,6 +373,15 @@
     merged.emailTo = String(merged.emailTo ?? "").trim();
     merged.emailFrom = String(merged.emailFrom ?? "").trim() || DEFAULT_CONFIG.emailFrom;
 
+    merged.gmailWebhookEnabled = parseBooleanFlag(
+      hasBoolFlag("gmailWebhookEnabled") ? rawConfig.gmailWebhookEnabled : DEFAULT_CONFIG.gmailWebhookEnabled,
+      DEFAULT_CONFIG.gmailWebhookEnabled
+    );
+    const rawGmailUrl = String(merged.gmailWebhookUrl ?? "").trim();
+    merged.gmailWebhookUrl = isStrictHttpsUrl(rawGmailUrl) ? rawGmailUrl : "";
+    merged.gmailWebhookSecret = String(merged.gmailWebhookSecret ?? "").trim();
+    merged.gmailTo = String(merged.gmailTo ?? "").trim();
+
     for (const prefix of ["whatsapp", "signal"]) {
       const enabledKey = `${prefix}Enabled`;
       const phoneKey = `${prefix}Phone`;
@@ -361,6 +393,21 @@
       merged[phoneKey] = String(merged[phoneKey] ?? "").trim();
       merged[apiKeyKey] = String(merged[apiKeyKey] ?? "").trim();
     }
+
+    merged.whatsappBridgeEnabled = parseBooleanFlag(
+      hasBoolFlag("whatsappBridgeEnabled") ? rawConfig.whatsappBridgeEnabled : DEFAULT_CONFIG.whatsappBridgeEnabled,
+      DEFAULT_CONFIG.whatsappBridgeEnabled
+    );
+    const rawBridgeUrl = String(merged.whatsappBridgeUrl ?? "").trim().replace(/\/+$/, "");
+    if (!rawBridgeUrl) {
+      merged.whatsappBridgeUrl = DEFAULT_CONFIG.whatsappBridgeUrl;
+    } else if (isLoopbackBridgeUrl(rawBridgeUrl) || isStrictHttpsUrl(rawBridgeUrl)) {
+      merged.whatsappBridgeUrl = rawBridgeUrl;
+    } else {
+      merged.whatsappBridgeUrl = "";
+    }
+    merged.whatsappBridgeToken = String(merged.whatsappBridgeToken ?? "").trim();
+    merged.whatsappBridgeRecipients = String(merged.whatsappBridgeRecipients ?? "").trim();
 
     merged.laptopChimeEnabled = parseBooleanFlag(
       hasBoolFlag("laptopChimeEnabled") ? rawConfig.laptopChimeEnabled : DEFAULT_CONFIG.laptopChimeEnabled,
@@ -438,6 +485,7 @@
     generateAuthKey,
     generateRemotePin,
     isStrictHttpsUrl,
+    isLoopbackBridgeUrl,
     sanitizeNtfyTopic,
     normalizeConfig,
     getTheatresByRegion,

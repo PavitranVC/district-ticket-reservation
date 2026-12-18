@@ -12,11 +12,14 @@
     { key: "discord", label: "Discord" },
     { key: "pushover", label: "Pushover" },
     { key: "email", label: "Email (Resend)" },
+    { key: "gmailWebhook", label: "Gmail Webhook (Apps Script)" },
     { key: "whatsapp", label: "WhatsApp" },
+    { key: "whatsappBridge", label: "WhatsApp Bridge (Local)" },
     { key: "signal", label: "Signal" }
   ];
 
   const DISCORD_WEBHOOK_RE = /^https:\/\/(?:discord|discordapp)\.com\/api\/webhooks\/\S+$/i;
+  const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
   const CHIME_FREQUENCIES_HZ = [523.25, 659.25, 783.99, 1046.5];
 
   function cleanStr(value) {
@@ -32,6 +35,26 @@
     } catch (_) {
       return false;
     }
+  }
+
+  function isLoopbackBridgeUrl(url) {
+    const clean = cleanStr(url);
+    if (!clean || /\s/.test(clean)) return false;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password) return false;
+      return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isAllowedChannelUrl(channel, url) {
+    if (channel === "whatsappBridge") {
+      return isLoopbackBridgeUrl(url) || isHttpsUrl(url);
+    }
+    return isHttpsUrl(url);
   }
 
   function splitMultiValues(raw) {
@@ -359,6 +382,83 @@
     return batch.requests[0];
   }
 
+  function buildGmailWebhookRequests(config, alert = {}) {
+    const cfg = config || {};
+    if (!cfg.gmailWebhookEnabled) {
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
+    }
+    const webhookUrl = cleanStr(cfg.gmailWebhookUrl);
+    const secret = cleanStr(cfg.gmailWebhookSecret);
+    const rawRecipients = splitMultiValues(cfg.gmailTo);
+    if (!webhookUrl) {
+      return { enabled: true, ready: false, reason: "Missing Gmail Webhook URL", requests: [], invalidErrors: [] };
+    }
+    if (!isHttpsUrl(webhookUrl)) {
+      return { enabled: true, ready: false, reason: "Gmail Webhook URL must use https://", requests: [], invalidErrors: [] };
+    }
+    if (!secret) {
+      return { enabled: true, ready: false, reason: "Missing Gmail Webhook secret", requests: [], invalidErrors: [] };
+    }
+    if (rawRecipients.length === 0) {
+      return { enabled: true, ready: false, reason: "Missing Gmail recipient email(s)", requests: [], invalidErrors: [] };
+    }
+
+    const recipients = [];
+    const invalidErrors = [];
+    for (const addr of rawRecipients) {
+      const parts = addr.split("@");
+      if (parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]) && !/\s/.test(addr)) {
+        recipients.push(addr);
+      } else {
+        invalidErrors.push(`Invalid Gmail recipient "${addr}"`);
+      }
+    }
+
+    if (recipients.length === 0) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: invalidErrors[0] || "Invalid Gmail recipient email",
+        requests: [],
+        invalidErrors
+      };
+    }
+
+    const title = cleanStr(alert.title) || "District Ticket Alert";
+    const textBody = formatAlertText(alert);
+    const requests = recipients.map((to) => ({
+      enabled: true,
+      ready: true,
+      target: to,
+      method: "POST",
+      url: webhookUrl,
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        secret,
+        to,
+        subject: title.slice(0, 250),
+        body: textBody
+      })
+    }));
+
+    return {
+      enabled: true,
+      ready: true,
+      requests,
+      invalidErrors
+    };
+  }
+
+  function buildGmailWebhookRequest(config, alert = {}) {
+    const batch = buildGmailWebhookRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
+  }
+
   const CALLMEBOT_PHONE_RE = /^\+?\d{7,18}$/;
   const CALLMEBOT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -499,6 +599,96 @@
     return batch.requests[0];
   }
 
+  function buildWhatsappBridgeRequests(config, alert = {}) {
+    const cfg = config || {};
+    if (!cfg.whatsappBridgeEnabled) {
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
+    }
+
+    const rawUrl = cfg.whatsappBridgeUrl === undefined || cfg.whatsappBridgeUrl === null
+      ? "http://127.0.0.1:8787/send"
+      : String(cfg.whatsappBridgeUrl);
+    const bridgeUrl = cleanStr(rawUrl).replace(/\/+$/, "");
+    const token = cleanStr(cfg.whatsappBridgeToken);
+    const rawRecipients = splitMultiValues(cfg.whatsappBridgeRecipients);
+
+    if (!bridgeUrl) {
+      return { enabled: true, ready: false, reason: "Missing WhatsApp Bridge URL", requests: [], invalidErrors: [] };
+    }
+    if (!isLoopbackBridgeUrl(bridgeUrl) && !isHttpsUrl(bridgeUrl)) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: "WhatsApp Bridge URL must use http://127.0.0.1, http://localhost, or https://",
+        requests: [],
+        invalidErrors: []
+      };
+    }
+    if (!token) {
+      return { enabled: true, ready: false, reason: "Missing WhatsApp Bridge token", requests: [], invalidErrors: [] };
+    }
+    if (rawRecipients.length === 0) {
+      return { enabled: true, ready: false, reason: "Missing WhatsApp Bridge recipient phone(s)", requests: [], invalidErrors: [] };
+    }
+
+    const recipients = [];
+    const seenDigits = new Set();
+    const invalidErrors = [];
+    for (const entry of rawRecipients) {
+      const normalized = normalizeCallMeBotRecipient(entry, { allowUuid: false });
+      if (!CALLMEBOT_PHONE_RE.test(normalized)) {
+        invalidErrors.push(`Invalid WhatsApp Bridge phone "${entry}"`);
+        continue;
+      }
+      const digits = normalized.replace(/^\+/, "");
+      if (!seenDigits.has(digits)) {
+        seenDigits.add(digits);
+        recipients.push(normalized);
+      }
+    }
+
+    if (recipients.length === 0) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: invalidErrors[0] || "Invalid WhatsApp Bridge recipient phone",
+        requests: [],
+        invalidErrors
+      };
+    }
+
+    return {
+      enabled: true,
+      ready: true,
+      requests: [
+        {
+          enabled: true,
+          ready: true,
+          target: recipients.join(", "),
+          method: "POST",
+          url: bridgeUrl,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bridge-Token": token
+          },
+          body: JSON.stringify({
+            recipients,
+            message: formatAlertText(alert)
+          })
+        }
+      ],
+      invalidErrors
+    };
+  }
+
+  function buildWhatsappBridgeRequest(config, alert = {}) {
+    const batch = buildWhatsappBridgeRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
+  }
+
   function buildSignalRequests(config, alert = {}) {
     return buildCallMeBotRequests(config, alert, {
       label: "Signal",
@@ -523,13 +713,19 @@
     discord: buildDiscordRequests,
     pushover: buildPushoverRequests,
     email: buildEmailRequests,
+    gmailWebhook: buildGmailWebhookRequests,
     whatsapp: buildWhatsappRequests,
+    whatsappBridge: buildWhatsappBridgeRequests,
     signal: buildSignalRequests
   };
 
   async function sendChannelRequest(channel, label, spec, fetchFn) {
-    if (!isHttpsUrl(spec && spec.url)) {
-      throw new Error("Insecure non-HTTPS URL rejected");
+    if (!isAllowedChannelUrl(channel, spec && spec.url)) {
+      throw new Error(
+        channel === "whatsappBridge"
+          ? "WhatsApp Bridge URL must use loopback http(s)://127.0.0.1|localhost or https://"
+          : "Insecure non-HTTPS URL rejected"
+      );
     }
     if (!fetchFn) {
       return {
@@ -556,6 +752,21 @@
     if (!resp || !resp.ok) {
       const code = resp && resp.status !== undefined ? resp.status : "unknown";
       throw new Error(`HTTP ${code}`);
+    }
+
+    if (channel === "gmailWebhook" && typeof resp.text === "function") {
+      const rawText = await resp.text();
+      if (rawText) {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (_) {
+          parsed = null;
+        }
+        if (parsed && parsed.ok === false) {
+          throw new Error(parsed.error || "Gmail Webhook returned ok=false");
+        }
+      }
     }
 
     return {
@@ -793,6 +1004,7 @@
     CHANNEL_SPECS,
     CHIME_FREQUENCIES_HZ,
     isHttpsUrl,
+    isLoopbackBridgeUrl,
     splitMultiValues,
     formatAlertText,
     normalizePushoverPriority,
@@ -804,8 +1016,12 @@
     buildPushoverRequests,
     buildEmailRequest,
     buildEmailRequests,
+    buildGmailWebhookRequest,
+    buildGmailWebhookRequests,
     buildWhatsappRequest,
     buildWhatsappRequests,
+    buildWhatsappBridgeRequest,
+    buildWhatsappBridgeRequests,
     buildSignalRequest,
     buildSignalRequests,
     dispatchAlerts,

@@ -98,7 +98,9 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(multiNotifier.buildDiscordRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildPushoverRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildEmailRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildGmailWebhookRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildWhatsappRequest(disabled, sampleAlert).enabled, false);
+    assert.equal(multiNotifier.buildWhatsappBridgeRequest(disabled, sampleAlert).enabled, false);
     assert.equal(multiNotifier.buildSignalRequest(disabled, sampleAlert).enabled, false);
 
     assert.equal(
@@ -118,7 +120,61 @@ describe("multi_notifier request builders and validation", () => {
       false
     );
     assert.equal(
+      multiNotifier.buildGmailWebhookRequest({
+        gmailWebhookEnabled: true,
+        gmailWebhookUrl: "http://script.google.com/macros/s/abc/exec",
+        gmailWebhookSecret: "sec",
+        gmailTo: "friend@gmail.com"
+      }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildGmailWebhookRequest({
+        gmailWebhookEnabled: true,
+        gmailWebhookUrl: "https://script.google.com/macros/s/abc/exec",
+        gmailWebhookSecret: "",
+        gmailTo: "friend@gmail.com"
+      }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildGmailWebhookRequest({
+        gmailWebhookEnabled: true,
+        gmailWebhookUrl: "https://script.google.com/macros/s/abc/exec",
+        gmailWebhookSecret: "sec",
+        gmailTo: "not-an-email"
+      }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
       multiNotifier.buildWhatsappRequest({ whatsappEnabled: true, whatsappPhone: "abc", whatsappApiKey: "k" }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildWhatsappBridgeRequest({
+        whatsappBridgeEnabled: true,
+        whatsappBridgeUrl: "http://192.168.1.50:8787/send",
+        whatsappBridgeToken: "tok",
+        whatsappBridgeRecipients: "+919876543210"
+      }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildWhatsappBridgeRequest({
+        whatsappBridgeEnabled: true,
+        whatsappBridgeUrl: "http://127.0.0.1:8787/send",
+        whatsappBridgeToken: "",
+        whatsappBridgeRecipients: "+919876543210"
+      }, sampleAlert).ready,
+      false
+    );
+    assert.equal(
+      multiNotifier.buildWhatsappBridgeRequest({
+        whatsappBridgeEnabled: true,
+        whatsappBridgeUrl: "http://127.0.0.1:8787/send",
+        whatsappBridgeToken: "tok",
+        whatsappBridgeRecipients: "invalid-phone"
+      }, sampleAlert).ready,
       false
     );
     assert.equal(
@@ -405,6 +461,109 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(multiNotifier.isHttpsUrl("http://ntfy.sh"), false);
     assert.equal(multiNotifier.isHttpsUrl("https://ntfy.sh"), true);
   });
+
+  it("builds & dispatches Gmail Webhook (Apps Script) and Local WhatsApp Bridge with loopback-only HTTP validation", async () => {
+    // Loopback validation helper checks
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://127.0.0.1:8787/send"), true);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://localhost:8787/send"), true);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://[::1]:8787/send"), true);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("https://127.0.0.1:8787/send"), true);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://192.168.1.50:8787/send"), false);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://example.com/send"), false);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://127.0.0.1.evil.com/send"), false);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://localhost@evil.com/send"), false);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("https://example.com/send"), false);
+
+    // Non-bridge channels must still reject loopback http://127.0.0.1
+    assert.equal(multiNotifier.isHttpsUrl("http://127.0.0.1:8787/exec"), false);
+    assert.equal(
+      multiNotifier.buildGmailWebhookRequest(
+        {
+          gmailWebhookEnabled: true,
+          gmailWebhookUrl: "http://127.0.0.1:8787/exec",
+          gmailWebhookSecret: "sec",
+          gmailTo: "a@gmail.com"
+        },
+        sampleAlert
+      ).ready,
+      false
+    );
+
+    const calls = [];
+    async function mockFetch(url, opts) {
+      calls.push({ url, opts });
+      if (url.includes("script.google.com")) {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ ok: true });
+          }
+        };
+      }
+      return { ok: true, status: 200 };
+    }
+
+    const cfg = theatres.normalizeConfig({
+      gmailWebhookEnabled: true,
+      gmailWebhookUrl: "https://script.google.com/macros/s/AKfycb123/exec",
+      gmailWebhookSecret: "super-secret-token",
+      gmailTo: "you@gmail.com, friend1@gmail.com\nfriend2@gmail.com, you@gmail.com",
+      whatsappBridgeEnabled: true,
+      whatsappBridgeUrl: "http://localhost:8787/send",
+      whatsappBridgeToken: "bridge-hex-token",
+      whatsappBridgeRecipients: "+91 98765-43210, +919876543210\n+919123456789"
+    });
+
+    const gmailBatch = multiNotifier.buildGmailWebhookRequests(cfg, sampleAlert);
+    assert.equal(gmailBatch.ready, true);
+    assert.equal(gmailBatch.requests.length, 3);
+    const firstGmailBody = JSON.parse(gmailBatch.requests[0].body);
+    assert.equal(firstGmailBody.secret, "super-secret-token");
+    assert.equal(firstGmailBody.to, "you@gmail.com");
+    assert.equal(firstGmailBody.subject, sampleAlert.title);
+    assert.match(firstGmailBody.body, /PVR Palazzo/);
+
+    const bridgeBatch = multiNotifier.buildWhatsappBridgeRequests(cfg, sampleAlert);
+    assert.equal(bridgeBatch.ready, true);
+    assert.equal(bridgeBatch.requests.length, 1);
+    assert.equal(bridgeBatch.requests[0].url, "http://localhost:8787/send");
+    assert.equal(bridgeBatch.requests[0].headers["X-Bridge-Token"], "bridge-hex-token");
+    const bridgeBody = JSON.parse(bridgeBatch.requests[0].body);
+    assert.deepEqual(bridgeBody.recipients, ["+919876543210", "+919123456789"]);
+    assert.match(bridgeBody.message, /SEAT LOCKED/);
+
+    const res = await multiNotifier.dispatchAlerts(cfg, sampleAlert, { fetchFn: mockFetch });
+    assert.equal(calls.length, 4);
+    assert.equal(res.attemptedCount, 4);
+    assert.equal(res.sentCount, 4);
+    assert.equal(res.failedCount, 0);
+    assert.equal(res.results.gmailWebhook.ok, true);
+    assert.equal(res.results.gmailWebhook.targetCount, 3);
+    assert.equal(res.results.whatsappBridge.ok, true);
+
+    // Apps Script returning HTTP 200 with { ok: false } is reported as failed
+    const authFailRes = await multiNotifier.dispatchAlerts(
+      {
+        gmailWebhookEnabled: true,
+        gmailWebhookUrl: "https://script.google.com/macros/s/AKfycb123/exec",
+        gmailWebhookSecret: "bad-secret",
+        gmailTo: "you@gmail.com"
+      },
+      sampleAlert,
+      {
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ ok: false, error: "Unauthorized" });
+          }
+        })
+      }
+    );
+    assert.equal(authFailRes.results.gmailWebhook.ok, false);
+    assert.match(authFailRes.results.gmailWebhook.error, /Unauthorized/);
+  });
 });
 
 describe("WebAudio chime, config normalization, manifest & popup UI wiring", () => {
@@ -436,7 +595,15 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.equal(defaults.pushoverPriority, 2);
     assert.equal(defaults.emailEnabled, false);
     assert.equal(defaults.emailFrom, "onboarding@resend.dev");
+    assert.equal(defaults.gmailWebhookEnabled, false);
+    assert.equal(defaults.gmailWebhookUrl, "");
+    assert.equal(defaults.gmailWebhookSecret, "");
+    assert.equal(defaults.gmailTo, "");
     assert.equal(defaults.whatsappEnabled, false);
+    assert.equal(defaults.whatsappBridgeEnabled, false);
+    assert.equal(defaults.whatsappBridgeUrl, "http://127.0.0.1:8787/send");
+    assert.equal(defaults.whatsappBridgeToken, "");
+    assert.equal(defaults.whatsappBridgeRecipients, "");
     assert.equal(defaults.signalEnabled, false);
     assert.equal(defaults.signalPhone, "");
     assert.equal(defaults.signalApiKey, "");
@@ -447,6 +614,14 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       telegramBotToken: "  123:abc  ",
       pushoverPriority: 99,
       emailFrom: "   ",
+      gmailWebhookEnabled: "true",
+      gmailWebhookUrl: "  https://script.google.com/macros/s/abc/exec  ",
+      gmailWebhookSecret: "  sec-123  ",
+      gmailTo: "  a@gmail.com, b@gmail.com  ",
+      whatsappBridgeEnabled: "true",
+      whatsappBridgeUrl: "  http://localhost:8787/send/  ",
+      whatsappBridgeToken: "  tok-456  ",
+      whatsappBridgeRecipients: "  +919876543210  ",
       signalEnabled: "true",
       signalPhone: "  +919876543210  ",
       signalApiKey: "  sig-tok  ",
@@ -456,10 +631,28 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.equal(custom.telegramBotToken, "123:abc");
     assert.equal(custom.pushoverPriority, 2);
     assert.equal(custom.emailFrom, "onboarding@resend.dev");
+    assert.equal(custom.gmailWebhookEnabled, true);
+    assert.equal(custom.gmailWebhookUrl, "https://script.google.com/macros/s/abc/exec");
+    assert.equal(custom.gmailWebhookSecret, "sec-123");
+    assert.equal(custom.gmailTo, "a@gmail.com, b@gmail.com");
+    assert.equal(custom.whatsappBridgeEnabled, true);
+    assert.equal(custom.whatsappBridgeUrl, "http://localhost:8787/send");
+    assert.equal(custom.whatsappBridgeToken, "tok-456");
+    assert.equal(custom.whatsappBridgeRecipients, "+919876543210");
     assert.equal(custom.signalEnabled, true);
     assert.equal(custom.signalPhone, "+919876543210");
     assert.equal(custom.signalApiKey, "sig-tok");
     assert.equal(custom.laptopChimeEnabled, false);
+
+    // Reject insecure non-HTTPS gmailWebhookUrl and non-loopback http:// whatsappBridgeUrl
+    const insecureUrls = theatres.normalizeConfig({
+      gmailWebhookEnabled: true,
+      gmailWebhookUrl: "http://script.google.com/macros/s/abc/exec",
+      whatsappBridgeEnabled: true,
+      whatsappBridgeUrl: "http://192.168.1.50:8787/send"
+    });
+    assert.equal(insecureUrls.gmailWebhookUrl, "");
+    assert.equal(insecureUrls.whatsappBridgeUrl, "");
   });
 
   it("wires manifest permissions, background scripts, collapsible <details>, and masked password inputs", () => {
@@ -471,7 +664,11 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "https://api.pushover.net/*",
       "https://api.callmebot.com/*",
       "https://signal.callmebot.com/*",
-      "https://api.resend.com/*"
+      "https://api.resend.com/*",
+      "https://script.google.com/*",
+      "https://script.googleusercontent.com/*",
+      "http://127.0.0.1/*",
+      "http://localhost/*"
     ]) {
       assert.ok(manifest.permissions.includes(perm), `Missing manifest permission ${perm}`);
     }
@@ -483,7 +680,7 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(html, /<details[^>]*id="backupChannelsDetails"/);
     assert.match(
       html,
-      /Backup Notification Channels \(Telegram, Discord, Pushover, Email, WhatsApp, Signal, Laptop Chime\)/
+      /Backup Notification Channels \(Telegram, Discord, Pushover, Email, Gmail Webhook, WhatsApp, Bridge, Signal, Laptop Chime\)/
     );
     assert.match(html, /lib\/multi_notifier\.js/);
 
@@ -493,7 +690,9 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "pushoverAppToken",
       "pushoverUserKey",
       "resendApiKey",
+      "gmailWebhookSecret",
       "whatsappApiKey",
+      "whatsappBridgeToken",
       "signalApiKey"
     ]) {
       const re = new RegExp(`id="${maskedId}"[^>]*type="password"|type="password"[^>]*id="${maskedId}"`);
@@ -509,8 +708,14 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
       "emailEnabled",
       "emailTo",
       "emailFrom",
+      "gmailWebhookEnabled",
+      "gmailWebhookUrl",
+      "gmailTo",
       "whatsappEnabled",
       "whatsappPhone",
+      "whatsappBridgeEnabled",
+      "whatsappBridgeUrl",
+      "whatsappBridgeRecipients",
       "signalEnabled",
       "signalPhone"
     ]) {
@@ -519,8 +724,11 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     }
     assert.match(js, /cfg\.signalEnabled/);
     assert.match(js, /normalized\.signalEnabled/);
+    assert.match(js, /cfg\.gmailWebhookEnabled/);
+    assert.match(js, /cfg\.whatsappBridgeEnabled/);
     assert.match(html, /id="strictV2Only"/);
     assert.match(html, /phone:apikey/);
     assert.match(js, /isStrictHttpsUrl/);
+    assert.match(js, /isLoopbackBridgeUrl/);
   });
 });

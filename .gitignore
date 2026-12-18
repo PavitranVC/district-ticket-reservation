@@ -24,3 +24,8 @@ android-alarm/.gradle/
 android-alarm/app/build/
 android-alarm/build/
 android-alarm/local.properties
+
+# Local Baileys WhatsApp bridge
+whatsapp-bridge/node_modules/
+whatsapp-bridge/auth_info/
+whatsapp-bridge/bridge_token.txt

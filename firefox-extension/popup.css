@@ -172,7 +172,7 @@ body {
   font-size: 10px;
 }
 
-input, select {
+input, select, textarea {
   width: 100%;
   padding: 6px 8px;
   border-radius: 6px;
@@ -181,9 +181,15 @@ input, select {
   color: var(--text);
   font-size: 12px;
   outline: none;
+  font-family: inherit;
 }
 
-input:focus, select:focus {
+textarea {
+  resize: vertical;
+  min-height: 44px;
+}
+
+input:focus, select:focus, textarea:focus {
   border-color: var(--sun);
 }
 

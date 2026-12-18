@@ -248,7 +248,7 @@
 
         <details id="backupChannelsDetails" class="backup-details">
           <summary class="backup-summary">
-            <span class="backup-summary-title">Backup Notification Channels (Telegram, Discord, Pushover, Email, WhatsApp, Signal, Laptop Chime)</span>
+            <span class="backup-summary-title">Backup Notification Channels (Telegram, Discord, Pushover, Email, Gmail Webhook, WhatsApp, Bridge, Signal, Laptop Chime)</span>
             <span id="backupActiveBadge" class="pill">1 active</span>
           </summary>
 
@@ -337,6 +337,27 @@
 
             <div class="channel-block">
               <label class="toggle-row compact-toggle">
+                <input id="gmailWebhookEnabled" type="checkbox">
+                <span>Gmail Webhook (Apps Script)</span>
+              </label>
+              <div class="grid-2 channel-fields">
+                <label class="field">
+                  <span>Apps Script /exec URL <small>(HTTPS)</small></span>
+                  <input id="gmailWebhookUrl" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/.../exec">
+                </label>
+                <label class="field">
+                  <span>Webhook Secret</span>
+                  <input id="gmailWebhookSecret" type="password" autocomplete="off" placeholder="WEBHOOK_SECRET">
+                </label>
+              </div>
+              <label class="field channel-fields">
+                <span>To Email(s) <small>(comma or newline-separated)</small></span>
+                <textarea id="gmailTo" rows="2" autocomplete="off" placeholder="you@gmail.com, friend@gmail.com"></textarea>
+              </label>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
                 <input id="whatsappEnabled" type="checkbox">
                 <span>WhatsApp (CallMeBot)</span>
               </label>
@@ -350,6 +371,27 @@
                   <input id="whatsappApiKey" type="password" autocomplete="off" placeholder="API key (or phone:apikey above)">
                 </label>
               </div>
+            </div>
+
+            <div class="channel-block">
+              <label class="toggle-row compact-toggle">
+                <input id="whatsappBridgeEnabled" type="checkbox">
+                <span>WhatsApp Bridge (Local Baileys)</span>
+              </label>
+              <div class="grid-2 channel-fields">
+                <label class="field">
+                  <span>Bridge URL <small>(127.0.0.1 / localhost)</small></span>
+                  <input id="whatsappBridgeUrl" type="url" autocomplete="off" placeholder="http://127.0.0.1:8787/send">
+                </label>
+                <label class="field">
+                  <span>Bridge Token <small>(X-Bridge-Token)</small></span>
+                  <input id="whatsappBridgeToken" type="password" autocomplete="off" placeholder="From bridge_token.txt">
+                </label>
+              </div>
+              <label class="field channel-fields">
+                <span>Recipient Phone(s) <small>(comma or newline-separated)</small></span>
+                <textarea id="whatsappBridgeRecipients" rows="2" autocomplete="off" placeholder="+919876543210, +919123456789"></textarea>
+              </label>
             </div>
 
             <div class="channel-block">

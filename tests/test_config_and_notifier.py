@@ -6,13 +6,22 @@ from pathlib import Path
 import pytest
 import httpx
 
-from src.config import BotConfig, NotificationConfig, load_config, sanitize_ntfy_topic, validate_config
+from src.config import (
+    BotConfig,
+    NotificationConfig,
+    is_loopback_bridge_url,
+    load_config,
+    sanitize_ntfy_topic,
+    validate_config,
+)
 from src.notifier import (
     HttpNotificationRequest,
     build_booking_confirmed_payload,
     build_captcha_payload,
     build_discord_request,
     build_discord_requests,
+    build_gmail_webhook_request,
+    build_gmail_webhook_requests,
     build_hold_expired_payload,
     build_pushover_request,
     build_pushover_requests,
@@ -23,6 +32,8 @@ from src.notifier import (
     build_status_payload,
     build_telegram_request,
     build_telegram_requests,
+    build_whatsapp_bridge_request,
+    build_whatsapp_bridge_requests,
     build_whatsapp_request,
     build_whatsapp_requests,
     close_shared_http_client,
@@ -51,7 +62,15 @@ class TestConfigLoading:
         assert cfg.notifications.discord_enabled is False
         assert cfg.notifications.pushover_enabled is False
         assert cfg.notifications.email_enabled is False
+        assert cfg.notifications.gmail_webhook_enabled is False
+        assert cfg.notifications.gmail_webhook_url is None
+        assert cfg.notifications.gmail_webhook_secret is None
+        assert cfg.notifications.gmail_to is None
         assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.whatsapp_bridge_enabled is False
+        assert cfg.notifications.whatsapp_bridge_url == "http://127.0.0.1:8787/send"
+        assert cfg.notifications.whatsapp_bridge_token is None
+        assert cfg.notifications.whatsapp_bridge_recipients is None
         assert cfg.notifications.signal_enabled is False
         assert cfg.notifications.signal_phone is None
         assert cfg.notifications.signal_api_key is None
@@ -71,7 +90,10 @@ class TestConfigLoading:
         assert cfg.notifications.discord_enabled is False
         assert cfg.notifications.pushover_enabled is False
         assert cfg.notifications.email_enabled is False
+        assert cfg.notifications.gmail_webhook_enabled is False
         assert cfg.notifications.whatsapp_enabled is False
+        assert cfg.notifications.whatsapp_bridge_enabled is False
+        assert cfg.notifications.whatsapp_bridge_url == "http://127.0.0.1:8787/send"
         assert cfg.notifications.signal_enabled is False
         assert cfg.notifications.signal_phone is None
         assert cfg.notifications.signal_api_key is None
@@ -141,6 +163,58 @@ class TestConfigLoading:
         validated = validate_config(cfg2)
         assert validated.notifications.signal_phone is None
         assert validated.notifications.signal_api_key is None
+
+    def test_gmail_webhook_and_whatsapp_bridge_env_overrides_and_validation(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        custom = tmp_path / "gmail_bridge_env.json"
+        custom.write_text(
+            json.dumps(
+                {
+                    "mode": "demo",
+                    "target": {"movie_names": ["Dune: Part Three"]},
+                    "notifications": {"ntfy_topic": "gb-topic"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("DISTRICT_GMAIL_WEBHOOK_ENABLED", "true")
+        monkeypatch.setenv("DISTRICT_GMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/AKfycb1/exec")
+        monkeypatch.setenv("DISTRICT_GMAIL_WEBHOOK_SECRET", "gmail-sec")
+        monkeypatch.setenv("DISTRICT_GMAIL_TO", "you@gmail.com, friend@gmail.com")
+        monkeypatch.setenv("DISTRICT_WHATSAPP_BRIDGE_ENABLED", "true")
+        monkeypatch.setenv("DISTRICT_WHATSAPP_BRIDGE_URL", "http://localhost:8787/send/")
+        monkeypatch.setenv("DISTRICT_WHATSAPP_BRIDGE_TOKEN", "bridge-tok-hex")
+        monkeypatch.setenv("DISTRICT_WHATSAPP_BRIDGE_RECIPIENTS", "+919876543210, +919123456789")
+
+        cfg = load_config(custom)
+        assert cfg.notifications.gmail_webhook_enabled is True
+        assert cfg.notifications.gmail_webhook_url == "https://script.google.com/macros/s/AKfycb1/exec"
+        assert cfg.notifications.gmail_webhook_secret == "gmail-sec"
+        assert cfg.notifications.gmail_to == "you@gmail.com, friend@gmail.com"
+        assert cfg.notifications.whatsapp_bridge_enabled is True
+        assert cfg.notifications.whatsapp_bridge_url == "http://localhost:8787/send"
+        assert cfg.notifications.whatsapp_bridge_token == "bridge-tok-hex"
+        assert cfg.notifications.whatsapp_bridge_recipients == "+919876543210, +919123456789"
+
+        # Loopback-only HTTP helper verification
+        assert is_loopback_bridge_url("http://127.0.0.1:8787/send") is True
+        assert is_loopback_bridge_url("http://localhost:8787/send") is True
+        assert is_loopback_bridge_url("http://[::1]:8787/send") is True
+        assert is_loopback_bridge_url("http://192.168.1.50:8787/send") is False
+        assert is_loopback_bridge_url("http://example.com/send") is False
+        assert is_loopback_bridge_url("http://127.0.0.1.evil.com/send") is False
+        assert is_loopback_bridge_url("http://localhost@evil.com/send") is False
+
+        # Reject insecure http:// for gmail_webhook_url and non-loopback http:// for whatsapp_bridge_url
+        monkeypatch.setenv("DISTRICT_GMAIL_WEBHOOK_URL", "http://script.google.com/macros/s/AKfycb1/exec")
+        with pytest.raises(ValueError, match="https://"):
+            load_config(custom)
+
+        monkeypatch.setenv("DISTRICT_GMAIL_WEBHOOK_URL", "https://script.google.com/macros/s/AKfycb1/exec")
+        monkeypatch.setenv("DISTRICT_WHATSAPP_BRIDGE_URL", "http://192.168.1.50:8787/send")
+        with pytest.raises(ValueError, match="127.0.0.1"):
+            load_config(custom)
 
     def test_rejects_unsafe_or_invalid_configs(self) -> None:
         cfg = load_config(mode="prod")
@@ -809,6 +883,145 @@ class TestBackupNotificationChannels:
 
         insecure_http_req = HttpNotificationRequest(channel="discord", method="POST", url="http://discord.com/api/webhooks/1/x")
         assert asyncio.run(send_http_request(insecure_http_req)) is False
+
+        # Loopback http://127.0.0.1 is rejected for remote channels like gmail_webhook and discord
+        loopback_gmail_req = HttpNotificationRequest(
+            channel="gmail_webhook",
+            method="POST",
+            url="http://127.0.0.1:8787/exec",
+            json_body={"secret": "s", "to": "a@gmail.com", "subject": "T", "body": "B"},
+        )
+        assert asyncio.run(send_http_request(loopback_gmail_req)) is False
+
+        # Non-loopback http:// is rejected even for whatsapp_bridge
+        remote_http_bridge_req = HttpNotificationRequest(
+            channel="whatsapp_bridge",
+            method="POST",
+            url="http://192.168.1.50:8787/send",
+            json_body={"recipients": ["+919876543210"], "message": "Hi"},
+        )
+        assert asyncio.run(send_http_request(remote_http_bridge_req)) is False
+
+    def test_gmail_webhook_and_whatsapp_bridge_builders_and_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reset_shared_http_client()
+        captured: list[tuple[str, str, dict[str, str], bytes]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append((request.method, str(request.url), dict(request.headers), request.content))
+            body = json.loads(request.content.decode("utf-8"))
+            if "script.google.com" in str(request.url) and body.get("secret") == "bad-secret":
+                return httpx.Response(200, json={"ok": False, "error": "Unauthorized"})
+            return httpx.Response(200, json={"ok": True})
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+
+        ncfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            gmail_webhook_enabled=True,
+            gmail_webhook_url="https://script.google.com/macros/s/AKfycb123/exec",
+            gmail_webhook_secret="my-secret",
+            gmail_to="you@gmail.com, friend1@gmail.com\nfriend2@gmail.com, you@gmail.com",
+            whatsapp_bridge_enabled=True,
+            whatsapp_bridge_url="http://127.0.0.1:8787/send",
+            whatsapp_bridge_token="hex-token-32",
+            whatsapp_bridge_recipients="+91 98765-43210\n+919876543210, +919123456789",
+        )
+
+        gmail_reqs = build_gmail_webhook_requests(
+            ncfg,
+            title="SEAT LOCKED: Dune (H15)",
+            message="PVR Palazzo",
+            click_url="https://www.district.in/checkout/1",
+        )
+        assert len(gmail_reqs) == 3
+        first_gmail = build_gmail_webhook_request(ncfg, title="SEAT LOCKED", message="H15")
+        assert first_gmail is not None
+        assert first_gmail.channel == "gmail_webhook"
+        assert first_gmail.json_body["secret"] == "my-secret"
+        assert first_gmail.json_body["to"] == "you@gmail.com"
+        assert first_gmail.json_body["subject"] == "SEAT LOCKED"
+        assert "H15" in first_gmail.json_body["body"]
+
+        bridge_reqs = build_whatsapp_bridge_requests(
+            ncfg,
+            title="SEAT LOCKED: Dune (H15)",
+            message="PVR Palazzo",
+            click_url="https://www.district.in/checkout/1",
+        )
+        assert len(bridge_reqs) == 1
+        bridge_req = build_whatsapp_bridge_request(ncfg, title="SEAT LOCKED", message="H15")
+        assert bridge_req is not None
+        assert bridge_req.channel == "whatsapp_bridge"
+        assert bridge_req.headers["X-Bridge-Token"] == "hex-token-32"
+        assert bridge_req.json_body == {
+            "recipients": ["+919876543210", "+919123456789"],
+            "message": "SEAT LOCKED\n\nH15",
+        }
+
+        # Reject insecure http:// gmail webhook and non-loopback http:// bridge in builders
+        assert (
+            build_gmail_webhook_request(
+                NotificationConfig(
+                    gmail_webhook_enabled=True,
+                    gmail_webhook_url="http://script.google.com/macros/s/x/exec",
+                    gmail_webhook_secret="s",
+                    gmail_to="a@gmail.com",
+                ),
+                title="T",
+                message="M",
+            )
+            is None
+        )
+        assert (
+            build_whatsapp_bridge_request(
+                NotificationConfig(
+                    whatsapp_bridge_enabled=True,
+                    whatsapp_bridge_url="http://192.168.1.50:8787/send",
+                    whatsapp_bridge_token="tok",
+                    whatsapp_bridge_recipients="+919876543210",
+                ),
+                title="T",
+                message="M",
+            )
+            is None
+        )
+
+        res = asyncio.run(
+            send_all_notifications(
+                ncfg,
+                title="SEAT LOCKED: Dune (H15)",
+                message="PVR Palazzo",
+                click_url="https://www.district.in/checkout/1",
+            )
+        )
+        assert res == {"gmail_webhook": True, "whatsapp_bridge": True}
+        assert len(captured) == 4
+        gmail_tos = [json.loads(r[3].decode("utf-8"))["to"] for r in captured if "script.google.com" in r[1]]
+        assert gmail_tos == ["you@gmail.com", "friend1@gmail.com", "friend2@gmail.com"]
+        bridge_call = next(r for r in captured if "127.0.0.1:8787" in r[1])
+        assert bridge_call[2]["x-bridge-token"] == "hex-token-32"
+        assert json.loads(bridge_call[3].decode("utf-8"))["recipients"] == ["+919876543210", "+919123456789"]
+
+        # Apps Script returning HTTP 200 {"ok": false} is treated as failed delivery
+        bad_secret_cfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            gmail_webhook_enabled=True,
+            gmail_webhook_url="https://script.google.com/macros/s/AKfycb123/exec",
+            gmail_webhook_secret="bad-secret",
+            gmail_to="you@gmail.com",
+        )
+        bad_res = asyncio.run(send_all_notifications(bad_secret_cfg, title="Ping", message="Body"))
+        assert bad_res == {"gmail_webhook": False}
+        asyncio.run(close_shared_http_client())
 
         with pytest.raises(ValueError, match="https://"):
             build_status_payload(NotificationConfig(ntfy_server="http://ntfy.sh", ntfy_topic="t"), title="T", message="M")
