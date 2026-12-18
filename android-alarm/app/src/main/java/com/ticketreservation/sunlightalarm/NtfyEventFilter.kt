@@ -69,6 +69,7 @@ object NtfyEventFilter {
         requireSignedAlerts: Boolean = true,
         replayCache: NonceReplayCache? = null,
         nowMs: Long = System.currentTimeMillis(),
+        maxClockSkewMs: Long = CryptoAuth.MAX_CLOCK_SKEW_MS,
         onVerifiedNonce: ((String) -> Unit)? = null
     ): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
@@ -128,7 +129,8 @@ object NtfyEventFilter {
                 envelopeJson = rawMessage,
                 secret = cleanPin,
                 replayCache = replayCache,
-                nowMs = nowMs
+                nowMs = nowMs,
+                maxClockSkewMs = maxClockSkewMs
             )
             if (!verification.valid || verification.payload == null) {
                 return null

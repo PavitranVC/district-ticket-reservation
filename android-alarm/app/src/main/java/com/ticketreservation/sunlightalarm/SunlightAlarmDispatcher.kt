@@ -1,0 +1,394 @@
+package com.ticketreservation.sunlightalarm
+
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Process-wide alert verifier, deduplicator, and silent Sunlight Alarm launcher shared across:
+ * - [NtfyListenerService] (live SSE stream)
+ * - [NtfyOneShotPoller] (Doze / CGNAT recovery `?poll=1&since=15m` from WorkManager & AlarmManager)
+ * - [TicketNotificationBridgeService] (FCM-backed Telegram/Pushover/Discord/ntfy NotificationListener)
+ */
+object SunlightAlarmDispatcher {
+
+    private const val TAG = "SunlightAlarmDispatcher"
+    private const val FSI_FALLBACK_DELAY_MS = 450L
+    private const val BRIDGE_DEDUP_WINDOW_MS = 30_000L
+    private const val MAX_BRIDGE_CACHE_SIZE = 64
+
+    private val stateLock = Any()
+    private val seenIds = LinkedHashSet<String>()
+    private val nonceReplayCache = NonceReplayCache()
+    private val seenBridgeEventKeys = LinkedHashMap<String, Long>()
+    private val seenBridgeSignatures = LinkedHashMap<String, Long>()
+    private var seededFromPrefs = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val checkoutUrlRegex = Regex("""https?://[^\s<>"')\]]+""")
+
+    fun ensureNotificationChannels(context: Context) {
+        val appContext = context.applicationContext
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val listenerChannel = NotificationChannel(
+            NtfyListenerService.LISTENER_CHANNEL_ID,
+            "ntfy Background Listener",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Keeps ntfy.sh ticket stream active in background"
+            setSound(null, null)
+            enableVibration(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(listenerChannel)
+
+        val alarmChannel = NotificationChannel(
+            NtfyListenerService.ALARM_CHANNEL_ID,
+            "Silent Sunlight Alarm",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Full-screen silent sunlight yellow/orange visual alarm"
+            setSound(null, null)
+            enableVibration(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setBypassDnd(true)
+        }
+        nm.createNotificationChannel(alarmChannel)
+    }
+
+    private fun ensureSeededLocked(appContext: Context) {
+        if (seededFromPrefs) return
+        val persistedIds = AlarmPreferences.getRecentAlertIds(appContext)
+        seenIds.clear()
+        for (id in persistedIds) {
+            seenIds.add(id)
+        }
+        trimSeenIdsLocked()
+        nonceReplayCache.seed(AlarmPreferences.getSeenNonces(appContext))
+        seededFromPrefs = true
+    }
+
+    private fun trimSeenIdsLocked() {
+        while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
+            val first = seenIds.first()
+            seenIds.remove(first)
+        }
+    }
+
+    fun processNtfyJsonLine(
+        context: Context,
+        jsonLine: String,
+        maxClockSkewMs: Long = CryptoAuth.MAX_CLOCK_SKEW_MS,
+        sourceLabel: String = "ntfy"
+    ): NtfyAlarmPayload? {
+        val appContext = context.applicationContext
+        val payload = synchronized(stateLock) {
+            ensureSeededLocked(appContext)
+            val remotePin = AlarmPreferences.getRemotePin(appContext)
+            val requireSigned = AlarmPreferences.isRequireSignedAlerts(appContext)
+            val parsed = NtfyEventFilter.parseAndFilter(
+                jsonLine = jsonLine,
+                remotePin = remotePin,
+                requireSignedAlerts = requireSigned,
+                replayCache = nonceReplayCache,
+                maxClockSkewMs = maxClockSkewMs,
+                onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(appContext, nonce) }
+            ) ?: return null
+
+            if (parsed.id.isNotBlank()) {
+                if (seenIds.contains(parsed.id)) {
+                    return null
+                }
+                seenIds.add(parsed.id)
+                trimSeenIdsLocked()
+                AlarmPreferences.recordAlertId(appContext, parsed.id)
+            }
+            parsed
+        }
+
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        AlarmPreferences.setLastEvent(appContext, "Last alert ($ts via $sourceLabel): ${payload.title}")
+        triggerSilentSunlightAlarm(appContext, payload)
+        return payload
+    }
+
+    fun processNtfyEnvelopePayload(
+        context: Context,
+        envelopeJson: String,
+        maxClockSkewMs: Long = ListenerWatchdogPolicy.POLL_MAX_CLOCK_SKEW_MS,
+        sourceLabel: String = "ntfy FCM Bridge"
+    ): NtfyAlarmPayload? {
+        val appContext = context.applicationContext
+        val payload = synchronized(stateLock) {
+            ensureSeededLocked(appContext)
+            val authKey = AlarmPreferences.getAuthKey(appContext)
+            if (authKey.isEmpty()) return null
+            val verification = CryptoAuth.verifyEnvelope(
+                envelopeJson = envelopeJson,
+                secret = authKey,
+                replayCache = nonceReplayCache,
+                maxClockSkewMs = maxClockSkewMs
+            )
+            if (!verification.valid || verification.payload == null) return null
+            AlarmPreferences.recordSeenNonce(appContext, verification.nonce)
+
+            val payloadObj = verification.payload
+            if (payloadObj.has("cmd")) return null
+            if (payloadObj.optString("type", "").equals("REMOTE_STATUS", ignoreCase = true)) {
+                return null
+            }
+
+            val title = payloadObj.optString("title", "").trim().ifBlank { "Ticket Alert" }
+            val message = payloadObj.optString("message", "").trim()
+                .ifBlank { payloadObj.optString("body", "").trim() }
+                .ifBlank { title }
+            val clickUrl = payloadObj.optString("click", "").trim()
+                .ifBlank { payloadObj.optString("clickUrl", "").trim() }
+                .ifBlank { checkoutUrlRegex.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?').orEmpty() }
+                .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+
+            NtfyAlarmPayload(
+                id = "",
+                title = title,
+                message = message,
+                priority = 5,
+                tags = listOf("ntfy-fcm"),
+                clickUrl = clickUrl,
+                authenticated = true
+            )
+        }
+
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        AlarmPreferences.setLastEvent(appContext, "Last alert ($ts via $sourceLabel): ${payload.title}")
+        triggerSilentSunlightAlarm(appContext, payload)
+        return payload
+    }
+
+    fun triggerBridgeAlarm(
+        context: Context,
+        match: NotificationBridgeMatch,
+        eventKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val appContext = context.applicationContext
+        synchronized(stateLock) {
+            pruneExpiredLocked(seenBridgeEventKeys, nowMs)
+            pruneExpiredLocked(seenBridgeSignatures, nowMs)
+
+            if (eventKey.isNotBlank() && seenBridgeEventKeys.containsKey(eventKey)) {
+                return false
+            }
+            if (seenBridgeSignatures.containsKey(match.dedupSignature)) {
+                return false
+            }
+
+            val active = SunlightAlarmCoordinator.currentState()
+            if (active != null &&
+                (nowMs - active.startedAtMs) in 0L..BRIDGE_DEDUP_WINDOW_MS &&
+                active.title.contains(match.matchedMarker, ignoreCase = true)
+            ) {
+                return false
+            }
+
+            if (eventKey.isNotBlank()) {
+                seenBridgeEventKeys[eventKey] = nowMs
+                trimBridgeMapLocked(seenBridgeEventKeys)
+            }
+            seenBridgeSignatures[match.dedupSignature] = nowMs
+            trimBridgeMapLocked(seenBridgeSignatures)
+        }
+
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        AlarmPreferences.setLastEvent(appContext, "Last bridge alert ($ts via ${match.sourceLabel}): ${match.title}")
+        AlarmPreferences.setStatus(
+            appContext,
+            AlarmPreferences.getStatus(appContext),
+            "FCM Bridge (${match.sourceLabel}) triggered on '${match.matchedMarker}' at $ts!"
+        )
+        appContext.sendBroadcast(
+            Intent(NtfyListenerService.ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+        )
+
+        triggerSilentSunlightAlarm(
+            appContext,
+            NtfyAlarmPayload(
+                id = "",
+                title = match.title,
+                message = match.message,
+                priority = 5,
+                tags = listOf(match.sourceLabel.lowercase(Locale.US), "fcm-bridge"),
+                clickUrl = match.checkoutUrl,
+                authenticated = false
+            )
+        )
+        return true
+    }
+
+    private fun pruneExpiredLocked(map: LinkedHashMap<String, Long>, nowMs: Long) {
+        val it = map.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMs - entry.value > BRIDGE_DEDUP_WINDOW_MS) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun trimBridgeMapLocked(map: LinkedHashMap<String, Long>) {
+        while (map.size > MAX_BRIDGE_CACHE_SIZE) {
+            val firstKey = map.keys.firstOrNull() ?: break
+            map.remove(firstKey)
+        }
+    }
+
+    fun triggerSilentSunlightAlarm(context: Context, payload: NtfyAlarmPayload) {
+        val appContext = context.applicationContext
+        ensureNotificationChannels(appContext)
+
+        val session = SunlightAlarmCoordinator.beginAlarmSession(
+            context = appContext,
+            title = payload.title,
+            message = payload.message,
+            checkoutUrl = payload.clickUrl,
+            wakeScreen = true
+        )
+
+        val alarmIntent = AlarmActivity.createIntent(
+            context = appContext,
+            title = session.title,
+            message = session.message,
+            checkoutUrl = session.checkoutUrl,
+            alertId = session.alertId
+        )
+
+        val fullScreenPendingIntent = PendingIntent.getActivity(
+            appContext,
+            NtfyListenerService.NOTIFICATION_ID_ALARM,
+            alarmIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        val isLockedOrScreenOff = km.isKeyguardLocked || !pm.isInteractive
+        val canOverlay = SunlightOverlayManager.canShowOverlay(appContext)
+        val canFullScreenIntent = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+            nm.canUseFullScreenIntent()
+
+        val notifBuilder = NotificationCompat.Builder(appContext, NtfyListenerService.ALARM_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_sun_alarm)
+            .setContentTitle(session.title)
+            .setContentText(session.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(session.message))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSilent(true)
+            .setSound(null)
+            .setAutoCancel(true)
+            .setContentIntent(fullScreenPendingIntent)
+
+        if (isLockedOrScreenOff || !canOverlay) {
+            notifBuilder.setFullScreenIntent(fullScreenPendingIntent, true)
+        }
+
+        try {
+            nm.notify(NtfyListenerService.NOTIFICATION_ID_ALARM, notifBuilder.build())
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to post alarm notification", e)
+            publishErrorStatus(appContext, "ALARM ERROR", "Notification failed: ${e.message ?: e.javaClass.simpleName}")
+        }
+
+        if (!isLockedOrScreenOff) {
+            if (canOverlay) {
+                SunlightOverlayManager.show(
+                    context = appContext,
+                    alertId = session.alertId,
+                    title = session.title,
+                    message = session.message,
+                    checkoutUrl = session.checkoutUrl,
+                    startedAtMs = session.startedAtMs,
+                    onFailureFallback = { startAlarmActivitySafe(appContext, alarmIntent) }
+                )
+            } else {
+                startAlarmActivitySafe(appContext, alarmIntent)
+            }
+            return
+        }
+
+        if (!canFullScreenIntent) {
+            Log.w(TAG, "USE_FULL_SCREEN_INTENT denied on API 34+; launching fallback alarm presentation")
+            if (canOverlay) {
+                SunlightOverlayManager.show(
+                    context = appContext,
+                    alertId = session.alertId,
+                    title = session.title,
+                    message = session.message,
+                    checkoutUrl = session.checkoutUrl,
+                    startedAtMs = session.startedAtMs,
+                    onFailureFallback = { startAlarmActivitySafe(appContext, alarmIntent) }
+                )
+            } else {
+                startAlarmActivitySafe(appContext, alarmIntent)
+            }
+            return
+        }
+
+        mainHandler.postDelayed({
+            if (SunlightAlarmCoordinator.isAlertActive(session.alertId) &&
+                !SunlightAlarmCoordinator.isActivityShowing(session.alertId)
+            ) {
+                Log.w(TAG, "FullScreenIntent did not open AlarmActivity within ${FSI_FALLBACK_DELAY_MS}ms; triggering fallback")
+                if (canOverlay) {
+                    SunlightOverlayManager.show(
+                        context = appContext,
+                        alertId = session.alertId,
+                        title = session.title,
+                        message = session.message,
+                        checkoutUrl = session.checkoutUrl,
+                        startedAtMs = session.startedAtMs,
+                        onFailureFallback = { startAlarmActivitySafe(appContext, alarmIntent) }
+                    )
+                } else {
+                    startAlarmActivitySafe(appContext, alarmIntent)
+                }
+            }
+        }, FSI_FALLBACK_DELAY_MS)
+    }
+
+    private fun startAlarmActivitySafe(appContext: Context, alarmIntent: Intent) {
+        try {
+            appContext.startActivity(alarmIntent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start AlarmActivity directly from background", e)
+            publishErrorStatus(
+                appContext,
+                "ALARM ERROR",
+                "Background activity launch blocked (${e.javaClass.simpleName}). Grant Display Over Apps for instant popups."
+            )
+        }
+    }
+
+    private fun publishErrorStatus(appContext: Context, status: String, detail: String) {
+        AlarmPreferences.setStatus(appContext, status, detail)
+        appContext.sendBroadcast(
+            Intent(NtfyListenerService.ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+        )
+    }
+}

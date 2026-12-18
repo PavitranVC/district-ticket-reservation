@@ -12,12 +12,18 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
 
 /**
  * OS-backed [WorkManager] watchdog (`JobScheduler` + [NetworkType.CONNECTED]) that wakes and
  * restarts [NtfyListenerService] the moment Wi-Fi or mobile data connects, after task removal,
  * or every 15 minutes while the listener is enabled.
+ *
+ * Never permanently gives up (`Result.failure()` is never returned for an enabled listener):
+ * if Motorola/Android 15 blocks background FGS starts, it executes a fast one-shot HTTPS poll
+ * (`poll=1&since=15m`) to catch missed alerts immediately and keeps periodic WorkManager +
+ * Doze-capable [ListenerRestartReceiver] armed indefinitely at capped backoff.
  */
 class ListenerWatchdogWorker(
     appContext: Context,
@@ -26,6 +32,7 @@ class ListenerWatchdogWorker(
 
     companion object {
         private const val TAG = "ListenerWatchdogWorker"
+        private const val KEY_IS_IMMEDIATE = "is_immediate_watchdog"
 
         fun connectedConstraints(): Constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -53,11 +60,13 @@ class ListenerWatchdogWorker(
                         TimeUnit.SECONDS
                     )
                     .addTag(ListenerWatchdogPolicy.WORK_TAG)
+                    .addTag(ListenerWatchdogPolicy.PERIODIC_WORK_TAG)
+                    .setInputData(workDataOf(KEY_IS_IMMEDIATE to false))
                     .build()
 
                 WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                     ListenerWatchdogPolicy.PERIODIC_WORK_NAME,
-                    ExistingPeriodicWorkPolicy.KEEP,
+                    ExistingPeriodicWorkPolicy.UPDATE,
                     request
                 )
             } catch (e: Exception) {
@@ -83,6 +92,8 @@ class ListenerWatchdogWorker(
                         TimeUnit.SECONDS
                     )
                     .addTag(ListenerWatchdogPolicy.WORK_TAG)
+                    .addTag(ListenerWatchdogPolicy.IMMEDIATE_WORK_TAG)
+                    .setInputData(workDataOf(KEY_IS_IMMEDIATE to true))
                 if (initialDelayMs > 0L) {
                     builder.setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
                 }
@@ -116,6 +127,9 @@ class ListenerWatchdogWorker(
         val appContext = applicationContext
         val enabled = AlarmPreferences.isListenerEnabled(appContext)
         val running = NtfyListenerService.isRunning()
+        val streamConnected = NtfyListenerService.isStreamConnected()
+        val streamStale = NtfyListenerService.isStreamStaleNow()
+        val keepaliveAgeMs = NtfyListenerService.getLastKeepaliveAgeMs(appContext)
 
         return when (ListenerWatchdogPolicy.evaluateWatchdogWork(enabled, running)) {
             ListenerWatchdogPolicy.WatchdogWorkDecision.CANCEL_AND_SUCCEED -> {
@@ -128,6 +142,16 @@ class ListenerWatchdogWorker(
                 ListenerRestartReceiver.ensureWatchdogAlarm(appContext)
                 NtfyListenerService.acquireHandoffWakeLock(appContext)
                 NtfyListenerService.wakeIfRunning()
+                if (ListenerWatchdogPolicy.shouldRunFallbackPoll(
+                        listenerEnabled = true,
+                        serviceRunning = true,
+                        streamConnected = streamConnected,
+                        streamStale = streamStale,
+                        keepaliveAgeMs = keepaliveAgeMs
+                    )
+                ) {
+                    NtfyOneShotPoller.pollMissedAlerts(appContext)
+                }
                 Result.success()
             }
 
@@ -139,27 +163,53 @@ class ListenerWatchdogWorker(
                     context = appContext,
                     disableOnFailure = false
                 )
+
+                // Always perform a fast one-shot HTTPS poll (`poll=1&since=15m`) when recovering
+                // from a stopped/blocked listener so missed alerts trigger immediately even if FGS is denied.
+                NtfyOneShotPoller.pollMissedAlerts(appContext)
+
                 if (outcome == ListenerWatchdogPolicy.ServiceStartOutcome.STARTED) {
                     return Result.success()
                 }
                 NtfyListenerService.releaseHandoffWakeLock()
 
                 val batteryUnrestricted = NtfyListenerService.isIgnoringBatteryOptimizations(appContext)
-                val failureDecision = ListenerWatchdogPolicy.evaluateStartFailure(
+                val isImmediateWork = inputData.getBoolean(KEY_IS_IMMEDIATE, false) ||
+                    tags.contains(ListenerWatchdogPolicy.IMMEDIATE_WORK_TAG)
+                val decision = ListenerWatchdogPolicy.evaluateStartFailure(
                     outcome = outcome,
-                    runAttemptCount = runAttemptCount
+                    runAttemptCount = runAttemptCount,
+                    listenerEnabled = AlarmPreferences.isListenerEnabled(appContext),
+                    isPeriodicWork = !isImmediateWork
                 )
-                val willRetry = failureDecision == ListenerWatchdogPolicy.StartFailureDecision.RETRY
                 Log.w(
                     TAG,
                     ListenerWatchdogPolicy.formatWatchdogFailureLog(
                         outcome = outcome,
                         batteryUnrestricted = batteryUnrestricted,
                         runAttemptCount = runAttemptCount,
-                        willRetry = willRetry
+                        decision = decision
                     )
                 )
-                if (willRetry) Result.retry() else Result.failure()
+
+                when (decision) {
+                    ListenerWatchdogPolicy.StartFailureDecision.CANCEL_DISABLED -> {
+                        cancel(appContext)
+                        Result.success()
+                    }
+                    ListenerWatchdogPolicy.StartFailureDecision.RETRY_BACKOFF -> {
+                        ensureScheduled(appContext)
+                        Result.retry()
+                    }
+                    ListenerWatchdogPolicy.StartFailureDecision.REARM_CAPPED_WATCHDOG -> {
+                        ensureScheduled(appContext)
+                        ListenerRestartReceiver.scheduleWatchdogAlarm(
+                            appContext,
+                            ListenerWatchdogPolicy.MAX_BACKOFF_DELAY_MS
+                        )
+                        Result.success()
+                    }
+                }
             }
         }
     }

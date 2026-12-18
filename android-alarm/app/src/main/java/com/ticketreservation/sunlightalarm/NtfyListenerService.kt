@@ -1,9 +1,7 @@
 package com.ticketreservation.sunlightalarm
 
 import android.app.ForegroundServiceStartNotAllowedException
-import android.app.KeyguardManager
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -14,9 +12,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -27,9 +23,6 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -43,9 +36,8 @@ class NtfyListenerService : Service() {
 
     companion object {
         private const val TAG = "NtfyListenerService"
-        private const val FSI_FALLBACK_DELAY_MS = 450L
         private const val CONNECT_TIMEOUT_MS = 15_000
-        private const val READ_TIMEOUT_MS = 90_000
+        const val READ_TIMEOUT_MS = ListenerWatchdogPolicy.SSE_READ_TIMEOUT_MS
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 60_000L
         private const val OFFLINE_WAIT_MS = 60_000L
@@ -251,11 +243,8 @@ class NtfyListenerService : Service() {
 
     private val running = AtomicBoolean(false)
     private val streamGeneration = AtomicLong(0L)
-    private val seenIds = LinkedHashSet<String>()
-    private val nonceReplayCache = NonceReplayCache()
     private val cursorTracker = SseCursorTracker()
     private val reconnectLock = Object()
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioWakeLock = TimedWakeLock("SunlightAlarm:SseConnect")
     private val eventWakeLock = TimedWakeLock("SunlightAlarm:SseEvent")
     private val closeExecutor: ExecutorService = ThreadPoolExecutor(
@@ -302,19 +291,7 @@ class NtfyListenerService : Service() {
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
-        createNotificationChannels()
-        val persistedIds = AlarmPreferences.getRecentAlertIds(this)
-        synchronized(seenIds) {
-            seenIds.clear()
-            for (id in persistedIds) {
-                seenIds.add(id)
-            }
-            while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
-                val first = seenIds.first()
-                seenIds.remove(first)
-            }
-        }
-        nonceReplayCache.seed(AlarmPreferences.getSeenNonces(this))
+        SunlightAlarmDispatcher.ensureNotificationChannels(this)
         registerDefaultNetworkCallback()
         try {
             heartbeatExecutor.scheduleWithFixedDelay(
@@ -377,6 +354,10 @@ class NtfyListenerService : Service() {
                     initialDelayMs = ListenerWatchdogPolicy.FGS_BLOCKED_RETRY_DELAY_MS
                 )
                 ListenerRestartReceiver.ensureWatchdogAlarm(this)
+                ListenerRestartReceiver.scheduleBackupRestart(
+                    this,
+                    ListenerWatchdogPolicy.FGS_BLOCKED_RETRY_DELAY_MS
+                )
             }
             stopSelf()
             return START_NOT_STICKY
@@ -727,6 +708,7 @@ class NtfyListenerService : Service() {
 
     private fun runSseLoop(gen: Long) {
         var backoffMs = INITIAL_BACKOFF_MS
+        var startupRecoveryPollDone = false
 
         while (isCurrentWorker(gen)) {
             val topic = AlarmPreferences.getTopic(this)
@@ -758,6 +740,14 @@ class NtfyListenerService : Service() {
                 connectAttemptStartedElapsedMs.set(SystemClock.elapsedRealtime())
                 ioWakeLock.acquire(this)
                 handoffWakeLock.release()
+
+                if (!startupRecoveryPollDone) {
+                    startupRecoveryPollDone = true
+                    val keepaliveAge = getLastKeepaliveAgeMs(this)
+                    if (keepaliveAge == null || keepaliveAge >= 25_000L) {
+                        NtfyOneShotPoller.pollMissedAlerts(this, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
+                    }
+                }
 
                 publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
                 val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
@@ -911,189 +901,15 @@ class NtfyListenerService : Service() {
         eventWakeLock.acquire(this)
         try {
             if (!isCurrentWorker(gen)) return
-            val remotePin = AlarmPreferences.getRemotePin(this)
-            val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
-            val payload = NtfyEventFilter.parseAndFilter(
+            val payload = SunlightAlarmDispatcher.processNtfyJsonLine(
+                context = this,
                 jsonLine = frame.data,
-                remotePin = remotePin,
-                requireSignedAlerts = requireSigned,
-                replayCache = nonceReplayCache,
-                onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(this, nonce) }
+                sourceLabel = "SSE"
             ) ?: return
-            if (payload.id.isNotBlank()) {
-                synchronized(seenIds) {
-                    if (seenIds.contains(payload.id)) return
-                    seenIds.add(payload.id)
-                    while (seenIds.size > AlertIdHistory.MAX_MEMORY_IDS) {
-                        val first = seenIds.first()
-                        seenIds.remove(first)
-                    }
-                }
-                AlarmPreferences.recordAlertId(this, payload.id)
-            }
-
-            val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-            AlarmPreferences.setLastEvent(this, "Last alert ($ts): ${payload.title}")
-            publishStatusIfCurrent(gen, "LISTENING", "Alert received at $ts — launching sunlight alarm!")
-            triggerSilentSunlightAlarm(payload)
+            publishStatusIfCurrent(gen, "LISTENING", "Alert received (${payload.title}) — launching sunlight alarm!")
         } finally {
             eventWakeLock.release()
         }
-    }
-
-    private fun triggerSilentSunlightAlarm(payload: NtfyAlarmPayload) {
-        val session = SunlightAlarmCoordinator.beginAlarmSession(
-            context = this,
-            title = payload.title,
-            message = payload.message,
-            checkoutUrl = payload.clickUrl,
-            wakeScreen = true
-        )
-
-        val alarmIntent = AlarmActivity.createIntent(
-            context = this,
-            title = session.title,
-            message = session.message,
-            checkoutUrl = session.checkoutUrl,
-            alertId = session.alertId
-        )
-
-        val fullScreenPendingIntent = PendingIntent.getActivity(
-            this,
-            2002,
-            alarmIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val isLockedOrScreenOff = km.isKeyguardLocked || !pm.isInteractive
-        val canOverlay = SunlightOverlayManager.canShowOverlay(this)
-        val canFullScreenIntent = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE || nm.canUseFullScreenIntent()
-
-        val notifBuilder = NotificationCompat.Builder(this, ALARM_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_sun_alarm)
-            .setContentTitle(session.title)
-            .setContentText(session.message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(session.message))
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setSilent(true)
-            .setSound(null)
-            .setAutoCancel(true)
-            .setContentIntent(fullScreenPendingIntent)
-
-        if (isLockedOrScreenOff || !canOverlay) {
-            notifBuilder.setFullScreenIntent(fullScreenPendingIntent, true)
-        }
-
-        try {
-            nm.notify(NOTIFICATION_ID_ALARM, notifBuilder.build())
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to post alarm notification", e)
-            publishStatus("ALARM ERROR", "Notification failed: ${e.message ?: e.javaClass.simpleName}")
-        }
-
-        if (!isLockedOrScreenOff) {
-            if (canOverlay) {
-                SunlightOverlayManager.show(
-                    context = this,
-                    alertId = session.alertId,
-                    title = session.title,
-                    message = session.message,
-                    checkoutUrl = session.checkoutUrl,
-                    startedAtMs = session.startedAtMs,
-                    onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
-                )
-            } else {
-                startAlarmActivitySafe(alarmIntent)
-            }
-            return
-        }
-
-        if (!canFullScreenIntent) {
-            Log.w(TAG, "USE_FULL_SCREEN_INTENT denied on API 34+; launching fallback alarm presentation")
-            if (canOverlay) {
-                SunlightOverlayManager.show(
-                    context = this,
-                    alertId = session.alertId,
-                    title = session.title,
-                    message = session.message,
-                    checkoutUrl = session.checkoutUrl,
-                    startedAtMs = session.startedAtMs,
-                    onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
-                )
-            } else {
-                startAlarmActivitySafe(alarmIntent)
-            }
-            return
-        }
-
-        mainHandler.postDelayed({
-            if (SunlightAlarmCoordinator.isAlertActive(session.alertId) &&
-                !SunlightAlarmCoordinator.isActivityShowing(session.alertId)
-            ) {
-                Log.w(TAG, "FullScreenIntent did not open AlarmActivity within ${FSI_FALLBACK_DELAY_MS}ms; triggering fallback")
-                if (canOverlay) {
-                    SunlightOverlayManager.show(
-                        context = this,
-                        alertId = session.alertId,
-                        title = session.title,
-                        message = session.message,
-                        checkoutUrl = session.checkoutUrl,
-                        startedAtMs = session.startedAtMs,
-                        onFailureFallback = { startAlarmActivitySafe(alarmIntent) }
-                    )
-                } else {
-                    startAlarmActivitySafe(alarmIntent)
-                }
-            }
-        }, FSI_FALLBACK_DELAY_MS)
-    }
-
-    private fun startAlarmActivitySafe(alarmIntent: Intent) {
-        try {
-            startActivity(alarmIntent)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start AlarmActivity directly from background service", e)
-            publishStatus(
-                "ALARM ERROR",
-                "Background activity launch blocked (${e.javaClass.simpleName}). Grant Display Over Apps for instant popups."
-            )
-        }
-    }
-
-    private fun createNotificationChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-
-        val listenerChannel = NotificationChannel(
-            LISTENER_CHANNEL_ID,
-            "ntfy Background Listener",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "Keeps ntfy.sh ticket stream active in background"
-            setSound(null, null)
-            enableVibration(false)
-            setShowBadge(false)
-        }
-        nm.createNotificationChannel(listenerChannel)
-
-        val alarmChannel = NotificationChannel(
-            ALARM_CHANNEL_ID,
-            "Silent Sunlight Alarm",
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = "Full-screen silent sunlight yellow/orange visual alarm"
-            setSound(null, null)
-            enableVibration(false)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            setBypassDnd(true)
-        }
-        nm.createNotificationChannel(alarmChannel)
     }
 
     private fun buildListenerNotification(text: String): Notification {

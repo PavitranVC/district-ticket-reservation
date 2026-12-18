@@ -2,7 +2,7 @@ package com.ticketreservation.sunlightalarm
 
 /**
  * Pure-Kotlin scheduling, state-transition, and retry decision helpers for
- * [ListenerWatchdogWorker] and [NtfyListenerService] network recovery.
+ * [ListenerWatchdogWorker], [ListenerRestartReceiver], and [NtfyListenerService] network recovery.
  *
  * Kept free of Android framework types so every edge case runs directly in JVM unit tests.
  */
@@ -10,14 +10,20 @@ object ListenerWatchdogPolicy {
     const val PERIODIC_WORK_NAME = "ntfy_listener_watchdog_periodic"
     const val IMMEDIATE_WORK_NAME = "ntfy_listener_watchdog_immediate"
     const val WORK_TAG = "ntfy_listener_watchdog"
+    const val PERIODIC_WORK_TAG = "ntfy_listener_watchdog_periodic_tag"
+    const val IMMEDIATE_WORK_TAG = "ntfy_listener_watchdog_immediate_tag"
 
     const val PERIODIC_INTERVAL_MINUTES = 15L
     const val WATCHDOG_ALARM_INTERVAL_MS = PERIODIC_INTERVAL_MINUTES * 60_000L
     const val BACKOFF_DELAY_SECONDS = 30L
-    const val MAX_RETRY_ATTEMPTS = 8
+    const val MAX_FAST_RETRY_ATTEMPTS = 5
+    const val MAX_BACKOFF_DELAY_MS = WATCHDOG_ALARM_INTERVAL_MS
+    const val SSE_READ_TIMEOUT_MS = 55_000
+    const val POLL_LOOKBACK_WINDOW = "15m"
+    const val POLL_MAX_CLOCK_SKEW_MS = 16 * 60_000L
     const val TASK_REMOVED_ALARM_DELAY_MS = 2_000L
     const val FGS_BLOCKED_RETRY_DELAY_MS = 60_000L
-    const val STALE_STREAM_TIMEOUT_MS = 120_000L
+    const val STALE_STREAM_TIMEOUT_MS = 65_000L
     const val STALE_CONNECT_TIMEOUT_MS = 45_000L
     const val FORCE_DISCONNECT_ESCALATION_MS = 20_000L
     const val IN_PROCESS_HEARTBEAT_INTERVAL_MS = 60_000L
@@ -48,8 +54,9 @@ object ListenerWatchdogPolicy {
     }
 
     enum class StartFailureDecision {
-        RETRY,
-        STOP_RETRIES_KEEP_PERIODIC
+        RETRY_BACKOFF,
+        REARM_CAPPED_WATCHDOG,
+        CANCEL_DISABLED
     }
 
     fun resolvePeriodicScheduleAction(listenerEnabled: Boolean): ScheduleAction =
@@ -76,44 +83,79 @@ object ListenerWatchdogPolicy {
         else -> WatchdogWorkDecision.START_SERVICE
     }
 
+    fun computeCappedBackoffMs(runAttemptCount: Int): Long {
+        val safeAttempt = runAttemptCount.coerceIn(0, 10)
+        val baseMs = BACKOFF_DELAY_SECONDS * 1_000L
+        return (baseMs shl safeAttempt).coerceAtMost(MAX_BACKOFF_DELAY_MS)
+    }
+
     fun evaluateStartFailure(
         outcome: ServiceStartOutcome,
         runAttemptCount: Int,
-        maxRetryAttempts: Int = MAX_RETRY_ATTEMPTS
+        listenerEnabled: Boolean = true,
+        isPeriodicWork: Boolean = false
     ): StartFailureDecision {
-        if (outcome == ServiceStartOutcome.STARTED) {
-            return StartFailureDecision.STOP_RETRIES_KEEP_PERIODIC
+        if (!listenerEnabled) {
+            return StartFailureDecision.CANCEL_DISABLED
         }
-        return if (runAttemptCount < maxRetryAttempts) {
-            StartFailureDecision.RETRY
+        if (outcome == ServiceStartOutcome.STARTED || isPeriodicWork) {
+            return StartFailureDecision.REARM_CAPPED_WATCHDOG
+        }
+        return if (runAttemptCount < MAX_FAST_RETRY_ATTEMPTS) {
+            StartFailureDecision.RETRY_BACKOFF
         } else {
-            StartFailureDecision.STOP_RETRIES_KEEP_PERIODIC
+            StartFailureDecision.REARM_CAPPED_WATCHDOG
         }
+    }
+
+    fun isWatchdogKeptAlive(decision: StartFailureDecision): Boolean =
+        decision == StartFailureDecision.RETRY_BACKOFF || decision == StartFailureDecision.REARM_CAPPED_WATCHDOG
+
+    fun shouldRunFallbackPoll(
+        listenerEnabled: Boolean,
+        serviceRunning: Boolean,
+        streamConnected: Boolean,
+        streamStale: Boolean,
+        keepaliveAgeMs: Long?,
+        stalePollThresholdMs: Long = SSE_READ_TIMEOUT_MS.toLong()
+    ): Boolean {
+        if (!listenerEnabled) return false
+        if (!serviceRunning) return true
+        if (!streamConnected || streamStale) return true
+        if (keepaliveAgeMs != null && keepaliveAgeMs >= stalePollThresholdMs) return true
+        return false
     }
 
     fun formatBlockedStatusDetail(
         batteryUnrestricted: Boolean,
         errorName: String
     ): String = if (!batteryUnrestricted) {
-        "Background auto-start blocked ($errorName) because Battery is not Unrestricted. Tap 'Set Battery Unrestricted' or open app to resume."
+        "Background FGS blocked ($errorName) because Battery is not Unrestricted — 15m poll=1 fallback active. Set Battery Unrestricted or enable FCM Bridge."
     } else {
-        "Background auto-start blocked by OS ($errorName). Watchdog will retry automatically."
+        "Background FGS deferred by OS ($errorName) — 15m poll=1 fallback & watchdog remain active."
     }
 
     fun formatWatchdogFailureLog(
         outcome: ServiceStartOutcome,
         batteryUnrestricted: Boolean,
         runAttemptCount: Int,
-        willRetry: Boolean
+        decision: StartFailureDecision
     ): String = buildString {
         append("Watchdog failed to start NtfyListenerService (outcome=")
         append(outcome)
         append(", batteryUnrestricted=").append(batteryUnrestricted)
         append(", attempt=").append(runAttemptCount)
+        append(", cappedBackoffSec=").append(computeCappedBackoffMs(runAttemptCount) / 1000L)
         if (outcome == ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED && !batteryUnrestricted) {
             append(", hint='Battery Optimization is NOT Unrestricted; OS blocks background FGS starts'")
         }
-        append(", nextAction=").append(if (willRetry) "retry" else "wait_for_periodic_or_app_open")
+        append(", nextAction=").append(
+            when (decision) {
+                StartFailureDecision.RETRY_BACKOFF -> "retry_backoff"
+                StartFailureDecision.REARM_CAPPED_WATCHDOG -> "rearm_capped_watchdog_15m_with_poll"
+                StartFailureDecision.CANCEL_DISABLED -> "cancel_disabled"
+            }
+        )
         append(')')
     }
 

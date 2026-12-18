@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fixFullScreenBtn: Button
     private lateinit var fixBatteryBtn: Button
     private lateinit var appInfoSettingsBtn: Button
+    private lateinit var notificationBridgeStatusText: TextView
+    private lateinit var notificationBridgeBtn: Button
     private lateinit var remoteTopicHint: TextView
     private lateinit var pairedKeyStatusText: TextView
     private lateinit var scanQrBtn: Button
@@ -137,6 +139,8 @@ class MainActivity : AppCompatActivity() {
         fixFullScreenBtn = findViewById(R.id.fixFullScreenBtn)
         fixBatteryBtn = findViewById(R.id.fixBatteryBtn)
         appInfoSettingsBtn = findViewById(R.id.appInfoSettingsBtn)
+        notificationBridgeStatusText = findViewById(R.id.notificationBridgeStatusText)
+        notificationBridgeBtn = findViewById(R.id.notificationBridgeBtn)
         remoteTopicHint = findViewById(R.id.remoteTopicHint)
         pairedKeyStatusText = findViewById(R.id.pairedKeyStatusText)
         scanQrBtn = findViewById(R.id.scanQrBtn)
@@ -256,6 +260,13 @@ class MainActivity : AppCompatActivity() {
             openAppInfoSettings()
         }
 
+        notificationBridgeBtn.setOnClickListener {
+            launchSettingsOrActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                "Unable to open Notification Listener settings"
+            )
+        }
+
         refreshUi()
     }
 
@@ -278,6 +289,7 @@ class MainActivity : AppCompatActivity() {
             statusReceiverRegistered = true
         }
         ensureEnabledListenerRunning()
+        TicketNotificationBridgeService.requestRebindIfGranted(this)
         refreshUi()
         healthHandler.removeCallbacks(healthTickerRunnable)
         healthHandler.post(healthTickerRunnable)
@@ -690,6 +702,32 @@ class MainActivity : AppCompatActivity() {
                 if (!notifOk || !batteryOk || bgRestricted || !autoRevokeExempt) "#FBBF24" else "#CBD5E1"
             )
         )
+
+        val bridgeGranted = TicketNotificationBridgeService.isNotificationAccessGranted(this)
+        val bridgeConnected = TicketNotificationBridgeService.isListenerConnected()
+        when {
+            bridgeGranted && bridgeConnected -> {
+                notificationBridgeStatusText.text =
+                    "Notification Bridge: ACTIVE (FCM-backed: Telegram, Pushover, Discord, ntfy)"
+                notificationBridgeStatusText.setTextColor(Color.parseColor("#34D399"))
+                notificationBridgeBtn.text = "Telegram/Pushover Bridge OK"
+                notificationBridgeBtn.setTextColor(Color.parseColor("#34D399"))
+            }
+            bridgeGranted -> {
+                notificationBridgeStatusText.text =
+                    "Notification Bridge: ENABLED (binding to Android system...)"
+                notificationBridgeStatusText.setTextColor(Color.parseColor("#FFD54F"))
+                notificationBridgeBtn.text = "Telegram/Pushover Bridge Settings"
+                notificationBridgeBtn.setTextColor(Color.parseColor("#FFD54F"))
+            }
+            else -> {
+                notificationBridgeStatusText.text =
+                    "Notification Bridge: OFF — Tap below for 100% FCM-backed Telegram/Pushover alerts even if Moto kills sockets. (If grayed out on Android 15: App Info -> 3-dots -> Allow restricted settings.)"
+                notificationBridgeStatusText.setTextColor(Color.parseColor("#FBBF24"))
+                notificationBridgeBtn.text = "Enable Telegram/Pushover Bridge"
+                notificationBridgeBtn.setTextColor(Color.parseColor("#FFD54F"))
+            }
+        }
     }
 
     private fun updateHealthDiagnostics() {

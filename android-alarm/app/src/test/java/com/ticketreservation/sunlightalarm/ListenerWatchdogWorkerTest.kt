@@ -16,11 +16,13 @@ class ListenerWatchdogWorkerTest {
         assertEquals(30L, ListenerWatchdogPolicy.BACKOFF_DELAY_SECONDS)
         assertEquals(2_000L, ListenerWatchdogPolicy.TASK_REMOVED_ALARM_DELAY_MS)
         assertEquals(60_000L, ListenerWatchdogPolicy.FGS_BLOCKED_RETRY_DELAY_MS)
-        assertEquals(120_000L, ListenerWatchdogPolicy.STALE_STREAM_TIMEOUT_MS)
+        assertEquals(65_000L, ListenerWatchdogPolicy.STALE_STREAM_TIMEOUT_MS)
+        assertEquals(55_000, ListenerWatchdogPolicy.SSE_READ_TIMEOUT_MS)
         assertEquals(45_000L, ListenerWatchdogPolicy.STALE_CONNECT_TIMEOUT_MS)
         assertEquals(60_000L, ListenerWatchdogPolicy.IN_PROCESS_HEARTBEAT_INTERVAL_MS)
         assertEquals(10_000L, ListenerWatchdogPolicy.WAKE_LOCK_HANDOFF_TIMEOUT_MS)
-        assertTrue(ListenerWatchdogPolicy.MAX_RETRY_ATTEMPTS >= 1)
+        assertEquals(5, ListenerWatchdogPolicy.MAX_FAST_RETRY_ATTEMPTS)
+        assertEquals(900_000L, ListenerWatchdogPolicy.MAX_BACKOFF_DELAY_MS)
     }
 
     @Test
@@ -109,36 +111,40 @@ class ListenerWatchdogWorkerTest {
     }
 
     @Test
-    fun evaluateStartFailure_retriesUntilMaxAttemptsThenDefersToPeriodicWatchdog() {
-        for (attempt in 0 until ListenerWatchdogPolicy.MAX_RETRY_ATTEMPTS) {
-            assertEquals(
-                ListenerWatchdogPolicy.StartFailureDecision.RETRY,
-                ListenerWatchdogPolicy.evaluateStartFailure(
-                    outcome = ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED,
-                    runAttemptCount = attempt
-                )
+    fun evaluateStartFailure_usesCappedBackoffAndNeverAbandonsEnabledListener() {
+        for (attempt in 0 until ListenerWatchdogPolicy.MAX_FAST_RETRY_ATTEMPTS) {
+            val fgsDecision = ListenerWatchdogPolicy.evaluateStartFailure(
+                outcome = ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED,
+                runAttemptCount = attempt
             )
-            assertEquals(
-                ListenerWatchdogPolicy.StartFailureDecision.RETRY,
-                ListenerWatchdogPolicy.evaluateStartFailure(
-                    outcome = ListenerWatchdogPolicy.ServiceStartOutcome.FAILED,
-                    runAttemptCount = attempt
-                )
+            assertEquals(ListenerWatchdogPolicy.StartFailureDecision.RETRY_BACKOFF, fgsDecision)
+            assertTrue(ListenerWatchdogPolicy.isWatchdogKeptAlive(fgsDecision))
+
+            val failDecision = ListenerWatchdogPolicy.evaluateStartFailure(
+                outcome = ListenerWatchdogPolicy.ServiceStartOutcome.FAILED,
+                runAttemptCount = attempt
             )
+            assertEquals(ListenerWatchdogPolicy.StartFailureDecision.RETRY_BACKOFF, failDecision)
+            assertTrue(ListenerWatchdogPolicy.isWatchdogKeptAlive(failDecision))
+        }
+
+        // Attempts >= 8 (and beyond) re-arm capped periodic + AlarmManager watchdog, never failing permanently
+        for (attempt in listOf(ListenerWatchdogPolicy.MAX_FAST_RETRY_ATTEMPTS, 8, 25, 288)) {
+            val cappedDecision = ListenerWatchdogPolicy.evaluateStartFailure(
+                outcome = ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED,
+                runAttemptCount = attempt
+            )
+            assertEquals(ListenerWatchdogPolicy.StartFailureDecision.REARM_CAPPED_WATCHDOG, cappedDecision)
+            assertTrue(ListenerWatchdogPolicy.isWatchdogKeptAlive(cappedDecision))
+            assertEquals(900_000L, ListenerWatchdogPolicy.computeCappedBackoffMs(attempt))
         }
 
         assertEquals(
-            ListenerWatchdogPolicy.StartFailureDecision.STOP_RETRIES_KEEP_PERIODIC,
+            ListenerWatchdogPolicy.StartFailureDecision.CANCEL_DISABLED,
             ListenerWatchdogPolicy.evaluateStartFailure(
                 outcome = ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED,
-                runAttemptCount = ListenerWatchdogPolicy.MAX_RETRY_ATTEMPTS
-            )
-        )
-        assertEquals(
-            ListenerWatchdogPolicy.StartFailureDecision.STOP_RETRIES_KEEP_PERIODIC,
-            ListenerWatchdogPolicy.evaluateStartFailure(
-                outcome = ListenerWatchdogPolicy.ServiceStartOutcome.STARTED,
-                runAttemptCount = 0
+                runAttemptCount = 0,
+                listenerEnabled = false
             )
         )
     }
@@ -156,17 +162,17 @@ class ListenerWatchdogWorkerTest {
             batteryUnrestricted = true,
             errorName = "ForegroundServiceStartNotAllowedException"
         )
-        assertTrue(unrestrictedStatus.contains("Watchdog will retry automatically"))
+        assertTrue(unrestrictedStatus.contains("poll=1 fallback"))
 
         val failureLog = ListenerWatchdogPolicy.formatWatchdogFailureLog(
             outcome = ListenerWatchdogPolicy.ServiceStartOutcome.BLOCKED_FGS_NOT_ALLOWED,
             batteryUnrestricted = false,
             runAttemptCount = 1,
-            willRetry = true
+            decision = ListenerWatchdogPolicy.StartFailureDecision.RETRY_BACKOFF
         )
         assertTrue(failureLog.contains("batteryUnrestricted=false"))
         assertTrue(failureLog.contains("Battery Optimization is NOT Unrestricted"))
-        assertTrue(failureLog.contains("nextAction=retry"))
+        assertTrue(failureLog.contains("nextAction=retry_backoff"))
     }
 
     @Test
@@ -273,7 +279,7 @@ class ListenerWatchdogWorkerTest {
                 hasUsableNetwork = true,
                 hasActiveReader = true,
                 lastStreamActivityElapsedMs = t0,
-                nowElapsedMs = t0 + 119_999L
+                nowElapsedMs = t0 + 64_999L
             )
         )
         assertTrue(
@@ -281,7 +287,7 @@ class ListenerWatchdogWorkerTest {
                 hasUsableNetwork = true,
                 hasActiveReader = true,
                 lastStreamActivityElapsedMs = t0,
-                nowElapsedMs = t0 + 120_000L
+                nowElapsedMs = t0 + 65_000L
             )
         )
     }
