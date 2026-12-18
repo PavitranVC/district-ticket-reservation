@@ -6,15 +6,17 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from email.message import EmailMessage
+import importlib.util
 import logging
 import re
 import smtplib
 import sys
+import threading
 from typing import Any
 from urllib.parse import quote
 import httpx
 
-from src.config import NotificationConfig, sanitize_ntfy_topic
+from src.config import NotificationConfig, is_strict_https_url, sanitize_ntfy_topic
 from src.crypto_auth import sign_envelope
 
 
@@ -24,6 +26,76 @@ _DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api\/web
 _CALLMEBOT_PHONE_CLEAN_RE = re.compile(r"[\s()-]+")
 _CALLMEBOT_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
 _CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_MULTI_SPLIT_RE = re.compile(r"[,\r\n]+")
+
+_HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
+_DEFAULT_HTTP_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
+_HTTP_POOL_LOCK = threading.Lock()
+_SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+_SHARED_HTTP_LOOP: asyncio.AbstractEventLoop | None = None
+_SHARED_HTTP_FACTORY: Any = None
+_SHARED_HTTP_TIMEOUT: float | None = None
+
+
+def get_shared_http_client(timeout_seconds: float = 10.0) -> httpx.AsyncClient:
+    """Return a pooled ``httpx.AsyncClient`` bound to the current event loop and ``httpx.AsyncClient`` factory."""
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+
+    loop = asyncio.get_running_loop()
+    factory = httpx.AsyncClient
+    eff_timeout = float(timeout_seconds)
+
+    with _HTTP_POOL_LOCK:
+        if (
+            _SHARED_HTTP_CLIENT is not None
+            and not _SHARED_HTTP_CLIENT.is_closed
+            and _SHARED_HTTP_LOOP is loop
+            and not loop.is_closed()
+            and _SHARED_HTTP_FACTORY is factory
+            and _SHARED_HTTP_TIMEOUT == eff_timeout
+        ):
+            return _SHARED_HTTP_CLIENT
+
+        kwargs: dict[str, Any] = {
+            "timeout": eff_timeout,
+            "limits": _DEFAULT_HTTP_LIMITS,
+        }
+        if _HTTP2_AVAILABLE:
+            kwargs["http2"] = True
+
+        client = factory(**kwargs)
+        _SHARED_HTTP_CLIENT = client
+        _SHARED_HTTP_LOOP = loop
+        _SHARED_HTTP_FACTORY = factory
+        _SHARED_HTTP_TIMEOUT = eff_timeout
+        return client
+
+
+async def close_shared_http_client() -> None:
+    """Close and clear the shared ``httpx.AsyncClient`` pool if open."""
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+    with _HTTP_POOL_LOCK:
+        client = _SHARED_HTTP_CLIENT
+        loop = _SHARED_HTTP_LOOP
+        _SHARED_HTTP_CLIENT = None
+        _SHARED_HTTP_LOOP = None
+        _SHARED_HTTP_FACTORY = None
+        _SHARED_HTTP_TIMEOUT = None
+    if client is not None and not client.is_closed and (loop is None or not loop.is_closed()):
+        try:
+            await client.aclose()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Ignoring shared AsyncClient close error: %s", exc)
+
+
+def reset_shared_http_client() -> None:
+    """Drop cached shared ``httpx.AsyncClient`` metadata synchronously (primarily for unit tests)."""
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+    with _HTTP_POOL_LOCK:
+        _SHARED_HTTP_CLIENT = None
+        _SHARED_HTTP_LOOP = None
+        _SHARED_HTTP_FACTORY = None
+        _SHARED_HTTP_TIMEOUT = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +134,8 @@ def _build_topic_url(cfg: NotificationConfig) -> str:
     if not topic:
         raise ValueError("notifications.ntfy_topic cannot be empty after sanitization.")
     server = (cfg.ntfy_server or "https://ntfy.sh").strip().rstrip("/")
+    if not is_strict_https_url(server):
+        raise ValueError("notifications.ntfy_server must use https:// (insecure http:// is rejected).")
     return f"{server}/{quote(topic, safe='_-')}"
 
 
@@ -126,7 +200,12 @@ def _finalize_body(
         "click": click_url or "",
         "source": "python-bot",
     }
-    return sign_envelope(payload, auth_key)
+    return sign_envelope(
+        payload,
+        auth_key,
+        topic=sanitize_ntfy_topic(cfg.ntfy_topic) or None,
+        channel="ntfy-alert",
+    )
 
 
 def build_seat_locked_payload(
@@ -395,8 +474,19 @@ def _format_alert_text(title: str, message: str, click_url: str = "") -> str:
     return "\n".join(parts)
 
 
-def _is_http_url(url: str) -> bool:
-    return bool(re.match(r"^https?://\S+$", (url or "").strip(), re.IGNORECASE))
+def _is_https_url(url: str) -> bool:
+    return is_strict_https_url(url)
+
+
+def _split_multi_values(raw: str | None) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in _MULTI_SPLIT_RE.split(raw or ""):
+        clean = part.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
 
 
 def _resolve_discord_color(alert_type: str, priority: str) -> int:
@@ -411,6 +501,59 @@ def _resolve_discord_color(alert_type: str, priority: str) -> int:
     return 0x3B82F6
 
 
+def _build_telegram_requests_with_errors(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> tuple[list[HttpNotificationRequest], int]:
+    if not cfg.telegram_enabled:
+        return [], 0
+    token = (cfg.telegram_bot_token or "").strip()
+    chat_ids = _split_multi_values(cfg.telegram_chat_id)
+    if not token or not chat_ids or any(ch in token for ch in (" ", "\t", "\n", "/", "?", "#")):
+        logger.warning("Telegram enabled but bot token or chat ID is missing/invalid; skipping.")
+        return [], 1
+    text_body = _format_alert_text(title, message, click_url)[:4096]
+    endpoint = f"https://api.telegram.org/bot{token}/sendMessage"
+    requests: list[HttpNotificationRequest] = []
+    invalid_count = 0
+    for chat_id in chat_ids:
+        if any(ch.isspace() for ch in chat_id):
+            logger.warning("Telegram chat ID %r contains whitespace; skipping.", chat_id)
+            invalid_count += 1
+            continue
+        requests.append(
+            HttpNotificationRequest(
+                channel="telegram",
+                method="POST",
+                url=endpoint,
+                headers={"Content-Type": "application/json"},
+                json_body={
+                    "chat_id": chat_id,
+                    "text": text_body,
+                    "disable_web_page_preview": True,
+                },
+            )
+        )
+    if not requests and invalid_count == 0:
+        invalid_count = 1
+    return requests, invalid_count
+
+
+def build_telegram_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build parallel Telegram Bot API sendMessage requests for all configured chat IDs."""
+    requests, _ = _build_telegram_requests_with_errors(cfg, title=title, message=message, click_url=click_url)
+    return requests
+
+
 def build_telegram_request(
     cfg: NotificationConfig,
     *,
@@ -418,25 +561,82 @@ def build_telegram_request(
     message: str,
     click_url: str = "",
 ) -> HttpNotificationRequest | None:
-    """Build a Telegram Bot API sendMessage request when enabled and configured."""
-    if not cfg.telegram_enabled:
-        return None
-    token = (cfg.telegram_bot_token or "").strip()
-    chat_id = (cfg.telegram_chat_id or "").strip()
-    if not token or not chat_id or any(ch in token for ch in (" ", "\t", "\n", "/", "?", "#")):
-        logger.warning("Telegram enabled but bot token or chat ID is missing/invalid; skipping.")
-        return None
-    return HttpNotificationRequest(
-        channel="telegram",
-        method="POST",
-        url=f"https://api.telegram.org/bot{token}/sendMessage",
-        headers={"Content-Type": "application/json"},
-        json_body={
-            "chat_id": chat_id,
-            "text": _format_alert_text(title, message, click_url)[:4096],
-            "disable_web_page_preview": True,
-        },
+    """Build the first Telegram Bot API sendMessage request when enabled and configured."""
+    requests = build_telegram_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
+
+
+def _build_discord_requests_with_errors(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    priority: str = "default",
+    click_url: str = "",
+    alert_type: str = "ALERT",
+) -> tuple[list[HttpNotificationRequest], int]:
+    if not cfg.discord_enabled:
+        return [], 0
+    webhook_urls = _split_multi_values(cfg.discord_webhook_url)
+    if not webhook_urls:
+        logger.warning("Discord enabled but webhook URL is missing; skipping.")
+        return [], 1
+
+    clean_title = (title or "").strip() or "District Ticket Alert"
+    clean_msg = (message or "").strip() or clean_title
+    embed: dict[str, Any] = {
+        "title": clean_title[:256],
+        "description": clean_msg[:4000],
+        "color": _resolve_discord_color(alert_type, priority),
+    }
+    if _is_https_url(click_url):
+        embed["url"] = click_url.strip()
+
+    content = f"**{clean_title}**" if priority.strip().lower() == "urgent" else clean_title
+    payload_body = {
+        "username": "District Ticket Watcher",
+        "content": content,
+        "embeds": [embed],
+    }
+
+    requests: list[HttpNotificationRequest] = []
+    invalid_count = 0
+    for webhook_url in webhook_urls:
+        if not _DISCORD_WEBHOOK_RE.match(webhook_url) or not _is_https_url(webhook_url):
+            logger.warning("Discord webhook URL rejected (must be valid https://discord.com/api/webhooks/...): %s", webhook_url)
+            invalid_count += 1
+            continue
+        requests.append(
+            HttpNotificationRequest(
+                channel="discord",
+                method="POST",
+                url=webhook_url,
+                headers={"Content-Type": "application/json"},
+                json_body=payload_body,
+            )
+        )
+    return requests, invalid_count
+
+
+def build_discord_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    priority: str = "default",
+    click_url: str = "",
+    alert_type: str = "ALERT",
+) -> list[HttpNotificationRequest]:
+    """Build parallel Discord webhook JSON embed requests for all valid HTTPS webhook URLs."""
+    requests, _ = _build_discord_requests_with_errors(
+        cfg,
+        title=title,
+        message=message,
+        priority=priority,
+        click_url=click_url,
+        alert_type=alert_type,
     )
+    return requests
 
 
 def build_discord_request(
@@ -448,36 +648,81 @@ def build_discord_request(
     click_url: str = "",
     alert_type: str = "ALERT",
 ) -> HttpNotificationRequest | None:
-    """Build a Discord webhook JSON embed request when enabled and configured."""
-    if not cfg.discord_enabled:
-        return None
-    webhook_url = (cfg.discord_webhook_url or "").strip()
-    if not webhook_url or not _DISCORD_WEBHOOK_RE.match(webhook_url):
-        logger.warning("Discord enabled but webhook URL is missing or invalid; skipping.")
-        return None
+    """Build the first Discord webhook JSON embed request when enabled and configured."""
+    requests = build_discord_requests(
+        cfg,
+        title=title,
+        message=message,
+        priority=priority,
+        click_url=click_url,
+        alert_type=alert_type,
+    )
+    return requests[0] if requests else None
 
+
+def _build_pushover_requests_with_errors(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> tuple[list[HttpNotificationRequest], int]:
+    if not cfg.pushover_enabled:
+        return [], 0
+    app_token = (cfg.pushover_app_token or "").strip()
+    user_keys = _split_multi_values(cfg.pushover_user_key)
+    if not app_token or not user_keys:
+        logger.warning("Pushover enabled but app_token or user_key is missing; skipping.")
+        return [], 1
+
+    priority = max(-2, min(2, int(cfg.pushover_priority)))
     clean_title = (title or "").strip() or "District Ticket Alert"
     clean_msg = (message or "").strip() or clean_title
-    embed: dict[str, Any] = {
-        "title": clean_title[:256],
-        "description": clean_msg[:4000],
-        "color": _resolve_discord_color(alert_type, priority),
-    }
-    if _is_http_url(click_url):
-        embed["url"] = click_url.strip()
 
-    content = f"**{clean_title}**" if priority.strip().lower() == "urgent" else clean_title
-    return HttpNotificationRequest(
-        channel="discord",
-        method="POST",
-        url=webhook_url,
-        headers={"Content-Type": "application/json"},
-        json_body={
-            "username": "District Ticket Watcher",
-            "content": content,
-            "embeds": [embed],
-        },
-    )
+    requests: list[HttpNotificationRequest] = []
+    invalid_count = 0
+    for user_key in user_keys:
+        if any(ch.isspace() for ch in user_key):
+            invalid_count += 1
+            continue
+        body: dict[str, Any] = {
+            "token": app_token,
+            "user": user_key,
+            "title": clean_title[:250],
+            "message": clean_msg[:1024],
+            "priority": priority,
+        }
+        if priority == 2:
+            body["retry"] = 30
+            body["expire"] = 300
+        if _is_https_url(click_url):
+            body["url"] = click_url.strip()
+            body["url_title"] = "Open District Checkout"
+
+        requests.append(
+            HttpNotificationRequest(
+                channel="pushover",
+                method="POST",
+                url="https://api.pushover.net/1/messages.json",
+                headers={"Content-Type": "application/json"},
+                json_body=body,
+            )
+        )
+    if not requests and invalid_count == 0:
+        invalid_count = 1
+    return requests, invalid_count
+
+
+def build_pushover_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build parallel Pushover messages.json requests for all configured user keys."""
+    requests, _ = _build_pushover_requests_with_errors(cfg, title=title, message=message, click_url=click_url)
+    return requests
 
 
 def build_pushover_request(
@@ -487,47 +732,62 @@ def build_pushover_request(
     message: str,
     click_url: str = "",
 ) -> HttpNotificationRequest | None:
-    """Build a Pushover messages.json request (including retry=30, expire=300 for priority=2)."""
-    if not cfg.pushover_enabled:
-        return None
-    app_token = (cfg.pushover_app_token or "").strip()
-    user_key = (cfg.pushover_user_key or "").strip()
-    if not app_token or not user_key:
-        logger.warning("Pushover enabled but app_token or user_key is missing; skipping.")
-        return None
-
-    priority = max(-2, min(2, int(cfg.pushover_priority)))
-    clean_title = (title or "").strip() or "District Ticket Alert"
-    clean_msg = (message or "").strip() or clean_title
-    body: dict[str, Any] = {
-        "token": app_token,
-        "user": user_key,
-        "title": clean_title[:250],
-        "message": clean_msg[:1024],
-        "priority": priority,
-    }
-    if priority == 2:
-        body["retry"] = 30
-        body["expire"] = 300
-    if _is_http_url(click_url):
-        body["url"] = click_url.strip()
-        body["url_title"] = "Open District Checkout"
-
-    return HttpNotificationRequest(
-        channel="pushover",
-        method="POST",
-        url="https://api.pushover.net/1/messages.json",
-        headers={"Content-Type": "application/json"},
-        json_body=body,
-    )
+    """Build the first Pushover messages.json request when enabled and configured."""
+    requests = build_pushover_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
 
 
 def _parse_email_recipients(raw_to: str | None) -> list[str]:
-    return [
-        addr.strip()
-        for addr in (raw_to or "").split(",")
-        if "@" in addr and not any(ch.isspace() for ch in addr.strip())
-    ]
+    recipients: list[str] = []
+    for addr in _split_multi_values(raw_to):
+        parts = addr.split("@")
+        if len(parts) == 2 and parts[0] and parts[1] and not any(ch.isspace() for ch in addr):
+            recipients.append(addr)
+    return recipients
+
+
+def build_resend_email_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build Resend HTTP email requests (splitting into batches of 50 recipients if needed)."""
+    if not cfg.email_enabled:
+        return []
+    api_key = (cfg.resend_api_key or "").strip()
+    recipients = _parse_email_recipients(cfg.email_to)
+    from_addr = (cfg.email_from or "").strip() or "onboarding@resend.dev"
+    if not api_key or not recipients:
+        return []
+    if "@" not in from_addr or any(ch.isspace() for ch in from_addr):
+        logger.warning("Email enabled but email_from is invalid; skipping Resend.")
+        return []
+
+    clean_title = (title or "").strip() or "District Ticket Alert"
+    text_body = _format_alert_text(clean_title, message, click_url)
+    requests: list[HttpNotificationRequest] = []
+    for idx in range(0, len(recipients), 50):
+        batch = recipients[idx : idx + 50]
+        requests.append(
+            HttpNotificationRequest(
+                channel="email",
+                method="POST",
+                url="https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json_body={
+                    "from": from_addr,
+                    "to": batch,
+                    "subject": clean_title[:250],
+                    "text": text_body,
+                },
+            )
+        )
+    return requests
 
 
 def build_resend_email_request(
@@ -538,33 +798,8 @@ def build_resend_email_request(
     click_url: str = "",
 ) -> HttpNotificationRequest | None:
     """Build a Resend HTTP email request when enabled and configured."""
-    if not cfg.email_enabled:
-        return None
-    api_key = (cfg.resend_api_key or "").strip()
-    recipients = _parse_email_recipients(cfg.email_to)
-    from_addr = (cfg.email_from or "").strip() or "onboarding@resend.dev"
-    if not api_key or not recipients:
-        return None
-    if "@" not in from_addr or any(ch.isspace() for ch in from_addr):
-        logger.warning("Email enabled but email_from is invalid; skipping Resend.")
-        return None
-
-    clean_title = (title or "").strip() or "District Ticket Alert"
-    return HttpNotificationRequest(
-        channel="email",
-        method="POST",
-        url="https://api.resend.com/emails",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json_body={
-            "from": from_addr,
-            "to": recipients,
-            "subject": clean_title[:250],
-            "text": _format_alert_text(clean_title, message, click_url),
-        },
-    )
+    requests = build_resend_email_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
 
 
 def _normalize_callmebot_recipient(raw_recipient: str | None, *, allow_uuid: bool = False) -> str:
@@ -580,7 +815,54 @@ def _is_valid_callmebot_recipient(recipient: str, *, allow_uuid: bool = False) -
     return bool(allow_uuid and _CALLMEBOT_UUID_RE.match(recipient))
 
 
-def _build_callmebot_request(
+def _parse_callmebot_targets(
+    raw_phone: str | None,
+    raw_api_key: str | None,
+    *,
+    allow_uuid: bool = False,
+    display_name: str = "CallMeBot",
+) -> tuple[list[tuple[str, str]], int]:
+    """Parse single `phone` + `apikey` OR comma/newline-separated `phone:apikey` pairs."""
+    phone_entries = _split_multi_values(raw_phone)
+    key_entries = _split_multi_values(raw_api_key)
+    if not phone_entries:
+        logger.warning("%s enabled but phone/recipient is missing; skipping.", display_name)
+        return [], 1
+
+    targets: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    invalid_count = 0
+
+    for idx, entry in enumerate(phone_entries):
+        if ":" in entry:
+            raw_recip, inline_key = entry.split(":", 1)
+            api_key = inline_key.strip()
+        else:
+            raw_recip = entry
+            if len(key_entries) == len(phone_entries):
+                api_key = key_entries[idx]
+            elif len(key_entries) == 1:
+                api_key = key_entries[0]
+            else:
+                api_key = ""
+
+        phone = _normalize_callmebot_recipient(raw_recip, allow_uuid=allow_uuid)
+        if not phone or not api_key or not _is_valid_callmebot_recipient(phone, allow_uuid=allow_uuid):
+            logger.warning("%s entry %r is missing/invalid phone or CallMeBot API key; skipping.", display_name, entry)
+            invalid_count += 1
+            continue
+
+        pair = (phone, api_key)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            targets.append(pair)
+
+    if not targets and invalid_count == 0:
+        invalid_count = 1
+    return targets, invalid_count
+
+
+def _build_callmebot_requests(
     *,
     channel: str,
     display_name: str,
@@ -592,36 +874,49 @@ def _build_callmebot_request(
     message: str,
     click_url: str = "",
     allow_uuid: bool = False,
-) -> HttpNotificationRequest | None:
-    """Build a CallMeBot GET notification request shared by WhatsApp and Signal."""
+) -> tuple[list[HttpNotificationRequest], int]:
+    """Build parallel CallMeBot GET notification requests shared by WhatsApp and Signal."""
     if not enabled:
-        return None
-    phone = _normalize_callmebot_recipient(raw_phone, allow_uuid=allow_uuid)
-    api_key = (raw_api_key or "").strip()
-    if not phone or not api_key or not _is_valid_callmebot_recipient(phone, allow_uuid=allow_uuid):
-        logger.warning("%s enabled but phone or CallMeBot API key is missing/invalid; skipping.", display_name)
-        return None
-    return HttpNotificationRequest(
-        channel=channel,
-        method="GET",
-        url=endpoint_url,
-        params={
-            "phone": phone,
-            "text": _format_alert_text(title, message, click_url)[:2000],
-            "apikey": api_key,
-        },
+        return [], 0
+    if not _is_https_url(endpoint_url):
+        logger.warning("%s endpoint %r is not HTTPS; skipping.", display_name, endpoint_url)
+        return [], 1
+
+    targets, invalid_count = _parse_callmebot_targets(
+        raw_phone,
+        raw_api_key,
+        allow_uuid=allow_uuid,
+        display_name=display_name,
     )
+    if not targets:
+        return [], max(1, invalid_count)
+
+    text_payload = _format_alert_text(title, message, click_url)[:2000]
+    requests = [
+        HttpNotificationRequest(
+            channel=channel,
+            method="GET",
+            url=endpoint_url,
+            params={
+                "phone": phone,
+                "text": text_payload,
+                "apikey": api_key,
+            },
+        )
+        for phone, api_key in targets
+    ]
+    return requests, invalid_count
 
 
-def build_whatsapp_request(
+def build_whatsapp_requests(
     cfg: NotificationConfig,
     *,
     title: str,
     message: str,
     click_url: str = "",
-) -> HttpNotificationRequest | None:
-    """Build a CallMeBot WhatsApp GET request when enabled and configured."""
-    return _build_callmebot_request(
+) -> list[HttpNotificationRequest]:
+    """Build parallel CallMeBot WhatsApp GET requests for all configured recipients."""
+    requests, _ = _build_callmebot_requests(
         channel="whatsapp",
         display_name="WhatsApp",
         enabled=cfg.whatsapp_enabled,
@@ -633,17 +928,30 @@ def build_whatsapp_request(
         click_url=click_url,
         allow_uuid=False,
     )
+    return requests
 
 
-def build_signal_request(
+def build_whatsapp_request(
     cfg: NotificationConfig,
     *,
     title: str,
     message: str,
     click_url: str = "",
 ) -> HttpNotificationRequest | None:
-    """Build a CallMeBot Signal GET request when enabled and configured."""
-    return _build_callmebot_request(
+    """Build the first CallMeBot WhatsApp GET request when enabled and configured."""
+    requests = build_whatsapp_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
+
+
+def build_signal_requests(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> list[HttpNotificationRequest]:
+    """Build parallel CallMeBot Signal GET requests for all configured recipients."""
+    requests, _ = _build_callmebot_requests(
         channel="signal",
         display_name="Signal",
         enabled=cfg.signal_enabled,
@@ -655,6 +963,19 @@ def build_signal_request(
         click_url=click_url,
         allow_uuid=True,
     )
+    return requests
+
+
+def build_signal_request(
+    cfg: NotificationConfig,
+    *,
+    title: str,
+    message: str,
+    click_url: str = "",
+) -> HttpNotificationRequest | None:
+    """Build the first CallMeBot Signal GET request when enabled and configured."""
+    requests = build_signal_requests(cfg, title=title, message=message, click_url=click_url)
+    return requests[0] if requests else None
 
 
 async def send_smtp_email(
@@ -739,8 +1060,12 @@ async def send_http_request(
     timeout_seconds: float = 10.0,
 ) -> bool:
     """Execute one backup channel HTTP request safely and return True on 2xx."""
+    if not _is_https_url(req.url):
+        logger.error("Refusing insecure non-HTTPS URL for channel %s: %s", req.channel, req.url)
+        return False
 
-    async def _do_send(http_client: httpx.AsyncClient) -> bool:
+    try:
+        http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
         if req.method.upper() == "GET":
             resp = await http_client.get(req.url, headers=req.headers or None, params=req.params)
         else:
@@ -753,12 +1078,6 @@ async def send_http_request(
         resp.raise_for_status()
         logger.info("Backup alert delivered via %s (%s)", req.channel, resp.status_code)
         return True
-
-    try:
-        if client is not None:
-            return await _do_send(client)
-        async with httpx.AsyncClient(timeout=timeout_seconds) as local_client:
-            return await _do_send(local_client)
     except Exception as exc:  # noqa: BLE001
         logger.error("Backup alert failed via %s: %s", req.channel, exc)
         return False
@@ -773,9 +1092,13 @@ async def _send_email_channel(
     client: httpx.AsyncClient | None = None,
     timeout_seconds: float = 10.0,
 ) -> bool:
-    resend_req = build_resend_email_request(cfg, title=title, message=message, click_url=click_url)
-    if resend_req is not None:
-        ok = await send_http_request(resend_req, client=client, timeout_seconds=timeout_seconds)
+    resend_reqs = build_resend_email_requests(cfg, title=title, message=message, click_url=click_url)
+    if resend_reqs:
+        outcomes = await asyncio.gather(
+            *(send_http_request(req, client=client, timeout_seconds=timeout_seconds) for req in resend_reqs),
+            return_exceptions=True,
+        )
+        ok = all(not isinstance(out, BaseException) and bool(out) for out in outcomes)
         if ok or not (cfg.smtp_host or "").strip():
             return ok
     if (cfg.smtp_host or "").strip() and _parse_email_recipients(cfg.email_to):
@@ -801,7 +1124,7 @@ async def send_all_notifications(
     timeout_seconds: float = 10.0,
     ntfy_sender: Callable[[NtfyPayload], Awaitable[bool]] | None = None,
 ) -> dict[str, bool]:
-    """Dispatch ntfy and all enabled backup channels in parallel without mutual blocking."""
+    """Dispatch ntfy and all enabled backup channels (and all recipients) concurrently via a shared pool."""
     eff_title = title or (ntfy_payload.plain_title if ntfy_payload else "") or (
         ntfy_payload.headers.get("Title", "District Ticket Alert") if ntfy_payload else "District Ticket Alert"
     )
@@ -813,18 +1136,23 @@ async def send_all_notifications(
     eff_type = alert_type if alert_type != "ALERT" else (ntfy_payload.alert_type if ntfy_payload else "ALERT")
 
     http_requests: list[HttpNotificationRequest] = []
+    channel_invalid_counts: dict[str, int] = {}
     results: dict[str, bool] = {}
 
-    optional_http_channels: list[tuple[str, bool, Callable[[], HttpNotificationRequest | None]]] = [
+    optional_http_channels: list[
+        tuple[str, bool, Callable[[], tuple[list[HttpNotificationRequest], int]]]
+    ] = [
         (
             "telegram",
             bool(cfg.telegram_enabled),
-            lambda: build_telegram_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+            lambda: _build_telegram_requests_with_errors(
+                cfg, title=eff_title, message=eff_message, click_url=eff_click
+            ),
         ),
         (
             "discord",
             bool(cfg.discord_enabled),
-            lambda: build_discord_request(
+            lambda: _build_discord_requests_with_errors(
                 cfg,
                 title=eff_title,
                 message=eff_message,
@@ -836,93 +1164,130 @@ async def send_all_notifications(
         (
             "pushover",
             bool(cfg.pushover_enabled),
-            lambda: build_pushover_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+            lambda: _build_pushover_requests_with_errors(
+                cfg, title=eff_title, message=eff_message, click_url=eff_click
+            ),
         ),
         (
             "whatsapp",
             bool(cfg.whatsapp_enabled),
-            lambda: build_whatsapp_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+            lambda: _build_callmebot_requests(
+                channel="whatsapp",
+                display_name="WhatsApp",
+                enabled=cfg.whatsapp_enabled,
+                raw_phone=cfg.whatsapp_phone,
+                raw_api_key=cfg.whatsapp_api_key,
+                endpoint_url="https://api.callmebot.com/whatsapp.php",
+                title=eff_title,
+                message=eff_message,
+                click_url=eff_click,
+                allow_uuid=False,
+            ),
         ),
         (
             "signal",
             bool(cfg.signal_enabled),
-            lambda: build_signal_request(cfg, title=eff_title, message=eff_message, click_url=eff_click),
+            lambda: _build_callmebot_requests(
+                channel="signal",
+                display_name="Signal",
+                enabled=cfg.signal_enabled,
+                raw_phone=cfg.signal_phone,
+                raw_api_key=cfg.signal_api_key,
+                endpoint_url="https://signal.callmebot.com/signal/send.php",
+                title=eff_title,
+                message=eff_message,
+                click_url=eff_click,
+                allow_uuid=True,
+            ),
         ),
     ]
     for channel_name, is_enabled, build_fn in optional_http_channels:
         if is_enabled:
-            req = build_fn()
-            if req is not None:
-                http_requests.append(req)
+            reqs, invalid_count = build_fn()
+            channel_invalid_counts[channel_name] = invalid_count
+            if reqs:
+                http_requests.extend(reqs)
             else:
                 results[channel_name] = False
 
     needs_client = bool(
-        http_requests
+        (ntfy_payload is not None and ntfy_sender is None)
+        or http_requests
         or (cfg.email_enabled and (cfg.resend_api_key or "").strip() and _parse_email_recipients(cfg.email_to))
     )
+    shared_client = get_shared_http_client(timeout_seconds=timeout_seconds) if needs_client else None
 
-    async def _run_with_client(shared_client: httpx.AsyncClient | None) -> None:
-        task_names: list[str] = []
-        coros: list[Awaitable[bool]] = []
+    task_names: list[str] = []
+    coros: list[Awaitable[bool]] = []
 
-        if ntfy_payload is not None:
-            task_names.append("ntfy")
-            coros.append((ntfy_sender or send_ntfy)(ntfy_payload))
+    if ntfy_payload is not None:
+        task_names.append("ntfy")
+        if ntfy_sender is not None:
+            coros.append(ntfy_sender(ntfy_payload))
+        else:
+            coros.append(send_ntfy(ntfy_payload, timeout_seconds=timeout_seconds, client=shared_client))
 
-        for req in http_requests:
-            task_names.append(req.channel)
-            coros.append(send_http_request(req, client=shared_client, timeout_seconds=timeout_seconds))
+    for req in http_requests:
+        task_names.append(req.channel)
+        coros.append(send_http_request(req, client=shared_client, timeout_seconds=timeout_seconds))
 
-        if cfg.email_enabled:
-            task_names.append("email")
-            coros.append(
-                _send_email_channel(
-                    cfg,
-                    title=eff_title,
-                    message=eff_message,
-                    click_url=eff_click,
-                    client=shared_client,
-                    timeout_seconds=timeout_seconds,
-                )
+    if cfg.email_enabled:
+        task_names.append("email")
+        coros.append(
+            _send_email_channel(
+                cfg,
+                title=eff_title,
+                message=eff_message,
+                click_url=eff_click,
+                client=shared_client,
+                timeout_seconds=timeout_seconds,
             )
+        )
 
-        if cfg.laptop_chime_enabled and eff_type.upper() in {"SEAT_LOCKED", "TEST_ALARM"}:
-            task_names.append("laptop_chime")
-            coros.append(play_laptop_chime())
+    if cfg.laptop_chime_enabled and eff_type.upper() in {"SEAT_LOCKED", "TEST_ALARM"}:
+        task_names.append("laptop_chime")
+        coros.append(play_laptop_chime())
 
-        if not coros:
-            return
+    if not coros:
+        return results
 
-        outcomes = await asyncio.gather(*coros, return_exceptions=True)
-        for name, outcome in zip(task_names, outcomes):
-            if isinstance(outcome, BaseException):
-                logger.error("Notification channel %s raised unexpected error: %s", name, outcome)
-                results[name] = False
-            else:
-                results[name] = bool(outcome)
+    outcomes = await asyncio.gather(*coros, return_exceptions=True)
+    grouped_outcomes: dict[str, list[bool]] = {}
+    for name, outcome in zip(task_names, outcomes):
+        if isinstance(outcome, BaseException):
+            logger.error("Notification channel %s raised unexpected error: %s", name, outcome)
+            ok = False
+        else:
+            ok = bool(outcome)
+        grouped_outcomes.setdefault(name, []).append(ok)
 
-    if needs_client:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as shared_client:
-            await _run_with_client(shared_client)
-    else:
-        await _run_with_client(None)
+    for name, ch_outcomes in grouped_outcomes.items():
+        has_invalid = channel_invalid_counts.get(name, 0) > 0
+        results[name] = (not has_invalid) and all(ch_outcomes)
 
     return results
 
 
-async def send_ntfy(payload: NtfyPayload, timeout_seconds: float = 10.0) -> bool:
-    """Send an ntfy notification asynchronously via ``httpx.AsyncClient``."""
+async def send_ntfy(
+    payload: NtfyPayload,
+    timeout_seconds: float = 10.0,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """Send an ntfy notification asynchronously via the shared ``httpx.AsyncClient`` pool."""
+    if not _is_https_url(payload.url):
+        logger.error("Refusing insecure non-HTTPS ntfy URL: %s", payload.url)
+        return False
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            resp = await client.post(
-                payload.url,
-                headers=payload.headers,
-                content=payload.body.encode("utf-8"),
-            )
-            resp.raise_for_status()
-            logger.info("ntfy alert delivered (%s) -> %s", resp.status_code, payload.url)
-            return True
+        http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
+        resp = await http_client.post(
+            payload.url,
+            headers=payload.headers,
+            content=payload.body.encode("utf-8"),
+        )
+        resp.raise_for_status()
+        logger.info("ntfy alert delivered (%s) -> %s", resp.status_code, payload.url)
+        return True
     except Exception as exc:  # noqa: BLE001
         logger.error("Failed to send ntfy notification to %s: %s", payload.url, exc)
         return False

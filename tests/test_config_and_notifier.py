@@ -8,18 +8,27 @@ import httpx
 
 from src.config import BotConfig, NotificationConfig, load_config, sanitize_ntfy_topic, validate_config
 from src.notifier import (
+    HttpNotificationRequest,
     build_booking_confirmed_payload,
     build_captcha_payload,
     build_discord_request,
+    build_discord_requests,
     build_hold_expired_payload,
     build_pushover_request,
+    build_pushover_requests,
     build_resend_email_request,
     build_seat_locked_payload,
     build_signal_request,
+    build_signal_requests,
     build_status_payload,
     build_telegram_request,
+    build_telegram_requests,
     build_whatsapp_request,
+    build_whatsapp_requests,
+    close_shared_http_client,
+    reset_shared_http_client,
     send_all_notifications,
+    send_http_request,
     send_ntfy,
 )
 
@@ -162,6 +171,18 @@ class TestConfigLoading:
         cfg.notifications.seat_hold_minutes = 0
         with pytest.raises(ValueError, match="seat_hold_minutes"):
             validate_config(cfg)
+
+        cfg = load_config(mode="prod")
+        cfg.notifications.ntfy_server = "http://ntfy.sh"
+        with pytest.raises(ValueError, match="https://"):
+            validate_config(cfg)
+
+        cfg = load_config(mode="prod")
+        cfg.notifications.auth_key = "dtk_" + ("12" * 32)
+        cfg.notifications.strict_v2_only = None
+        validated = validate_config(cfg)
+        assert validated.notifications.effective_strict_v2_only is True
+        assert validated.notifications.strict_v2_only is True
 
     def test_auto_rebook_can_be_configured_under_notifications_or_polling(self, tmp_path: Path) -> None:
         custom = tmp_path / "custom_rebook.json"
@@ -675,3 +696,127 @@ class TestBackupNotificationChannels:
         assert len(smtp_sent) == 1
         assert smtp_sent[0][0] == "smtp.example.com"
         assert smtp_sent[0][1] == "SEAT LOCKED: Dune"
+
+    def test_multi_recipient_fanout_shared_pool_and_strict_https_enforcement(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        reset_shared_http_client()
+        captured_requests: list[tuple[str, str, dict[str, str], bytes]] = []
+        client_creations = {"count": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_requests.append(
+                (request.method, str(request.url), dict(request.url.params), request.content)
+            )
+            return httpx.Response(200, json={"ok": True})
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            client_creations["count"] += 1
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+
+        ncfg = NotificationConfig(
+            ntfy_topic="multi-topic",
+            auth_key="dtk_" + ("cd" * 32),
+            telegram_enabled=True,
+            telegram_bot_token="123:tg",
+            telegram_chat_id="8089267055, 123456789\n8089267055",
+            discord_enabled=True,
+            discord_webhook_url=(
+                "https://discord.com/api/webhooks/1/a\n"
+                "https://discordapp.com/api/webhooks/2/b"
+            ),
+            pushover_enabled=True,
+            pushover_app_token="po-app",
+            pushover_user_key="usrA, usrB",
+            pushover_priority=2,
+            email_enabled=True,
+            resend_api_key="re_key",
+            email_to="first@example.com\nsecond@example.com, third@example.com",
+            email_from="onboarding@resend.dev",
+            whatsapp_enabled=True,
+            whatsapp_phone="+919876543210:waKey1\n+919123456789:waKey2",
+            signal_enabled=True,
+            signal_phone="+919876543210:sigKey1, a1b2c3d4-e5f6-47a8-9b0c-1234567890ab:sigKey2",
+        )
+
+        assert len(build_telegram_requests(ncfg, title="T", message="M")) == 2
+        assert len(build_discord_requests(ncfg, title="T", message="M")) == 2
+        assert len(build_pushover_requests(ncfg, title="T", message="M")) == 2
+        assert len(build_whatsapp_requests(ncfg, title="T", message="M")) == 2
+        assert len(build_signal_requests(ncfg, title="T", message="M")) == 2
+
+        payload = build_seat_locked_payload(
+            ncfg,
+            movie="Dune: Part Three",
+            theatre="PVR Palazzo",
+            showtime="01:05 PM",
+            seat_label="G10",
+        )
+
+        async def _run_twice() -> tuple[dict[str, bool], bool]:
+            res1 = await send_all_notifications(ncfg, payload)
+            ok2 = await send_ntfy(payload)
+            await close_shared_http_client()
+            return res1, ok2
+
+        res1, ok2 = asyncio.run(_run_twice())
+        assert ok2 is True
+        assert all(res1[ch] is True for ch in ("ntfy", "telegram", "discord", "pushover", "email", "whatsapp", "signal"))
+        # Pool must be created ONCE and reused across send_all_notifications + subsequent send_ntfy
+        assert client_creations["count"] == 1
+        # 1 ntfy + 2 tg + 2 dc + 2 po + 1 resend + 2 wa + 2 sig + 1 second ntfy = 13 requests
+        assert len(captured_requests) == 13
+
+        tg_chats = [json.loads(r[3].decode("utf-8"))["chat_id"] for r in captured_requests if "api.telegram.org" in r[1]]
+        assert tg_chats == ["8089267055", "123456789"]
+
+        po_users = [json.loads(r[3].decode("utf-8"))["user"] for r in captured_requests if "api.pushover.net" in r[1]]
+        assert po_users == ["usrA", "usrB"]
+
+        em_req = next(r for r in captured_requests if "api.resend.com" in r[1])
+        assert json.loads(em_req[3].decode("utf-8"))["to"] == [
+            "first@example.com",
+            "second@example.com",
+            "third@example.com",
+        ]
+
+        wa_pairs = sorted((r[2]["phone"], r[2]["apikey"]) for r in captured_requests if "api.callmebot.com" in r[1])
+        assert wa_pairs == [("+919123456789", "waKey2"), ("+919876543210", "waKey1")]
+
+        sig_pairs = sorted((r[2]["phone"], r[2]["apikey"]) for r in captured_requests if "signal.callmebot.com" in r[1])
+        assert sig_pairs == [
+            ("+919876543210", "sigKey1"),
+            ("a1b2c3d4-e5f6-47a8-9b0c-1234567890ab", "sigKey2"),
+        ]
+
+        # Strict HTTPS-only enforcement rejects cleartext http:// URLs across Discord, ntfy, and raw send_http_request
+        captured_requests.clear()
+        mixed_discord = NotificationConfig(
+            ntfy_topic="t",
+            discord_enabled=True,
+            discord_webhook_url="http://discord.com/api/webhooks/1/insecure, https://discord.com/api/webhooks/2/secure",
+        )
+        mixed_res = asyncio.run(send_all_notifications(mixed_discord, title="T", message="M"))
+        assert mixed_res["discord"] is False
+        # Valid https:// webhook still fired; http:// webhook was blocked
+        assert [r[1] for r in captured_requests] == ["https://discord.com/api/webhooks/2/secure"]
+
+        insecure_http_req = HttpNotificationRequest(channel="discord", method="POST", url="http://discord.com/api/webhooks/1/x")
+        assert asyncio.run(send_http_request(insecure_http_req)) is False
+
+        with pytest.raises(ValueError, match="https://"):
+            build_status_payload(NotificationConfig(ntfy_server="http://ntfy.sh", ntfy_topic="t"), title="T", message="M")
+
+        bad_payload = build_status_payload(NotificationConfig(ntfy_server="https://ntfy.sh", ntfy_topic="t"), title="T", message="M")
+        insecure_ntfy_payload = type(bad_payload)(
+            url="http://ntfy.sh/t",
+            headers=bad_payload.headers,
+            body=bad_payload.body,
+        )
+        assert asyncio.run(send_ntfy(insecure_ntfy_payload)) is False

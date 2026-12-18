@@ -302,6 +302,109 @@ describe("multi_notifier request builders and validation", () => {
     assert.equal(sigFailRes.results.signal.ok, false);
     assert.equal(sigFailRes.results.signal.error, "HTTP 503");
   });
+
+  it("fans out multi-recipient targets in parallel across all 6 secondary channels and enforces HTTPS-only", async () => {
+    const calls = [];
+    async function mockFetch(url, opts) {
+      calls.push({ url, opts });
+      return { ok: true, status: 200 };
+    }
+
+    const multiCfg = {
+      telegramEnabled: true,
+      telegramBotToken: "111:tok",
+      telegramChatId: "8089267055, 123456789\n8089267055",
+      discordEnabled: true,
+      discordWebhookUrl: "https://discord.com/api/webhooks/1/a\nhttps://discordapp.com/api/webhooks/2/b",
+      pushoverEnabled: true,
+      pushoverAppToken: "po-app",
+      pushoverUserKey: "userKey1, userKey2",
+      pushoverPriority: 2,
+      emailEnabled: true,
+      resendApiKey: "re_123",
+      emailTo: "a@example.com\nb@example.com, c@example.com",
+      emailFrom: "onboarding@resend.dev",
+      whatsappEnabled: true,
+      whatsappPhone: "+919876543210:waKey1, +919123456789:waKey2",
+      signalEnabled: true,
+      signalPhone: "+919876543210:sigKey1\na1b2c3d4-e5f6-47a8-9b0c-1234567890ab:sigKey2"
+    };
+
+    assert.equal(multiNotifier.buildTelegramRequests(multiCfg, sampleAlert).requests.length, 2);
+    assert.equal(multiNotifier.buildDiscordRequests(multiCfg, sampleAlert).requests.length, 2);
+    assert.equal(multiNotifier.buildPushoverRequests(multiCfg, sampleAlert).requests.length, 2);
+    assert.equal(multiNotifier.buildWhatsappRequests(multiCfg, sampleAlert).requests.length, 2);
+    assert.equal(multiNotifier.buildSignalRequests(multiCfg, sampleAlert).requests.length, 2);
+
+    const res = await multiNotifier.dispatchAlerts(multiCfg, sampleAlert, { fetchFn: mockFetch });
+    // 2 tg + 2 dc + 2 po + 1 resend (3 recipients) + 2 wa + 2 sig = 11 parallel HTTP calls
+    assert.equal(calls.length, 11);
+    assert.equal(res.attemptedCount, 11);
+    assert.equal(res.sentCount, 11);
+    assert.equal(res.failedCount, 0);
+    for (const ch of ["telegram", "discord", "pushover", "email", "whatsapp", "signal"]) {
+      assert.equal(res.results[ch].ok, true);
+      assert.equal(res.results[ch].status, "sent");
+    }
+
+    const tgChats = calls
+      .filter((c) => c.url.includes("api.telegram.org"))
+      .map((c) => JSON.parse(c.opts.body).chat_id);
+    assert.deepEqual(tgChats, ["8089267055", "123456789"]);
+
+    const poUsers = calls
+      .filter((c) => c.url.includes("api.pushover.net"))
+      .map((c) => JSON.parse(c.opts.body).user);
+    assert.deepEqual(poUsers, ["userKey1", "userKey2"]);
+
+    const emCall = calls.find((c) => c.url.includes("api.resend.com"));
+    assert.deepEqual(JSON.parse(emCall.opts.body).to, ["a@example.com", "b@example.com", "c@example.com"]);
+
+    const waPairs = calls
+      .filter((c) => c.url.startsWith("https://api.callmebot.com/"))
+      .map((c) => {
+        const u = new URL(c.url);
+        return `${u.searchParams.get("phone")}:${u.searchParams.get("apikey")}`;
+      })
+      .sort();
+    assert.deepEqual(waPairs, ["+919123456789:waKey2", "+919876543210:waKey1"]);
+
+    const sigPairs = calls
+      .filter((c) => c.url.startsWith("https://signal.callmebot.com/"))
+      .map((c) => {
+        const u = new URL(c.url);
+        return `${u.searchParams.get("phone")}:${u.searchParams.get("apikey")}`;
+      })
+      .sort();
+    assert.deepEqual(sigPairs, [
+      "+919876543210:sigKey1",
+      "a1b2c3d4-e5f6-47a8-9b0c-1234567890ab:sigKey2"
+    ]);
+
+    // Strict HTTPS-only rejects http:// Discord webhooks even when mixed with https:// webhook
+    calls.length = 0;
+    const mixedDc = await multiNotifier.dispatchAlerts(
+      {
+        discordEnabled: true,
+        discordWebhookUrl: "http://discord.com/api/webhooks/1/insecure, https://discord.com/api/webhooks/2/secure"
+      },
+      sampleAlert,
+      { fetchFn: mockFetch }
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://discord.com/api/webhooks/2/secure");
+    assert.equal(mixedDc.results.discord.ok, false);
+    assert.equal(mixedDc.results.discord.status, "partial");
+
+    // Insecure http:// only webhook is completely skipped with ready=false
+    const badDcOnly = multiNotifier.buildDiscordRequest(
+      { discordEnabled: true, discordWebhookUrl: "http://discord.com/api/webhooks/1/insecure" },
+      sampleAlert
+    );
+    assert.equal(badDcOnly.ready, false);
+    assert.equal(multiNotifier.isHttpsUrl("http://ntfy.sh"), false);
+    assert.equal(multiNotifier.isHttpsUrl("https://ntfy.sh"), true);
+  });
 });
 
 describe("WebAudio chime, config normalization, manifest & popup UI wiring", () => {
@@ -416,5 +519,8 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     }
     assert.match(js, /cfg\.signalEnabled/);
     assert.match(js, /normalized\.signalEnabled/);
+    assert.match(html, /id="strictV2Only"/);
+    assert.match(html, /phone:apikey/);
+    assert.match(js, /isStrictHttpsUrl/);
   });
 });

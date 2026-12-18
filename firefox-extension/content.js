@@ -34,16 +34,73 @@
 
   let stepBusy = false;
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  async function waitFor(predicate, timeoutMs = 8000, intervalMs = 150) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const value = predicate();
-      if (value) return value;
-      await sleep(intervalMs);
+  async function waitFor(predicate, timeoutMs = 8000, intervalMs = 50) {
+    try {
+      const immediate = predicate();
+      if (immediate) return immediate;
+    } catch (_) {
+      // Ignore transient DOM evaluation error on initial check
     }
-    return predicate();
+
+    const effTimeout = Math.max(0, Number(timeoutMs) || 0);
+    if (effTimeout === 0) {
+      return predicate();
+    }
+    const pollMs = Math.max(10, Math.min(Number(intervalMs) || 50, effTimeout));
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let observer = null;
+      let intervalId = null;
+      let timeoutId = null;
+
+      function finish(value) {
+        if (settled) return;
+        settled = true;
+        if (observer) {
+          try { observer.disconnect(); } catch (_) {}
+        }
+        if (intervalId !== null) clearInterval(intervalId);
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        resolve(value);
+      }
+
+      function check() {
+        if (settled) return;
+        try {
+          const value = predicate();
+          if (value) finish(value);
+        } catch (_) {
+          // Ignore transient errors while SPA mutates DOM
+        }
+      }
+
+      if (typeof MutationObserver === "function" && typeof document !== "undefined") {
+        const target = document.documentElement || document.body;
+        if (target) {
+          try {
+            observer = new MutationObserver(() => check());
+            observer.observe(target, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              characterData: true
+            });
+          } catch (_) {
+            observer = null;
+          }
+        }
+      }
+
+      intervalId = setInterval(check, pollMs);
+      timeoutId = setTimeout(() => {
+        let finalVal = null;
+        try {
+          finalVal = predicate();
+        } catch (_) {}
+        finish(finalVal);
+      }, effTimeout);
+    });
   }
 
   function cleanSpace(text) {
@@ -196,88 +253,6 @@
       }
     }
     return null;
-  }
-
-  function detectTransientPageError() {
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
-    const title = cleanSpace(document.title || "").toLowerCase();
-    const combined = `${title} ${bodyText}`.trim();
-    if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
-      return {
-        reason: "Rate-limit / HTTP 403/429 page detected",
-        isRateLimit: true,
-        isEmptyHydration: false
-      };
-    }
-
-    const hasInteractiveOrContent = Boolean(
-      document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}, a[href*="-MV"], h1, h2, button, a`)
-    );
-    if (!hasInteractiveOrContent && bodyText.length < 30) {
-      return {
-        reason: "Empty or incomplete page hydration",
-        isRateLimit: false,
-        isEmptyHydration: true
-      };
-    }
-    return null;
-  }
-
-  function extractCheckoutHoldSeconds() {
-    const candidates = [];
-    const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
-    for (const el of nodes) {
-      if (!isVisible(el)) continue;
-      const text = cleanSpace(el.innerText || el.textContent);
-      if (!text || text.length > 200) continue;
-      candidates.push({ el, text });
-    }
-    candidates.sort((a, b) => a.text.length - b.text.length);
-
-    for (const item of candidates) {
-      const secs = holdHygiene.parseHoldCountdownSeconds(item.text);
-      if (secs !== null) {
-        return secs;
-      }
-    }
-
-    if (document.body) {
-      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
-      if (bodyText) {
-        return holdHygiene.parseHoldCountdownSeconds(bodyText);
-      }
-    }
-    return null;
-  }
-
-  function checkCheckoutHoldState(options = {}) {
-    const captcha = detectCaptchaOrBlock();
-    if (captcha) {
-      return {
-        state: "CAPTCHA",
-        reason: captcha,
-        url: window.location.href || "",
-        detectedHoldSeconds: null
-      };
-    }
-
-    const url = window.location.href || "";
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
-    const detectedHoldSeconds = extractCheckoutHoldSeconds();
-    const evaluated = holdHygiene.evaluateCheckoutHoldState({
-      url,
-      bodyText,
-      nowMs: Date.now(),
-      holdDeadlineAtMs: options.holdDeadlineAtMs ?? null,
-      initialCheckoutUrl: options.initialCheckoutUrl || ""
-    });
-
-    return {
-      state: evaluated.state,
-      reason: evaluated.reason,
-      url,
-      detectedHoldSeconds
-    };
   }
 
   function extractDates() {
@@ -791,88 +766,6 @@
     return null;
   }
 
-  function detectTransientPageError() {
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
-    const title = cleanSpace(document.title || "").toLowerCase();
-    const combined = `${title} ${bodyText}`.trim();
-    if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
-      return {
-        reason: "Rate-limit / HTTP 403/429 page detected",
-        isRateLimit: true,
-        isEmptyHydration: false
-      };
-    }
-
-    const hasInteractiveOrContent = Boolean(
-      document.querySelector(`${DATE_NODE_SELECTOR}, ${SESSION_ROW_SELECTOR}, a[href*="-MV"], h1, h2, button, a`)
-    );
-    if (!hasInteractiveOrContent && bodyText.length < 30) {
-      return {
-        reason: "Empty or incomplete page hydration",
-        isRateLimit: false,
-        isEmptyHydration: true
-      };
-    }
-    return null;
-  }
-
-  function extractCheckoutHoldSeconds() {
-    const candidates = [];
-    const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
-    for (const el of nodes) {
-      if (!isVisible(el)) continue;
-      const text = cleanSpace(el.innerText || el.textContent);
-      if (!text || text.length > 200) continue;
-      candidates.push({ el, text });
-    }
-    candidates.sort((a, b) => a.text.length - b.text.length);
-
-    for (const item of candidates) {
-      const secs = holdHygiene.parseHoldCountdownSeconds(item.text);
-      if (secs !== null) {
-        return secs;
-      }
-    }
-
-    if (document.body) {
-      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
-      if (bodyText) {
-        return holdHygiene.parseHoldCountdownSeconds(bodyText);
-      }
-    }
-    return null;
-  }
-
-  function checkCheckoutHoldState(options = {}) {
-    const captcha = detectCaptchaOrBlock();
-    if (captcha) {
-      return {
-        state: "CAPTCHA",
-        reason: captcha,
-        url: window.location.href || "",
-        detectedHoldSeconds: null
-      };
-    }
-
-    const url = window.location.href || "";
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
-    const detectedHoldSeconds = extractCheckoutHoldSeconds();
-    const evaluated = holdHygiene.evaluateCheckoutHoldState({
-      url,
-      bodyText,
-      nowMs: Date.now(),
-      holdDeadlineAtMs: options.holdDeadlineAtMs ?? null,
-      initialCheckoutUrl: options.initialCheckoutUrl || ""
-    });
-
-    return {
-      state: evaluated.state,
-      reason: evaluated.reason,
-      url,
-      detectedHoldSeconds
-    };
-  }
-
   async function handleOptionalSeatCountPrompt(seatCount) {
     const scope = findSeatCountModal();
     if (!scope) return false;
@@ -883,7 +776,16 @@
     );
     if (numBtn) {
       numBtn.click();
-      await sleep(120);
+      await waitFor(() => {
+        if (!findSeatCountModal() || document.querySelector(SEAT_NODE_SELECTOR)) return true;
+        return Array.from(scope.querySelectorAll('button, [role="button"]')).find(
+          (el) =>
+            isVisible(el) &&
+            /^(select seats|proceed|continue|confirm)$/i.test(cleanSpace(el.innerText)) &&
+            !el.hasAttribute("disabled") &&
+            el.getAttribute("aria-disabled") !== "true"
+        );
+      }, 500, 50);
     }
 
     const proceedBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find(
@@ -919,7 +821,9 @@
       if (!isSeatSelected(el)) {
         el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
         el.click();
-        await sleep(50);
+        if (!isSeatSelected(el)) {
+          await waitFor(() => isSeatSelected(el), 100, 50);
+        }
       }
     }
 
@@ -928,7 +832,9 @@
       const el = document.querySelector(`[data-ext-seat-id="${s.dom_id}"]`);
       if (el && !isSeatSelected(el)) {
         el.click();
-        await sleep(50);
+        if (!isSeatSelected(el)) {
+          await waitFor(() => isSeatSelected(el), 80, 50);
+        }
       }
     }
     return { ok: true };
@@ -954,7 +860,7 @@
         if (!txt) return false;
         return /\b(proceed|book|continue)\b/i.test(txt) && !/pay|upi|card|wallet|netbanking/i.test(txt);
       });
-    }, 5000, 120);
+    }, 5000, 50);
 
     if (!proceedBtn) {
       return { ok: false, reason: "Proceed button not visible or disabled after selecting seat(s)." };
@@ -962,47 +868,50 @@
     proceedBtn.click();
 
     const clickedInterstitials = new WeakSet();
-    const deadline = Date.now() + 12000;
-    while (Date.now() < deadline) {
-      const captcha = detectCaptchaOrBlock();
-      if (captcha) return { captcha };
+    const outcome = await waitFor(() => {
+      for (let hop = 0; hop < 4; hop++) {
+        const captcha = detectCaptchaOrBlock();
+        if (captcha) return { captcha };
 
-      const url = window.location.href || "";
-      const text = (document.body?.innerText || "").toLowerCase();
-      if (/log\s*in\s*or\s*sign\s*up|send otp via/i.test(text)) {
-        return { loginRequired: true };
-      }
+        const url = window.location.href || "";
+        const text = (document.body?.innerText || "").toLowerCase();
+        if (/log\s*in\s*or\s*sign\s*up|send otp via/i.test(text)) {
+          return { loginRequired: true };
+        }
 
-      const inlineErr = detectSeatMapError(text);
-      const isCheckoutUrl = /checkout|payment|order|summary|review/i.test(url);
-      if (inlineErr && !isCheckoutUrl) {
-        return { ok: false, reason: `Seat selection rejected by District: ${inlineErr}` };
-      }
+        const inlineErr = detectSeatMapError(text);
+        const isCheckoutUrl = /checkout|payment|order|summary|review/i.test(url);
+        if (inlineErr && !isCheckoutUrl) {
+          return { ok: false, reason: `Seat selection rejected by District: ${inlineErr}` };
+        }
 
-      const hasCheckoutUi = /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining/i.test(text);
+        const hasCheckoutUi = /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining/i.test(text);
+        const acceptOrSkip = Array.from(document.querySelectorAll("button")).find((b) => {
+          if (clickedInterstitials.has(b) || !isVisible(b)) return false;
+          const t = cleanSpace(b.innerText).toLowerCase();
+          if (/pay|upi|card|wallet|netbanking|confirm payment|place order/.test(t)) return false;
+          return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
+        });
 
-      const acceptOrSkip = Array.from(document.querySelectorAll("button")).find((b) => {
-        if (clickedInterstitials.has(b) || !isVisible(b)) return false;
-        const t = cleanSpace(b.innerText).toLowerCase();
-        if (/pay|upi|card|wallet|netbanking|confirm payment|place order/.test(t)) return false;
-        return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
-      });
+        if ((isCheckoutUrl || hasCheckoutUi) && !acceptOrSkip) {
+          return { ok: true, checkoutUrl: url };
+        }
+        if (acceptOrSkip) {
+          clickedInterstitials.add(acceptOrSkip);
+          acceptOrSkip.click();
+          continue;
+        }
+        if (isCheckoutUrl || hasCheckoutUi) {
+          return { ok: true, checkoutUrl: url };
+        }
+        return null;
+      }
+      return null;
+    }, 12000, 50);
 
-      if ((isCheckoutUrl || hasCheckoutUi) && !acceptOrSkip) {
-        return { ok: true, checkoutUrl: url };
-      }
-      if (acceptOrSkip) {
-        clickedInterstitials.add(acceptOrSkip);
-        acceptOrSkip.click();
-        await sleep(250);
-        continue;
-      }
-      if (isCheckoutUrl || hasCheckoutUi) {
-        return { ok: true, checkoutUrl: url };
-      }
-      await sleep(150);
+    if (outcome) {
+      return outcome;
     }
-
     return { ok: false, reason: `Timed out waiting for checkout confirmation (${window.location.href}).` };
   }
 
@@ -1012,7 +921,7 @@
       if (findSeatCountModal()) return "PROMPT";
       if (document.querySelector(SEAT_NODE_SELECTOR)) return "SEATS";
       return null;
-    }, 12000, 150);
+    }, 12000, 50);
 
     if (ready === "CAPTCHA") {
       return { status: "CAPTCHA", reason: detectCaptchaOrBlock(), url: window.location.href };
@@ -1024,7 +933,7 @@
         if (detectCaptchaOrBlock()) return "CAPTCHA";
         if (document.querySelector(SEAT_NODE_SELECTOR) && !findSeatCountModal()) return "SEATS";
         return null;
-      }, 10000, 150);
+      }, 10000, 50);
       if (loadedAfterPrompt === "CAPTCHA") {
         return { status: "CAPTCHA", reason: detectCaptchaOrBlock(), url: window.location.href };
       }
@@ -1033,7 +942,7 @@
     const hasSeatNodes = await waitFor(
       () => document.querySelector(SEAT_NODE_SELECTOR),
       4000,
-      150
+      50
     );
     if (!hasSeatNodes) {
       return { status: "NOT_OPEN_YET", detail: "Seat map did not render yet after clicking showtime" };
@@ -1110,8 +1019,27 @@
     });
 
     if (pillCandidates.length === 0) return false;
-    pillCandidates[0].click();
-    await sleep(350);
+    const targetPill = pillCandidates[0];
+    const getSessionsSignature = () =>
+      Array.from(document.querySelectorAll(SESSION_ROW_SELECTOR))
+        .map((r) => r.innerText || "")
+        .join("|");
+    const prevSignature = getSessionsSignature();
+
+    targetPill.click();
+    await waitFor(() => {
+      const nextSignature = getSessionsSignature();
+      if (nextSignature !== prevSignature) return true;
+      if (prevSignature === "") {
+        const cls = typeof targetPill.className === "string" ? targetPill.className : "";
+        return (
+          targetPill.getAttribute("aria-selected") === "true" ||
+          targetPill.getAttribute("aria-pressed") === "true" ||
+          /\b(active|selected)\b/i.test(cls)
+        );
+      }
+      return false;
+    }, 600, 50);
     return true;
   }
 
@@ -1152,7 +1080,7 @@
       return { status: "CAPTCHA", reason: captchaInitial, url: window.location.href };
     }
 
-    // Wait briefly for District SPA hydration
+    // Wait briefly for District SPA hydration (MutationObserver + 50ms polling)
     await waitFor(() => {
       if (detectCaptchaOrBlock()) return true;
       const transientNow = detectTransientPageError();
@@ -1164,7 +1092,7 @@
         return true;
       }
       return false;
-    }, softRefresh ? 2500 : 7500, 150);
+    }, softRefresh ? 2500 : 7500, 50);
 
     const captchaPostHydrate = detectCaptchaOrBlock();
     if (captchaPostHydrate) {
@@ -1216,12 +1144,23 @@
       const targetTab = matchedDate || dates.find((d) => d.is_active) || dates[dates.length - 1];
       const tabEl = targetTab ? document.querySelector(`[data-ext-date-idx="${targetTab.dom_idx}"]`) : null;
       if (tabEl) {
+        const getSessionSig = () =>
+          Array.from(document.querySelectorAll(`${SESSION_ROW_SELECTOR}, [data-time-selection]`))
+            .map((el) => el.innerText || "")
+            .join("|");
+        const prevSig = getSessionSig();
         tabEl.click();
-        await sleep(350);
+        if (prevSig) {
+          await waitFor(
+            () => detectCaptchaOrBlock() || getSessionSig() !== prevSig,
+            450,
+            50
+          );
+        }
         await waitFor(
           () => detectCaptchaOrBlock() || document.querySelector(`${SESSION_ROW_SELECTOR}, [data-time-selection]`),
-          3500,
-          150
+          1500,
+          50
         );
         const captchaAfterSoft = detectCaptchaOrBlock();
         if (captchaAfterSoft) {
@@ -1261,7 +1200,7 @@
         await waitFor(
           () => detectCaptchaOrBlock() || document.querySelector(`${SESSION_ROW_SELECTOR}, [data-time-selection]`),
           7500,
-          150
+          50
         );
       }
     }
@@ -1336,10 +1275,15 @@
     showEl.scrollIntoView({ behavior: "instant", block: "center" });
     showEl.click();
 
-    await sleep(250);
-    if (window.location.href !== preClickUrl && !document.querySelector(SEAT_NODE_SELECTOR)) {
-      await sleep(300);
-    }
+    await waitFor(
+      () =>
+        detectCaptchaOrBlock() ||
+        findSeatCountModal() ||
+        document.querySelector(SEAT_NODE_SELECTOR) ||
+        window.location.href !== preClickUrl,
+      1500,
+      50
+    );
 
     const seatOutcome = await completeSeatSelectionAndCheckout(config, showMeta);
     if (seatOutcome && typeof seatOutcome === "object") {
@@ -1443,6 +1387,7 @@
   }
 
   return {
+    waitFor,
     detectCaptchaOrBlock,
     detectTransientPageError,
     extractCheckoutHoldSeconds,
@@ -1453,6 +1398,8 @@
     extractSeatsSnapshot,
     handleOptionalSeatCountPrompt,
     isSeatSelected,
+    clickWinningSeats,
+    tryActivateFormatFilterTab,
     proceedToCheckoutStop,
     completeSeatSelectionAndCheckout,
     runPollStep

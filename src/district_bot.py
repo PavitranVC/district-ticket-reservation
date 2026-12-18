@@ -29,6 +29,7 @@ from src.notifier import (
     build_captcha_payload,
     build_hold_expired_payload,
     build_seat_locked_payload,
+    close_shared_http_client,
     send_all_notifications,
     send_ntfy,
 )
@@ -689,6 +690,73 @@ async def extract_checkout_hold_seconds(page: Page) -> int | None:
     return None
 
 
+async def _wait_for_dom_event(
+    page: Page,
+    predicate_body_js: str,
+    *,
+    arg: Any = None,
+    timeout_ms: int = 3500,
+    poll_ms: int = 50,
+) -> Any:
+    """Resolve the instant ``predicate_body_js`` returns truthy via MutationObserver + 50ms polling."""
+    if not hasattr(page, "wait_for_function"):
+        return None
+    eff_poll = max(10, int(poll_ms))
+    eff_timeout = max(0, int(timeout_ms))
+    script = f"""(payload) => new Promise((resolve) => {{
+        const pred = (arg) => {{ {predicate_body_js} }};
+        try {{
+            const immediate = pred(payload);
+            if (immediate) {{ resolve(immediate); return; }}
+        }} catch (_) {{}}
+        let settled = false;
+        let observer = null;
+        let intervalId = null;
+        let timeoutId = null;
+        const finish = (val) => {{
+            if (settled) return;
+            settled = true;
+            if (observer) {{ try {{ observer.disconnect(); }} catch (_) {{}} }}
+            if (intervalId !== null) clearInterval(intervalId);
+            if (timeoutId !== null) clearTimeout(timeoutId);
+            resolve(val);
+        }};
+        const check = () => {{
+            if (settled) return;
+            try {{
+                const v = pred(payload);
+                if (v) finish(v);
+            }} catch (_) {{}}
+        }};
+        if (typeof MutationObserver === 'function') {{
+            const target = document.documentElement || document.body;
+            if (target) {{
+                try {{
+                    observer = new MutationObserver(() => check());
+                    observer.observe(target, {{
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        characterData: true,
+                    }});
+                }} catch (_) {{
+                    observer = null;
+                }}
+            }}
+        }}
+        intervalId = setInterval(check, {eff_poll});
+        timeoutId = setTimeout(() => {{
+            let finalVal = null;
+            try {{ finalVal = pred(payload); }} catch (_) {{}}
+            finish(finalVal);
+        }}, {eff_timeout});
+    }})"""
+    try:
+        return await page.evaluate(script, arg)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _soft_refresh_movie_page(page: Page, cfg: BotConfig) -> bool:
     """Attempt an in-page date-tab re-click instead of full page.goto reload."""
     if not is_movie_detail_url(page.url or ""):
@@ -714,15 +782,43 @@ async def _soft_refresh_movie_page(page: Page, cfg: BotConfig) -> bool:
 
     target_pill = matched or next((p for p in date_pills if p.get("is_active")), date_pills[-1])
     try:
-        await page.locator(f'[data-bot-date-idx="{target_pill["dom_idx"]}"]').first.click()
-        await page.wait_for_timeout(350)
-        try:
-            await page.wait_for_selector(
-                'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]',
-                timeout=3500,
+        prev_sig = ""
+        if hasattr(page, "wait_for_function"):
+            prev_sig = str(
+                await page.evaluate(
+                    """() => Array.from(document.querySelectorAll(
+                        'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]'
+                    )).map(el => el.innerText || '').join('|')"""
+                )
+                or ""
             )
-        except PlaywrightTimeoutError:
-            pass
+        await page.locator(f'[data-bot-date-idx="{target_pill["dom_idx"]}"]').first.click()
+        if hasattr(page, "wait_for_function"):
+            if prev_sig:
+                await _wait_for_dom_event(
+                    page,
+                    """const cur = Array.from(document.querySelectorAll(
+                        'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]'
+                    )).map(el => el.innerText || '').join('|');
+                    return cur !== arg;""",
+                    arg=prev_sig,
+                    timeout_ms=500,
+                    poll_ms=50,
+                )
+            await _wait_for_dom_event(
+                page,
+                'return Boolean(document.querySelector(\'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]\'));',
+                timeout_ms=2500,
+                poll_ms=50,
+            )
+        else:
+            try:
+                await page.wait_for_selector(
+                    'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]',
+                    timeout=3500,
+                )
+            except PlaywrightTimeoutError:
+                pass
         return True
     except Exception as exc:  # noqa: BLE001
         logger.debug("Soft date-tab re-click fallback to full load: %s", exc)
@@ -886,6 +982,7 @@ async def run_login_flow(cfg: BotConfig) -> bool:
                     logger.warning("Reload check skipped (%s); verifying persisted profile on disk...", exc)
         finally:
             await context.close()
+            await close_shared_http_client()
 
         # Re-open context briefly to verify session truly persisted on disk in ./ff_profile
         verify_context = await _launch_firefox_context(p, cfg, headless_override=True)
@@ -921,7 +1018,12 @@ async def _discover_movie_url(page: Page, cfg: BotConfig, *, ignore_direct_url: 
 
     movies_home = f"{cfg.browser.base_url.rstrip('/')}/movies/"
     resp = await page.goto(movies_home, wait_until="domcontentloaded")
-    await page.wait_for_timeout(1200)
+    await _wait_for_dom_event(
+        page,
+        'return Boolean(document.querySelector(\'a[href*="/movies/"][href*="-MV"], #cf-challenge-running\'));',
+        timeout_ms=2500,
+        poll_ms=50,
+    )
     await _handle_captcha_if_present(page, cfg, http_status=resp.status if resp else None)
 
     links: list[dict[str, str]] = await page.evaluate(
@@ -1018,8 +1120,35 @@ async def _try_activate_format_filter_tab(page: Page, required_format: str | Non
     for pill in pills:
         if match_format(pill["text"], required_format):
             logger.info("Switching format filter tab to %r for target format %r", pill["text"], required_format)
+            prev_sig = ""
+            if hasattr(page, "wait_for_function"):
+                prev_sig = str(
+                    await page.evaluate(
+                        """() => Array.from(document.querySelectorAll(
+                            'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i]'
+                        )).map(el => el.innerText || '').join('|')"""
+                    )
+                    or ""
+                )
             await page.locator(f'[data-bot-fmt-idx="{pill["idx"]}"]').first.click()
-            await page.wait_for_timeout(350)
+            await _wait_for_dom_event(
+                page,
+                """const pillEl = document.querySelector(`[data-bot-fmt-idx="${arg.idx}"]`);
+                const cls = pillEl && typeof pillEl.className === 'string' ? pillEl.className : '';
+                const active = Boolean(pillEl && (
+                    pillEl.getAttribute('aria-selected') === 'true' ||
+                    pillEl.getAttribute('aria-pressed') === 'true' ||
+                    /\\b(active|selected)\\b/i.test(cls)
+                ));
+                const curSig = Array.from(document.querySelectorAll(
+                    'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i]'
+                )).map(el => el.innerText || '').join('|');
+                if (curSig !== arg.prevSig) return true;
+                return active && arg.prevSig === '' ? true : false;""",
+                arg={"idx": pill["idx"], "prevSig": prev_sig},
+                timeout_ms=600,
+                poll_ms=50,
+            )
             return True
     return False
 
@@ -1085,13 +1214,18 @@ async def _handle_optional_seat_count_prompt(page: Page, seat_count: int) -> Non
 
 async def _extract_and_score_seats(page: Page, cfg: BotConfig) -> SeatSelectionResult:
     """Run one single page.evaluate() DOM pass and score seats in Python."""
-    await page.wait_for_function(
-        """() => Boolean(
-            document.querySelector('span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span') ||
-            /how many seats|number of seats/i.test(document.body?.innerText || '')
-        )""",
-        timeout=15000,
-    )
+    if hasattr(page, "wait_for_function"):
+        ready = await _wait_for_dom_event(
+            page,
+            """return Boolean(
+                document.querySelector('span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span') ||
+                /how many seats|number of seats/i.test(document.body?.innerText || '')
+            );""",
+            timeout_ms=15000,
+            poll_ms=50,
+        )
+        if not ready:
+            raise PlaywrightTimeoutError("Timed out waiting for seat map or seat-count modal")
     await _handle_optional_seat_count_prompt(page, cfg.target.seat_count)
     await page.wait_for_selector(
         'span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span',
@@ -1207,11 +1341,35 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                 btn = page.locator('[data-bot-safe-next="1"]').first
                 await btn.evaluate("el => { el.setAttribute('data-bot-clicked', '1'); el.removeAttribute('data-bot-safe-next'); }")
                 await btn.click()
-                await asyncio.sleep(0.25)
+                if hasattr(page, "wait_for_function"):
+                    await _wait_for_dom_event(
+                        page,
+                        """const url = window.location.href || '';
+                        const text = (document.body?.innerText || '').toLowerCase();
+                        return url !== arg.url ||
+                            /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining|log\\s*in\\s*or\\s*sign\\s*up/i.test(text);""",
+                        arg={"url": state["url"]},
+                        timeout_ms=250,
+                        poll_ms=50,
+                    )
+                else:
+                    await asyncio.sleep(0.05)
                 continue
         if state["isCheckout"]:
             return True, "Seat locked at checkout/payment screen."
-        await asyncio.sleep(0.15)
+        if hasattr(page, "wait_for_function"):
+            await _wait_for_dom_event(
+                page,
+                """const url = window.location.href || '';
+                const text = (document.body?.innerText || '').toLowerCase();
+                return url !== arg.url ||
+                    /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining|log\\s*in\\s*or\\s*sign\\s*up|cannot leave a single|no longer available/i.test(text);""",
+                arg={"url": state["url"]},
+                timeout_ms=250,
+                poll_ms=50,
+            )
+        else:
+            await asyncio.sleep(0.05)
 
     return False, f"Timed out waiting for checkout confirmation (current url={page.url})."
 
@@ -1346,6 +1504,18 @@ async def run_booking_loop(
                                 seat_loc = page.locator(f'[data-bot-seat-id="{winner.seat.dom_id}"]').first
                                 await seat_loc.scroll_into_view_if_needed()
                                 await seat_loc.click()
+                                await _wait_for_dom_event(
+                                    page,
+                                    """const el = document.querySelector(`[data-bot-seat-id="${arg}"]`);
+                                    if (!el) return true;
+                                    const cls = typeof el.className === 'string' ? el.className : '';
+                                    return el.getAttribute('aria-selected') === 'true' ||
+                                        el.getAttribute('aria-pressed') === 'true' ||
+                                        /selected/i.test(cls);""",
+                                    arg=winner.seat.dom_id,
+                                    timeout_ms=200,
+                                    poll_ms=50,
+                                )
 
                                 if dry_run:
                                     shot = await _save_screenshot(page, cfg, "dry_run_seat")
@@ -1620,3 +1790,4 @@ async def run_booking_loop(
                 await asyncio.sleep(sleep_s)
         finally:
             await context.close()
+            await close_shared_http_client()

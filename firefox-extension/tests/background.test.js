@@ -441,7 +441,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     };
 
     const env = createMockEnvironment({ watcherConfig: fullBackupCfg });
+    let networkDelayMs = 0;
     const failingFetch = async (url, opts) => {
+      if (networkDelayMs > 0) {
+        await new Promise((r) => globalThis.setTimeout(r, networkDelayMs));
+      }
       env.fetchCalls.push({ url, opts });
       if (url.includes("discord.com")) {
         return { ok: false, status: 502 };
@@ -475,9 +479,12 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(testRes.backup.sentCount, 4);
     assert.equal(testRes.backup.failedCount, 1);
 
-    // SEAT_LOCKED focuses tab, plays chime, and fires ntfy + all 5 backup channels
+    // SEAT_LOCKED updates UI state & focuses tab IMMEDIATELY without blocking on slow network alerts
     env.fetchCalls.length = 0;
+    env.tabUpdates.length = 0;
     oscillatorsCreated.length = 0;
+    networkDelayMs = 60;
+    const tLockStart = Date.now();
     await controller.handleContentResult(
       {
         status: "SEAT_LOCKED",
@@ -496,7 +503,14 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
       7,
       0
     );
+    const lockUiElapsed = Date.now() - tLockStart;
+    assert.ok(lockUiElapsed < 45, `SEAT_LOCKED UI/focus blocked on network (${lockUiElapsed}ms)`);
+    assert.equal(controller.runtimeState.status, "HOLD_MONITORING");
+    assert.match(env.storageData.watcherState.statusText, /LOCKED/);
     assert.ok(env.tabUpdates.some((u) => u.id === 7 && u.patch.active === true));
+
+    await controller.flushPendingAlerts();
+    networkDelayMs = 0;
     assert.equal(oscillatorsCreated.length, 4);
     assert.equal(env.fetchCalls.length, 6);
 
@@ -509,6 +523,7 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
       7,
       0
     );
+    await controller.flushPendingAlerts();
     assert.equal(oscillatorsCreated.length, 0);
     assert.equal(env.fetchCalls.length, 6);
 
@@ -519,6 +534,7 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
       7,
       0
     );
+    await controller.flushPendingAlerts();
     assert.equal(env.fetchCalls.length, 6);
 
     // Tab fallback when background AudioContext is unavailable
@@ -537,5 +553,68 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
 
     controller.shutdown();
     fallbackCtrl.shutdown();
+  });
+
+  it("enforces strict https:// ntfyServer and rejects v1 remote commands when paired with dtk_ key", async () => {
+    const insecureEnv = createMockEnvironment({
+      watcherConfig: {
+        ntfyTopic: "my-dune-topic",
+        ntfyServer: "http://ntfy.sh",
+        remoteControlEnabled: true,
+        authKey: TEST_MASTER_KEY
+      }
+    });
+    const ctrl = createWatcherController({
+      browser: insecureEnv.fakeBrowser,
+      EventSource: insecureEnv.FakeEventSource,
+      fetch: insecureEnv.fakeFetch,
+      setTimeout: insecureEnv.fakeSetTimeout,
+      clearTimeout: insecureEnv.fakeClearTimeout
+    });
+    await ctrl.init();
+    assert.equal(insecureEnv.eventSources.length, 0);
+    assert.equal(insecureEnv.storageData.remoteState.status, "ERROR");
+
+    const startRes = await ctrl.startWatcher(insecureEnv.storageData.watcherConfig);
+    assert.equal(startRes.ok, false);
+    assert.match(startRes.error, /https:\/\//);
+
+    const testRes = await ctrl.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: insecureEnv.storageData.watcherConfig
+    });
+    assert.equal(testRes.ok, false);
+    assert.match(testRes.error, /https:\/\//);
+    ctrl.shutdown();
+
+    // Strict v2-only check on remote SSE message
+    const fixedNow = 1797300000000;
+    const secEnv = createMockEnvironment({
+      watcherConfig: {
+        ntfyTopic: "my-dune-topic",
+        ntfyServer: "https://ntfy.sh",
+        remoteControlEnabled: true,
+        authKey: TEST_MASTER_KEY
+      }
+    });
+    const secCtrl = createWatcherController({
+      browser: secEnv.fakeBrowser,
+      EventSource: secEnv.FakeEventSource,
+      fetch: secEnv.fakeFetch,
+      setTimeout: secEnv.fakeSetTimeout,
+      clearTimeout: secEnv.fakeClearTimeout,
+      now: () => fixedNow
+    });
+    await secCtrl.init();
+    secCtrl.runtimeState.status = "WATCHING";
+
+    const v1Cmd = await cryptoAuth.signEnvelope({ cmd: "STOP" }, TEST_MASTER_KEY, { version: 1, nowMs: fixedNow });
+    const v1Rejected = await secCtrl.handleRemoteSseMessage(
+      JSON.stringify({ id: "v1-cmd", event: "message", message: v1Cmd })
+    );
+    assert.equal(v1Rejected.ok, false);
+    assert.match(v1Rejected.reason, /strict v2/i);
+    assert.equal(secCtrl.runtimeState.status, "WATCHING");
+    secCtrl.shutdown();
   });
 });

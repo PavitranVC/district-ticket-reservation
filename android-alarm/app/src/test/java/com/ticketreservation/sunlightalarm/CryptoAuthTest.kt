@@ -49,6 +49,13 @@ class CryptoAuthTest {
         assertThrows(IllegalArgumentException::class.java) {
             CryptoAuth.parsePairingPayload("""{"v":2,"topic":"abc","key":"482910"}""")
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoAuth.parsePairingPayload("""{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","server":"http://ntfy.sh"}""")
+        }
+        val withHttps = CryptoAuth.parsePairingPayload(
+            """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","server":"https://ntfy.example.org/"}"""
+        )
+        assertEquals("https://ntfy.example.org", withHttps.server)
     }
 
     @Test
@@ -239,5 +246,108 @@ class CryptoAuthTest {
         assertTrue(verifiedV1.valid)
         assertEquals(1, verifiedV1.version)
         assertEquals("PVR Palazzo ₹508", verifiedV1.payload!!.getString("message"))
+    }
+
+    @Test
+    fun strictV2Only_rejectsLegacyV1ForMasterKeysAndAllowsExplicitOptOut() {
+        val now = 1_797_300_000_000L
+        val payload = JSONObject().put("title", "SEAT LOCKED")
+        val v1WithMaster = CryptoAuth.signEnvelope(
+            payload = payload,
+            secret = TEST_MASTER_KEY,
+            version = CryptoAuth.ENVELOPE_VERSION_V1,
+            nowMs = now
+        )
+        // dtk_ 256-bit key defaults strictV2Only = true -> rejects v1
+        val rejectedDefault = CryptoAuth.verifyEnvelope(v1WithMaster, secret = TEST_MASTER_KEY, nowMs = now)
+        assertFalse(rejectedDefault.valid)
+        assertTrue(rejectedDefault.reason.contains("Strict v2", ignoreCase = true))
+
+        // Explicit opt-out allows legacy v1 temporarily
+        val allowedOptOut = CryptoAuth.verifyEnvelope(
+            v1WithMaster,
+            secret = TEST_MASTER_KEY,
+            nowMs = now,
+            strictV2Only = false
+        )
+        assertTrue(allowedOptOut.valid)
+
+        // Legacy passphrase defaults strictV2Only = false, but explicit strictV2Only = true rejects v1
+        val v1WithPin = CryptoAuth.signEnvelope(
+            payload = payload,
+            secret = "482910",
+            version = CryptoAuth.ENVELOPE_VERSION_V1,
+            nowMs = now
+        )
+        assertTrue(CryptoAuth.verifyEnvelope(v1WithPin, secret = "482910", nowMs = now).valid)
+        assertFalse(
+            CryptoAuth.verifyEnvelope(v1WithPin, secret = "482910", nowMs = now, strictV2Only = true).valid
+        )
+    }
+
+    @Test
+    fun algorithmWhitelistAndContextBinding_preventDowngradeAndCrossChannelReplay() {
+        val now = 1_797_300_000_000L
+        val payload = JSONObject().put("title", "SEAT LOCKED")
+        val validV2 = CryptoAuth.signEnvelope(
+            payload = payload,
+            secret = TEST_MASTER_KEY,
+            nowMs = now,
+            topic = "my-alert-topic",
+            channel = "ntfy-alert"
+        )
+        val envObj = JSONObject(validV2)
+        assertTrue(envObj.has("ctx"))
+        assertEquals(CryptoAuth.computeContextTag("my-alert-topic", "ntfy-alert"), envObj.getString("ctx"))
+        assertFalse(validV2.contains("my-alert-topic"))
+        assertFalse(validV2.contains("ntfy-alert"))
+
+        val algNone = JSONObject(validV2).put("alg", "none").toString()
+        val noneRes = CryptoAuth.verifyEnvelope(algNone, secret = TEST_MASTER_KEY, nowMs = now)
+        assertFalse(noneRes.valid)
+        assertTrue(noneRes.reason.contains("none", ignoreCase = true))
+
+        val okCtx = CryptoAuth.verifyEnvelope(
+            validV2,
+            secret = TEST_MASTER_KEY,
+            nowMs = now,
+            expectedTopic = "my-alert-topic",
+            expectedChannel = "ntfy-alert",
+            requireContextBinding = true
+        )
+        assertTrue(okCtx.valid)
+
+        val wrongChannel = CryptoAuth.verifyEnvelope(
+            validV2,
+            secret = TEST_MASTER_KEY,
+            nowMs = now,
+            expectedTopic = "my-alert-topic",
+            expectedChannel = "remote-cmd",
+            requireContextBinding = true
+        )
+        assertFalse(wrongChannel.valid)
+        assertTrue(wrongChannel.reason.contains("context", ignoreCase = true))
+
+        val wrongTopic = CryptoAuth.verifyEnvelope(
+            validV2,
+            secret = TEST_MASTER_KEY,
+            nowMs = now,
+            expectedTopic = "other-topic",
+            expectedChannel = "ntfy-alert"
+        )
+        assertFalse(wrongTopic.valid)
+
+        // Missing ctx when requireContextBinding = true fails
+        val unbound = CryptoAuth.signEnvelope(payload = payload, secret = TEST_MASTER_KEY, nowMs = now)
+        assertFalse(
+            CryptoAuth.verifyEnvelope(
+                unbound,
+                secret = TEST_MASTER_KEY,
+                nowMs = now,
+                expectedTopic = "my-alert-topic",
+                expectedChannel = "ntfy-alert",
+                requireContextBinding = true
+            ).valid
+        )
     }
 }

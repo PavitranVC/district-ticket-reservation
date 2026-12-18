@@ -437,4 +437,37 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
     assert.equal(stepRes.url, "https://www.district.in/seat-layout/4dx-99");
     assert.equal(stepRes.showMeta.format, "4DX");
   });
+
+  it("fires waitFor immediately via MutationObserver on DOM mutation without wasted sleep", async () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/seat-layout/999" });
+    let observerCallback = null;
+    let disconnected = false;
+    globalThis.MutationObserver = class FakeMutationObserver {
+      constructor(cb) {
+        observerCallback = cb;
+      }
+      observe() {}
+      disconnect() {
+        disconnected = true;
+      }
+    };
+    try {
+      const content = require("../content.js");
+      let ready = false;
+      const t0 = Date.now();
+      const promise = content.waitFor(() => (ready ? "FOUND" : null), 3000, 50);
+      setTimeout(() => {
+        ready = true;
+        body.innerText = "Seats loaded";
+        if (observerCallback) observerCallback([]);
+      }, 5);
+      const val = await promise;
+      const elapsed = Date.now() - t0;
+      assert.equal(val, "FOUND");
+      assert.equal(disconnected, true);
+      assert.ok(elapsed < 100, `Expected immediate MutationObserver wakeup (<100ms), got ${elapsed}ms`);
+    } finally {
+      delete globalThis.MutationObserver;
+    }
+  });
 });

@@ -263,13 +263,25 @@ class MotoG54SimulationTest {
             start()
         }
         try {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                NtfyOneShotPoller.buildPollUrl(
+                    server = "http://127.0.0.1:${serverSocket.localPort}",
+                    topic = "district-palazzo-dune3-chennai-alert"
+                )
+            }
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                NtfyOneShotPoller.fetchPollLines("http://127.0.0.1:${serverSocket.localPort}/t/json?poll=1")
+            }
+
             val pollUrl = NtfyOneShotPoller.buildPollUrl(
-                server = "http://127.0.0.1:${serverSocket.localPort}",
+                server = "https://127.0.0.1:${serverSocket.localPort}",
                 topic = "district-palazzo-dune3-chennai-alert"
             )
             assertTrue(pollUrl.endsWith("/district-palazzo-dune3-chennai-alert/json?poll=1&since=15m"))
 
-            val lines = NtfyOneShotPoller.fetchPollLines(pollUrl)
+            val lines = NtfyOneShotPoller.fetchPollLinesWithOpener(pollUrl) { httpsUrl ->
+                java.net.URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as java.net.HttpURLConnection
+            }
             assertEquals("GET /district-palazzo-dune3-chennai-alert/json?poll=1&since=15m HTTP/1.1", capturedRequestLine.get())
             val replayCache = NonceReplayCache()
             val seenIds = LinkedHashSet<String>()

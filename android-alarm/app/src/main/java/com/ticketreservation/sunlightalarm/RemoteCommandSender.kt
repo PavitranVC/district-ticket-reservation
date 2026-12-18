@@ -44,7 +44,9 @@ object RemoteCommandSender {
         pin: String,
         nowMs: Long = System.currentTimeMillis(),
         nonce: String? = null,
-        iv: String? = null
+        iv: String? = null,
+        topic: String? = null,
+        channel: String? = null
     ): String {
         val normalizedCmd = normalizeCommand(cmd)
         val cleanKey = CryptoAuth.normalizeAuthKey(pin)
@@ -53,22 +55,23 @@ object RemoteCommandSender {
         val innerPayload = JSONObject()
         innerPayload.put("cmd", normalizedCmd)
         innerPayload.put("source", "android")
+        val cleanTopic = topic?.trim()?.takeIf { it.isNotEmpty() }
+        val effChannel = channel ?: if (cleanTopic != null) "remote-cmd" else null
         return CryptoAuth.signEnvelope(
             payload = innerPayload,
             secret = cleanKey,
             nowMs = nowMs,
             nonce = nonce,
-            iv = iv
+            iv = iv,
+            topic = cleanTopic,
+            channel = effChannel
         )
     }
 
     fun buildCommandUrl(server: String, commandTopic: String): String {
         val cleanServer = server.trim().trimEnd('/')
-        require(
-            cleanServer.startsWith("http://", ignoreCase = true) ||
-                cleanServer.startsWith("https://", ignoreCase = true)
-        ) {
-            "Invalid ntfy server URL: $server"
+        require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
+            "Remote command ntfy server URL must use https://: $server"
         }
         val cleanTopic = commandTopic.trim().trimStart('/')
         require(cleanTopic.isNotEmpty()) { "Command topic cannot be blank." }
@@ -82,17 +85,27 @@ object RemoteCommandSender {
         cmd: String,
         pin: String,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS
+    ): RemoteCommandResult = sendCommandSyncWithOpener(
+        server = server,
+        commandTopic = commandTopic,
+        cmd = cmd,
+        pin = pin,
+        timeoutMs = timeoutMs,
+        connectionOpener = null
+    )
+
+    internal fun sendCommandSyncWithOpener(
+        server: String,
+        commandTopic: String,
+        cmd: String,
+        pin: String,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        connectionOpener: ((String) -> HttpURLConnection)? = null
     ): RemoteCommandResult {
         val normalizedCmd = try {
             normalizeCommand(cmd)
         } catch (e: IllegalArgumentException) {
             return RemoteCommandResult(false, 0, cmd.trim(), commandTopic.trim(), e.message ?: "Invalid command")
-        }
-
-        val payload = try {
-            buildCommandPayload(normalizedCmd, pin)
-        } catch (e: IllegalArgumentException) {
-            return RemoteCommandResult(false, 0, normalizedCmd, commandTopic.trim(), e.message ?: "Pair phone key first")
         }
 
         val cleanTopic = commandTopic.trim().trimStart('/')
@@ -102,9 +115,21 @@ object RemoteCommandSender {
             return RemoteCommandResult(false, 0, normalizedCmd, cleanTopic, e.message ?: "Invalid URL")
         }
 
+        val payload = try {
+            buildCommandPayload(
+                cmd = normalizedCmd,
+                pin = pin,
+                topic = cleanTopic,
+                channel = "remote-cmd"
+            )
+        } catch (e: IllegalArgumentException) {
+            return RemoteCommandResult(false, 0, normalizedCmd, cleanTopic, e.message ?: "Pair phone key first")
+        }
+
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            conn = (connectionOpener?.invoke(urlString)
+                ?: (URL(urlString).openConnection() as HttpURLConnection)).apply {
                 requestMethod = "POST"
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

@@ -2,6 +2,7 @@ package com.ticketreservation.sunlightalarm
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.security.GeneralSecurityException
 
 object AlarmPreferences {
     private const val PREFS_NAME = "sunlight_alarm_prefs"
@@ -10,12 +11,14 @@ object AlarmPreferences {
     private const val KEY_STATUS = "listener_status"
     private const val KEY_STATUS_DETAIL = "listener_status_detail"
     private const val KEY_LAST_EVENT = "last_event_summary"
-    private const val KEY_AUTH_KEY = "auth_key"
-    private const val KEY_REMOTE_PIN = "remote_pin"
+    internal const val KEY_AUTH_KEY = "auth_key"
+    internal const val KEY_REMOTE_PIN = "remote_pin"
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_RECENT_ALERT_IDS = "recent_alert_ids"
     private const val KEY_TOPIC_LOCKED = "topic_locked"
     private const val KEY_REQUIRE_SIGNED_ALERTS = "require_signed_alerts"
+    internal const val KEY_STRICT_V2_ONLY = "strict_v2_only"
+    internal const val KEY_SCREEN_PRIVACY = "screen_privacy"
     private const val KEY_SEEN_NONCES = "seen_nonces"
     private const val KEY_LAST_KEEPALIVE_EPOCH_MS = "last_keepalive_epoch_ms"
     private const val MAX_PERSISTED_NONCES = 200
@@ -74,25 +77,85 @@ object AlarmPreferences {
         prefs(context).edit().putLong(KEY_LAST_KEEPALIVE_EPOCH_MS, epochMs.coerceAtLeast(0L)).apply()
     }
 
-    fun getAuthKey(context: Context): String {
-        val sp = prefs(context)
+    fun getAuthKey(context: Context): String =
+        getAuthKey(prefs(context), KeystoreHelper.getWrapper())
+
+    internal fun getAuthKey(
+        sp: SharedPreferences,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper()
+    ): String {
         val primary = (sp.getString(KEY_AUTH_KEY, "") ?: "").trim()
         val legacy = (sp.getString(KEY_REMOTE_PIN, "") ?: "").trim()
         val chosen = primary.ifEmpty { legacy }
-        return CryptoAuth.normalizeAuthKey(chosen)
+        if (chosen.isEmpty()) return ""
+
+        if (wrapper.isWrapped(chosen)) {
+            return try {
+                val decrypted = CryptoAuth.normalizeAuthKey(wrapper.decrypt(chosen))
+                if (legacy.isNotEmpty()) {
+                    sp.edit().remove(KEY_REMOTE_PIN).commit()
+                }
+                decrypted
+            } catch (_: GeneralSecurityException) {
+                ""
+            } catch (_: IllegalArgumentException) {
+                ""
+            } catch (_: RuntimeException) {
+                ""
+            }
+        }
+
+        // Seamless migration from unencrypted auth_key / remote_pin into Keystore-wrapped storage.
+        val plain = CryptoAuth.normalizeAuthKey(chosen)
+        if (plain.isNotEmpty()) {
+            try {
+                val wrapped = wrapper.encrypt(plain)
+                sp.edit()
+                    .putString(KEY_AUTH_KEY, wrapped)
+                    .remove(KEY_REMOTE_PIN)
+                    .commit()
+            } catch (_: GeneralSecurityException) {
+                // Keep plaintext fallback readable if Keystore is unavailable on this runtime.
+            } catch (_: RuntimeException) {
+                // Fallback for environments without AndroidKeyStore (e.g., plain JVM tests).
+            }
+        }
+        return plain
     }
 
-    fun setAuthKey(context: Context, key: String): String {
+    fun setAuthKey(context: Context, key: String): String =
+        setAuthKey(prefs(context), key, KeystoreHelper.getWrapper())
+
+    internal fun setAuthKey(
+        sp: SharedPreferences,
+        key: String,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper()
+    ): String {
         val cleaned = CryptoAuth.normalizeAuthKey(key)
-        prefs(context).edit()
-            .putString(KEY_AUTH_KEY, cleaned)
-            .putString(KEY_REMOTE_PIN, cleaned)
+        if (cleaned.isEmpty()) {
+            clearAuthKey(sp)
+            return ""
+        }
+        val toStore = try {
+            wrapper.encrypt(cleaned)
+        } catch (_: GeneralSecurityException) {
+            cleaned
+        } catch (_: RuntimeException) {
+            cleaned
+        }
+        sp.edit()
+            .putString(KEY_AUTH_KEY, toStore)
+            .remove(KEY_REMOTE_PIN)
             .commit()
         return cleaned
     }
 
     fun clearAuthKey(context: Context) {
-        prefs(context).edit()
+        clearAuthKey(prefs(context))
+    }
+
+    internal fun clearAuthKey(sp: SharedPreferences) {
+        sp.edit()
             .remove(KEY_AUTH_KEY)
             .remove(KEY_REMOTE_PIN)
             .commit()
@@ -116,6 +179,34 @@ object AlarmPreferences {
 
     fun setRequireSignedAlerts(context: Context, required: Boolean) {
         prefs(context).edit().putBoolean(KEY_REQUIRE_SIGNED_ALERTS, required).apply()
+    }
+
+    fun isStrictV2Only(context: Context): Boolean =
+        isStrictV2Only(prefs(context), KeystoreHelper.getWrapper())
+
+    internal fun isStrictV2Only(
+        sp: SharedPreferences,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper()
+    ): Boolean {
+        if (sp.contains(KEY_STRICT_V2_ONLY)) {
+            return sp.getBoolean(KEY_STRICT_V2_ONLY, true)
+        }
+        return CryptoAuth.isMasterKeyFormat(getAuthKey(sp, wrapper))
+    }
+
+    fun setStrictV2Only(context: Context, strict: Boolean) {
+        setStrictV2Only(prefs(context), strict)
+    }
+
+    internal fun setStrictV2Only(sp: SharedPreferences, strict: Boolean) {
+        sp.edit().putBoolean(KEY_STRICT_V2_ONLY, strict).apply()
+    }
+
+    fun isScreenPrivacyEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SCREEN_PRIVACY, false)
+
+    fun setScreenPrivacyEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SCREEN_PRIVACY, enabled).apply()
     }
 
     @Synchronized

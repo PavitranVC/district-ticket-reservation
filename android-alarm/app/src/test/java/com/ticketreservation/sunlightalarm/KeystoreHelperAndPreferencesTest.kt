@@ -1,0 +1,238 @@
+package com.ticketreservation.sunlightalarm
+
+import android.content.SharedPreferences
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.security.GeneralSecurityException
+
+class KeystoreHelperAndPreferencesTest {
+
+    companion object {
+        private const val TEST_MASTER_KEY =
+            "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+
+        override fun getString(key: String?, defValue: String?): String? =
+            (data[key] as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? MutableSet<String>)?.let { LinkedHashSet(it) } ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int =
+            (data[key] as? Int) ?: defValue
+
+        override fun getLong(key: String?, defValue: Long): Long =
+            (data[key] as? Long) ?: defValue
+
+        override fun getFloat(key: String?, defValue: Float): Float =
+            (data[key] as? Float) ?: defValue
+
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (data[key] as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private var clearRequested = false
+            private val pending = LinkedHashMap<String, Any?>()
+            private val removals = LinkedHashSet<String>()
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = values?.let { LinkedHashSet(it) }
+                }
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    removals.remove(key)
+                    pending[key] = value
+                }
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) {
+                    pending.remove(key)
+                    removals.add(key)
+                }
+            }
+
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearRequested = true
+                pending.clear()
+                removals.clear()
+            }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearRequested) {
+                    data.clear()
+                }
+                for (k in removals) {
+                    data.remove(k)
+                }
+                for ((k, v) in pending) {
+                    if (v == null) {
+                        data.remove(k)
+                    } else {
+                        data[k] = v
+                    }
+                }
+            }
+        }
+
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?
+        ) = Unit
+    }
+
+    @Test
+    fun aesGcmSecretKeyWrapper_encryptsRandomlyDecryptsAndRejectsTampering() {
+        val wrapper1 = AesGcmSecretKeyWrapper.generateRandom()
+        val wrapper2 = AesGcmSecretKeyWrapper.generateRandom()
+
+        val wrappedA = wrapper1.encrypt(TEST_MASTER_KEY)
+        val wrappedB = wrapper1.encrypt(TEST_MASTER_KEY)
+
+        assertTrue(wrapper1.isWrapped(wrappedA))
+        assertTrue(wrappedA.startsWith(KeystoreCipherCodec.PREFIX))
+        assertFalse(wrappedA.contains(TEST_MASTER_KEY))
+        assertFalse(wrappedA.contains("dtk_"))
+        assertNotEquals("Randomized IV must produce distinct ciphertexts", wrappedA, wrappedB)
+        assertEquals(TEST_MASTER_KEY, wrapper1.decrypt(wrappedA))
+        assertEquals(TEST_MASTER_KEY, wrapper1.decrypt(wrappedB))
+
+        // Different key fails GCM tag verification
+        assertThrows(GeneralSecurityException::class.java) {
+            wrapper2.decrypt(wrappedA)
+        }
+
+        // Tampered ciphertext fails GCM tag verification
+        val tampered = wrappedA.dropLast(2) + if (wrappedA.endsWith("AA")) "BB" else "AA"
+        assertThrows(GeneralSecurityException::class.java) {
+            wrapper1.decrypt(tampered)
+        }
+    }
+
+    @Test
+    fun alarmPreferences_wrapsAuthKeyAtRestAndMigratesLegacyPlaintext() {
+        val wrapper = AesGcmSecretKeyWrapper.generateRandom()
+        val sp = InMemorySharedPreferences()
+
+        val stored = AlarmPreferences.setAuthKey(sp, "  ${TEST_MASTER_KEY.uppercase()} ", wrapper)
+        assertEquals(TEST_MASTER_KEY, stored)
+
+        val rawAtRest = sp.getString(AlarmPreferences.KEY_AUTH_KEY, null)
+        assertTrue(wrapper.isWrapped(rawAtRest))
+        assertFalse(rawAtRest!!.contains(TEST_MASTER_KEY))
+        assertNull("Legacy plaintext remote_pin must not remain on disk", sp.getString(AlarmPreferences.KEY_REMOTE_PIN, null))
+        assertEquals(TEST_MASTER_KEY, AlarmPreferences.getAuthKey(sp, wrapper))
+
+        // Simulate upgrade from legacy plaintext stored under remote_pin only
+        val legacySp = InMemorySharedPreferences()
+        legacySp.edit().putString(AlarmPreferences.KEY_REMOTE_PIN, TEST_MASTER_KEY.uppercase()).commit()
+
+        val migrated = AlarmPreferences.getAuthKey(legacySp, wrapper)
+        assertEquals(TEST_MASTER_KEY, migrated)
+        val upgradedRaw = legacySp.getString(AlarmPreferences.KEY_AUTH_KEY, null)
+        assertTrue("Legacy key must auto-migrate to wrapped storage on read", wrapper.isWrapped(upgradedRaw))
+        assertNull(legacySp.getString(AlarmPreferences.KEY_REMOTE_PIN, null))
+        assertEquals(TEST_MASTER_KEY, AlarmPreferences.getAuthKey(legacySp, wrapper))
+    }
+
+    @Test
+    fun alarmPreferences_handlesCorruptWrappedKeyFailClosedAndKeystoreUnavailableFallback() {
+        val wrapper = AesGcmSecretKeyWrapper.generateRandom()
+        val sp = InMemorySharedPreferences()
+        sp.edit().putString(AlarmPreferences.KEY_AUTH_KEY, "ks1:AAAA:BBBB").commit()
+
+        assertEquals(
+            "Corrupt wrapped key must fail closed rather than crash",
+            "",
+            AlarmPreferences.getAuthKey(sp, wrapper)
+        )
+
+        val brokenWrapper = object : SecretKeyWrapper {
+            override fun encrypt(plaintext: String): String {
+                throw GeneralSecurityException("Simulated Keystore unavailable")
+            }
+
+            override fun decrypt(ciphertext: String): String {
+                throw GeneralSecurityException("Simulated Keystore unavailable")
+            }
+
+            override fun isWrapped(value: String?): Boolean = KeystoreCipherCodec.isWrapped(value)
+        }
+        val fallbackSp = InMemorySharedPreferences()
+        val saved = AlarmPreferences.setAuthKey(fallbackSp, TEST_MASTER_KEY, brokenWrapper)
+        assertEquals(TEST_MASTER_KEY, saved)
+        assertEquals(TEST_MASTER_KEY, AlarmPreferences.getAuthKey(fallbackSp, brokenWrapper))
+    }
+
+    @Test
+    fun strictV2Only_defaultsTrueForMasterKeyAndFalseForLegacyPinWithExplicitOverride() {
+        val wrapper = AesGcmSecretKeyWrapper.generateRandom()
+
+        val masterSp = InMemorySharedPreferences()
+        AlarmPreferences.setAuthKey(masterSp, TEST_MASTER_KEY, wrapper)
+        assertTrue("dtk_ master key must default to strictV2Only=true", AlarmPreferences.isStrictV2Only(masterSp, wrapper))
+
+        AlarmPreferences.setStrictV2Only(masterSp, false)
+        assertFalse(AlarmPreferences.isStrictV2Only(masterSp, wrapper))
+
+        val legacySp = InMemorySharedPreferences()
+        AlarmPreferences.setAuthKey(legacySp, "482910", wrapper)
+        assertFalse("Legacy PIN must default to strictV2Only=false", AlarmPreferences.isStrictV2Only(legacySp, wrapper))
+
+        AlarmPreferences.setStrictV2Only(legacySp, true)
+        assertTrue(AlarmPreferences.isStrictV2Only(legacySp, wrapper))
+    }
+}

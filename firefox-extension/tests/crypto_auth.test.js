@@ -37,6 +37,13 @@ describe("CryptoAuth v2 AES-256-GCM+HMAC-SHA256, 256-bit Master Keys, & PQC disp
     assert.equal(parsedBare.key, TEST_MASTER_KEY);
 
     assert.throws(() => cryptoAuth.parsePairingPayload('{"v":2,"topic":"abc","key":"482910"}'), /dtk_/);
+    assert.throws(
+      () =>
+        cryptoAuth.parsePairingPayload(
+          JSON.stringify({ v: 2, topic: "abc", key: TEST_MASTER_KEY, server: "http://ntfy.sh" })
+        ),
+      /https:\/\//
+    );
   });
 
   it("encrypts and verifies v2 AES-256-GCM+HMAC-SHA256 envelopes with zero plaintext leakage", async () => {
@@ -188,6 +195,86 @@ describe("CryptoAuth v2 AES-256-GCM+HMAC-SHA256, 256-bit Master Keys, & PQC disp
     );
     assert.equal(unknownVerify.valid, false);
     assert.match(unknownVerify.reason, /Unsupported algorithm/);
+
+    const noneVerify = await cryptoAuth.verifyEnvelope(
+      {
+        v: 2,
+        alg: "none",
+        ts: 1797300000000,
+        nonce: "0123456789abcdef0123456789abcdef",
+        iv: "aabbccddeeff001122334455",
+        ct: "AAAA",
+        sig: "a".repeat(64)
+      },
+      TEST_MASTER_KEY,
+      { nowMs: 1797300000000 }
+    );
+    assert.equal(noneVerify.valid, false);
+    assert.match(noneVerify.reason, /forbidden/i);
+  });
+
+  it("enforces strictV2Only for dtk_ keys and verifies topic/channel context binding", async () => {
+    const now = 1797300000000;
+    const v1WithMaster = await cryptoAuth.signEnvelope({ cmd: "STOP" }, TEST_MASTER_KEY, { version: 1, nowMs: now });
+    const strictReject = await cryptoAuth.verifyEnvelope(v1WithMaster, TEST_MASTER_KEY, { nowMs: now });
+    assert.equal(strictReject.valid, false);
+    assert.match(strictReject.reason, /strict v2/i);
+
+    const relaxedOk = await cryptoAuth.verifyEnvelope(v1WithMaster, TEST_MASTER_KEY, {
+      nowMs: now,
+      strictV2Only: false
+    });
+    assert.equal(relaxedOk.valid, true);
+
+    const v1WithPin = await cryptoAuth.signEnvelope({ cmd: "STOP" }, "482910", { version: 1, nowMs: now });
+    assert.equal(
+      (await cryptoAuth.verifyEnvelope(v1WithPin, "482910", { nowMs: now, rejectLegacyV1: true })).valid,
+      false
+    );
+
+    const bound = await cryptoAuth.signEnvelope(
+      { title: "SEAT LOCKED", message: "G10" },
+      TEST_MASTER_KEY,
+      { nowMs: now, topic: "Secret-Dune-Topic", channel: "ntfy-alert" }
+    );
+    assert.equal(bound.includes("Secret-Dune-Topic"), false);
+    assert.equal(bound.includes("ntfy-alert"), false);
+
+    assert.equal(
+      (
+        await cryptoAuth.verifyEnvelope(bound, TEST_MASTER_KEY, {
+          nowMs: now,
+          expectedTopic: "Secret-Dune-Topic",
+          expectedChannel: "ntfy-alert",
+          requireContextBinding: true
+        })
+      ).valid,
+      true
+    );
+    assert.equal(
+      (
+        await cryptoAuth.verifyEnvelope(bound, TEST_MASTER_KEY, {
+          nowMs: now,
+          expectedTopic: "Wrong-Topic",
+          expectedChannel: "ntfy-alert"
+        })
+      ).valid,
+      false
+    );
+    assert.equal(
+      (
+        await cryptoAuth.verifyEnvelope(bound, TEST_MASTER_KEY, {
+          nowMs: now,
+          expectedTopic: "Secret-Dune-Topic",
+          expectedChannel: "remote-cmd"
+        })
+      ).valid,
+      false
+    );
+
+    const tamperedCtx = JSON.parse(bound);
+    tamperedCtx.ctx = "0".repeat(16);
+    assert.equal((await cryptoAuth.verifyEnvelope(tamperedCtx, TEST_MASTER_KEY, { nowMs: now })).valid, false);
   });
 
   it("verifies secrets using constant-time byte comparison", async () => {

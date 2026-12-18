@@ -154,6 +154,7 @@
     remoteControlEnabled: true,
     authKey: "",
     remotePin: "",
+    strictV2Only: true,
     topicLocked: false,
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert",
@@ -209,6 +210,17 @@
       return fallback;
     }
     return Boolean(rawVal);
+  }
+
+  function isStrictHttpsUrl(url) {
+    const clean = String(url || "").trim();
+    if (!clean || /\s/.test(clean)) return false;
+    try {
+      const parsed = new URL(clean);
+      return parsed.protocol === "https:" && Boolean(parsed.hostname);
+    } catch (_) {
+      return false;
+    }
   }
 
   function sanitizeNtfyTopic(raw) {
@@ -287,13 +299,25 @@
     merged.authKey = effKey;
     merged.remotePin = effKey;
 
+    const hasStrictV2 = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "strictV2Only");
+    const hasRejectV1 = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "rejectLegacyV1");
+    const defaultStrictV2 = /^dtk_[0-9a-f]{64}$/i.test(effKey);
+    if (hasRejectV1) {
+      merged.strictV2Only = parseBooleanFlag(rawConfig.rejectLegacyV1, defaultStrictV2);
+    } else if (hasStrictV2) {
+      merged.strictV2Only = parseBooleanFlag(rawConfig.strictV2Only, defaultStrictV2);
+    } else {
+      merged.strictV2Only = defaultStrictV2;
+    }
+
     const hasTopicLocked = rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "topicLocked");
     merged.topicLocked = parseBooleanFlag(
       hasTopicLocked ? rawConfig.topicLocked : DEFAULT_CONFIG.topicLocked,
       DEFAULT_CONFIG.topicLocked
     );
 
-    merged.ntfyServer = String(merged.ntfyServer || DEFAULT_CONFIG.ntfyServer).trim().replace(/\/+$/, "") || DEFAULT_CONFIG.ntfyServer;
+    const rawServer = String(merged.ntfyServer ?? "").trim().replace(/\/+$/, "");
+    merged.ntfyServer = rawServer || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
 
     const hasBoolFlag = (key) => rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, key);
@@ -413,6 +437,7 @@
     DEFAULT_CONFIG,
     generateAuthKey,
     generateRemotePin,
+    isStrictHttpsUrl,
     sanitizeNtfyTopic,
     normalizeConfig,
     getTheatresByRegion,

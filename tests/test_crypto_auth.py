@@ -78,6 +78,10 @@ class TestCryptoAuth:
 
         with pytest.raises(ValueError):
             parse_pairing_payload('{"v":2,"topic":"abc","key":"123456"}')
+        with pytest.raises(ValueError, match="https://"):
+            parse_pairing_payload(
+                json.dumps({"v": 2, "topic": "abc", "key": TEST_MASTER_KEY, "server": "http://ntfy.sh"})
+            )
 
     def test_sign_and_verify_v2_encrypted_envelope_with_master_key_and_legacy_pin(self) -> None:
         clear_key_cache()
@@ -210,6 +214,90 @@ class TestCryptoAuth:
         assert bad_res.valid is False
         assert "Unsupported algorithm" in bad_res.reason
 
+        none_env = dict(pqc_env, alg="none")
+        none_res = verify_envelope(none_env, TEST_MASTER_KEY, now_ms=1_797_300_000_000)
+        assert none_res.valid is False
+        assert "forbidden" in none_res.reason.lower()
+
+    def test_strict_v2_only_rejects_v1_with_master_key_and_context_binding_prevents_cross_topic_replay(self) -> None:
+        now_ms = 1_797_300_000_000
+        payload = {"cmd": "STOP", "source": "android"}
+
+        # v1 envelope signed with dtk_ master key must be rejected by default (strict_v2_only defaults True for dtk_)
+        v1_with_master = sign_envelope(payload, TEST_MASTER_KEY, version=ENVELOPE_VERSION_V1, now_ms=now_ms)
+        strict_res = verify_envelope(v1_with_master, TEST_MASTER_KEY, now_ms=now_ms)
+        assert strict_res.valid is False
+        assert "strict v2" in strict_res.reason.lower()
+
+        # Explicitly disabling strict_v2_only allows legacy verification if ever needed
+        relaxed_res = verify_envelope(v1_with_master, TEST_MASTER_KEY, now_ms=now_ms, strict_v2_only=False)
+        assert relaxed_res.valid is True
+
+        # Explicitly enabling strict_v2_only also rejects v1 even for a short legacy PIN
+        v1_with_pin = sign_envelope(payload, "482910", version=ENVELOPE_VERSION_V1, now_ms=now_ms)
+        assert verify_envelope(v1_with_pin, "482910", now_ms=now_ms, strict_v2_only=True).valid is False
+
+        # Topic + channel context binding without plaintext topic leak
+        bound_env = sign_envelope(
+            {"title": "SEAT LOCKED", "message": "G10"},
+            TEST_MASTER_KEY,
+            now_ms=now_ms,
+            topic="Secret-Dune-Topic",
+            channel="ntfy-alert",
+        )
+        assert "Secret-Dune-Topic" not in bound_env
+        assert "ntfy-alert" not in bound_env
+
+        assert (
+            verify_envelope(
+                bound_env,
+                TEST_MASTER_KEY,
+                now_ms=now_ms,
+                expected_topic="Secret-Dune-Topic",
+                expected_channel="ntfy-alert",
+                require_context_binding=True,
+            ).valid
+            is True
+        )
+        assert (
+            verify_envelope(
+                bound_env,
+                TEST_MASTER_KEY,
+                now_ms=now_ms,
+                expected_topic="Wrong-Topic",
+                expected_channel="ntfy-alert",
+            ).valid
+            is False
+        )
+        assert (
+            verify_envelope(
+                bound_env,
+                TEST_MASTER_KEY,
+                now_ms=now_ms,
+                expected_topic="Secret-Dune-Topic",
+                expected_channel="remote-cmd",
+            ).valid
+            is False
+        )
+
+        # Tampering ctx fails MAC/AAD
+        tampered_ctx = json.loads(bound_env)
+        tampered_ctx["ctx"] = "0" * 16
+        assert verify_envelope(tampered_ctx, TEST_MASTER_KEY, now_ms=now_ms).valid is False
+
+        # Golden v2 vector without ctx still verifies unless require_context_binding=True
+        assert verify_envelope(GOLDEN_V2_ENV, TEST_MASTER_KEY, now_ms=1_797_300_000_000, expected_topic="t").valid is True
+        assert (
+            verify_envelope(
+                GOLDEN_V2_ENV,
+                TEST_MASTER_KEY,
+                now_ms=1_797_300_000_000,
+                expected_topic="t",
+                require_context_binding=True,
+            ).valid
+            is False
+        )
+
     def test_cross_platform_golden_v2_and_legacy_v1_vectors_match_js_and_kotlin(self) -> None:
         payload = {
             "title": "SEAT LOCKED",
@@ -317,9 +405,24 @@ class TestSignedNotifierPayloads:
             assert env_obj["v"] == 2
             assert env_obj["alg"] == ALG_AES_GCM_HMAC_SHA256
 
-            verified = verify_envelope(p.body, TEST_MASTER_KEY)
+            verified = verify_envelope(
+                p.body,
+                TEST_MASTER_KEY,
+                expected_topic="encrypted-topic",
+                expected_channel="ntfy-alert",
+                require_context_binding=True,
+            )
             assert verified.valid is True
             assert verified.payload is not None
             assert verified.payload["source"] == "python-bot"
             assert verified.payload["title"]
             assert verified.payload["message"]
+            assert (
+                verify_envelope(
+                    p.body,
+                    TEST_MASTER_KEY,
+                    expected_topic="other-topic",
+                    expected_channel="ntfy-alert",
+                ).valid
+                is False
+            )

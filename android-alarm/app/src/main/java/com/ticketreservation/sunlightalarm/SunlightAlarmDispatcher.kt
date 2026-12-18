@@ -38,7 +38,7 @@ object SunlightAlarmDispatcher {
     private var seededFromPrefs = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val checkoutUrlRegex = Regex("""https?://[^\s<>"')\]]+""")
+    private val checkoutUrlRegex = Regex("""https://[^\s<>"')\]]+""")
 
     fun ensureNotificationChannels(context: Context) {
         val appContext = context.applicationContext
@@ -100,12 +100,17 @@ object SunlightAlarmDispatcher {
             ensureSeededLocked(appContext)
             val remotePin = AlarmPreferences.getRemotePin(appContext)
             val requireSigned = AlarmPreferences.isRequireSignedAlerts(appContext)
+            val strictV2Only = AlarmPreferences.isStrictV2Only(appContext)
+            val topic = AlarmPreferences.getTopic(appContext)
             val parsed = NtfyEventFilter.parseAndFilter(
                 jsonLine = jsonLine,
                 remotePin = remotePin,
                 requireSignedAlerts = requireSigned,
                 replayCache = nonceReplayCache,
                 maxClockSkewMs = maxClockSkewMs,
+                strictV2Only = strictV2Only,
+                expectedTopic = topic,
+                expectedChannel = "ntfy-alert",
                 onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(appContext, nonce) }
             ) ?: return null
 
@@ -137,11 +142,16 @@ object SunlightAlarmDispatcher {
             ensureSeededLocked(appContext)
             val authKey = AlarmPreferences.getAuthKey(appContext)
             if (authKey.isEmpty()) return null
+            val strictV2Only = AlarmPreferences.isStrictV2Only(appContext)
+            val topic = AlarmPreferences.getTopic(appContext)
             val verification = CryptoAuth.verifyEnvelope(
                 envelopeJson = envelopeJson,
                 secret = authKey,
                 replayCache = nonceReplayCache,
-                maxClockSkewMs = maxClockSkewMs
+                maxClockSkewMs = maxClockSkewMs,
+                strictV2Only = strictV2Only,
+                expectedTopic = topic,
+                expectedChannel = "ntfy-alert"
             )
             if (!verification.valid || verification.payload == null) return null
             AlarmPreferences.recordSeenNonce(appContext, verification.nonce)
@@ -159,7 +169,7 @@ object SunlightAlarmDispatcher {
             val clickUrl = payloadObj.optString("click", "").trim()
                 .ifBlank { payloadObj.optString("clickUrl", "").trim() }
                 .ifBlank { checkoutUrlRegex.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?').orEmpty() }
-                .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                .takeIf { CryptoAuth.isStrictHttpsUrl(it) }
 
             NtfyAlarmPayload(
                 id = "",

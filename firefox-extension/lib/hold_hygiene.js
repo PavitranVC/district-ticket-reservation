@@ -338,7 +338,12 @@
     const verification = await cryptoAuth.verifyEnvelope(signedEnvelopeInput, cleanExpected, {
       replayCache: options.replayCache || null,
       nowMs: options.nowMs !== undefined ? options.nowMs : Date.now(),
-      maxClockSkewMs: options.maxClockSkewMs !== undefined ? options.maxClockSkewMs : cryptoAuth.MAX_CLOCK_SKEW_MS
+      maxClockSkewMs: options.maxClockSkewMs !== undefined ? options.maxClockSkewMs : cryptoAuth.MAX_CLOCK_SKEW_MS,
+      strictV2Only: options.strictV2Only,
+      rejectLegacyV1: options.rejectLegacyV1,
+      expectedTopic: options.expectedTopic !== undefined ? options.expectedTopic : null,
+      expectedChannel: options.expectedChannel !== undefined ? options.expectedChannel : null,
+      requireContextBinding: Boolean(options.requireContextBinding)
     });
     if (!verification.valid || !verification.payload) {
       return { valid: false, reason: verification.reason };

@@ -16,7 +16,7 @@ data class NtfyAlarmPayload(
 
 object NtfyEventFilter {
     private val TRIGGER_KEYWORDS = listOf("dune", "locked", "test", "captcha")
-    private val CHECKOUT_URL_REGEX = Regex("""https?://[^\s<>"')\]]+""")
+    private val CHECKOUT_URL_REGEX = Regex("""https://[^\s<>"')\]]+""")
 
     private fun JSONObject.optNonNullString(key: String): String =
         if (isNull(key)) "" else optString(key, "")
@@ -70,6 +70,10 @@ object NtfyEventFilter {
         replayCache: NonceReplayCache? = null,
         nowMs: Long = System.currentTimeMillis(),
         maxClockSkewMs: Long = CryptoAuth.MAX_CLOCK_SKEW_MS,
+        strictV2Only: Boolean? = null,
+        expectedTopic: String? = null,
+        expectedChannel: String? = "ntfy-alert",
+        requireContextBinding: Boolean = false,
         onVerifiedNonce: ((String) -> Unit)? = null
     ): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
@@ -130,7 +134,11 @@ object NtfyEventFilter {
                 secret = cleanPin,
                 replayCache = replayCache,
                 nowMs = nowMs,
-                maxClockSkewMs = maxClockSkewMs
+                maxClockSkewMs = maxClockSkewMs,
+                strictV2Only = strictV2Only,
+                expectedTopic = expectedTopic?.takeIf { it.isNotBlank() } ?: topic.takeIf { it.isNotEmpty() },
+                expectedChannel = expectedChannel,
+                requireContextBinding = requireContextBinding
             )
             if (!verification.valid || verification.payload == null) {
                 return null
@@ -214,9 +222,7 @@ object NtfyEventFilter {
             return null
         }
 
-        val validClick = rawClickCandidate?.takeIf {
-            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-        }
+        val validClick = rawClickCandidate?.takeIf { CryptoAuth.isStrictHttpsUrl(it) }
 
         return NtfyAlarmPayload(
             id = id,

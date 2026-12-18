@@ -386,6 +386,26 @@ describe("remote command cryptographic verification and status summary formattin
     );
     assert.equal(keepalive.valid, false);
     assert.equal(keepalive.ignore, true);
+
+    // Rejects legacy v1 command when paired with dtk_ 256-bit key (strictV2Only default true)
+    const v1WithDtk = await cryptoAuth.signEnvelope({ cmd: "STOP" }, authKey, { version: 1, nowMs: now });
+    const strictReject = await holdHygiene.parseAndValidateRemoteCommand(v1WithDtk, authKey, { nowMs: now });
+    assert.equal(strictReject.valid, false);
+    assert.match(strictReject.reason, /strict v2/i);
+
+    // Rejects cross-topic or cross-channel context mismatch
+    const wrongChannelCmd = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      authKey,
+      { nowMs: now, topic: "dune-cmd", channel: "ntfy-alert" }
+    );
+    const ctxMismatch = await holdHygiene.parseAndValidateRemoteCommand(wrongChannelCmd, authKey, {
+      nowMs: now,
+      expectedTopic: "dune-cmd",
+      expectedChannel: "remote-cmd"
+    });
+    assert.equal(ctxMismatch.valid, false);
+    assert.match(ctxMismatch.reason, /context binding/i);
   });
 
   it("formats concise status summary with state, hold timer, open dates, and demand tier", () => {

@@ -16,6 +16,7 @@ import secrets
 import threading
 import time
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -31,6 +32,7 @@ ALG_ML_DSA_65 = "ML-DSA-65"
 ALG_ML_KEM_768_AES_GCM = "ML-KEM-768+AES-256-GCM"
 
 SUPPORTED_ALGORITHMS: tuple[str, ...] = (ALG_AES_GCM_HMAC_SHA256, ALG_HMAC_SHA256)
+ALLOWED_VERIFY_ALGORITHMS: frozenset[str] = frozenset({ALG_AES_GCM_HMAC_SHA256, ALG_HMAC_SHA256})
 REGISTERED_ALGORITHMS: tuple[str, ...] = (
     ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256,
@@ -53,6 +55,7 @@ _MASTER_KEY_RE = re.compile(r"^dtk_([0-9a-fA-F]{64})$", re.IGNORECASE)
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 _IV_HEX_RE = re.compile(r"^[0-9a-fA-F]{24}$")
 _HEX_SIG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CTX_HEX_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
 _KEY_CACHE_LOCK = threading.Lock()
 _DERIVED_KEY_CACHE: OrderedDict[str, bytes] = OrderedDict()
@@ -61,6 +64,15 @@ _DERIVED_KEY_CACHE: OrderedDict[str, bytes] = OrderedDict()
 def sha256_hex(text: str) -> str:
     """Return lowercase hex SHA-256 digest of UTF-8 encoded ``text``."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_context_tag(topic: str | None = None, channel: str | None = None) -> str | None:
+    """Return a 16-hex-char SHA-256 context binding tag for ``(topic, channel)``, or None when omitted."""
+    clean_topic = (topic or "").strip()
+    clean_channel = (channel or "").strip()
+    if not clean_topic and not clean_channel:
+        return None
+    return sha256_hex(f"ctx-v2|{clean_topic}|{clean_channel}")[:16]
 
 
 def generate_auth_key() -> str:
@@ -202,6 +214,10 @@ def parse_pairing_payload(raw_text: str) -> dict[str, Any]:
 
     raw_server = obj.get("server") or obj.get("ntfy_server") or obj.get("ntfyServer")
     server = str(raw_server).strip().rstrip("/") if isinstance(raw_server, str) and raw_server.strip() else None
+    if server is not None:
+        parsed_server = urlparse(server)
+        if parsed_server.scheme.lower() != "https" or not parsed_server.netloc:
+            raise ValueError("Pairing JSON 'server' must use https://.")
 
     raw_v = obj.get("v", ENVELOPE_VERSION_V2)
     if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v not in (1, 2):
@@ -382,6 +398,7 @@ class EnvelopeVerifyResult:
     nonce: str = ""
     reason: str = ""
     version: int = 0
+    ctx: str = ""
 
 
 def sign_envelope(
@@ -393,6 +410,8 @@ def sign_envelope(
     nonce: str | None = None,
     iv: str | None = None,
     version: int | None = None,
+    topic: str | None = None,
+    channel: str | None = None,
 ) -> str:
     """Wrap ``payload`` in an encrypted & authenticated v2 (or legacy v1) JSON envelope."""
     if not isinstance(payload, dict):
@@ -412,6 +431,7 @@ def sign_envelope(
     eff_nonce = generate_nonce_hex() if nonce is None else str(nonce).strip()
     if not _NONCE_RE.match(eff_nonce):
         raise ValueError("Invalid nonce format.")
+    ctx_tag = compute_context_tag(topic, channel)
 
     if is_pqc_stub_algorithm(eff_alg):
         # Delegates to stub so callers receive the standard NotImplementedError
@@ -421,18 +441,23 @@ def sign_envelope(
         if eff_alg != ALG_HMAC_SHA256:
             raise ValueError(f"Algorithm {eff_alg} is incompatible with v1 envelope.")
         payload_json = canonical_json(payload)
-        canonical_input = f"{ENVELOPE_VERSION_V1}|{eff_alg}|{ts}|{eff_nonce}|{payload_json}".encode("utf-8")
+        canonical_input = (
+            f"{ENVELOPE_VERSION_V1}|{eff_alg}|{ts}|{eff_nonce}|{ctx_tag}|{payload_json}"
+            if ctx_tag
+            else f"{ENVELOPE_VERSION_V1}|{eff_alg}|{ts}|{eff_nonce}|{payload_json}"
+        ).encode("utf-8")
         sig = provider.sign(canonical_input, secret)
-        return canonical_json(
-            {
-                "v": ENVELOPE_VERSION_V1,
-                "alg": eff_alg,
-                "ts": ts,
-                "nonce": eff_nonce,
-                "payload": payload,
-                "sig": sig,
-            }
-        )
+        env_v1: dict[str, Any] = {
+            "v": ENVELOPE_VERSION_V1,
+            "alg": eff_alg,
+            "ts": ts,
+            "nonce": eff_nonce,
+            "payload": payload,
+            "sig": sig,
+        }
+        if ctx_tag is not None:
+            env_v1["ctx"] = ctx_tag
+        return canonical_json(env_v1)
 
     if eff_version != ENVELOPE_VERSION_V2 or eff_alg != ALG_AES_GCM_HMAC_SHA256:
         raise ValueError(f"Unsupported envelope version/algorithm combination: v={eff_version}, alg={eff_alg}")
@@ -443,22 +468,31 @@ def sign_envelope(
         raise ValueError("Invalid AES-GCM IV format (expected 24 hex chars).")
 
     payload_json = canonical_json(payload)
-    aad = f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}".encode("utf-8")
+    aad = (
+        f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}|{ctx_tag}"
+        if ctx_tag
+        else f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}"
+    ).encode("utf-8")
     ct_b64 = provider.encrypt_payload(payload_json.encode("utf-8"), secret, bytes.fromhex(eff_iv), aad)
-    mac_input = f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}|{eff_iv}|{ct_b64}".encode("utf-8")
+    mac_input = (
+        f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}|{eff_iv}|{ct_b64}|{ctx_tag}"
+        if ctx_tag
+        else f"{ENVELOPE_VERSION_V2}|{eff_alg}|{ts}|{eff_nonce}|{eff_iv}|{ct_b64}"
+    ).encode("utf-8")
     sig = provider.sign(mac_input, secret)
 
-    return canonical_json(
-        {
-            "v": ENVELOPE_VERSION_V2,
-            "alg": eff_alg,
-            "ts": ts,
-            "nonce": eff_nonce,
-            "iv": eff_iv,
-            "ct": ct_b64,
-            "sig": sig,
-        }
-    )
+    env_v2: dict[str, Any] = {
+        "v": ENVELOPE_VERSION_V2,
+        "alg": eff_alg,
+        "ts": ts,
+        "nonce": eff_nonce,
+        "iv": eff_iv,
+        "ct": ct_b64,
+        "sig": sig,
+    }
+    if ctx_tag is not None:
+        env_v2["ctx"] = ctx_tag
+    return canonical_json(env_v2)
 
 
 def verify_envelope(
@@ -468,11 +502,23 @@ def verify_envelope(
     replay_cache: NonceReplayCache | None = None,
     now_ms: int | None = None,
     max_clock_skew_ms: int = MAX_CLOCK_SKEW_MS,
+    strict_v2_only: bool | None = None,
+    reject_legacy_v1: bool | None = None,
+    expected_topic: str | None = None,
+    expected_channel: str | None = None,
+    require_context_binding: bool = False,
 ) -> EnvelopeVerifyResult:
-    """Verify & decrypt a ``v2`` (or legacy ``v1``) envelope's auth, timestamp, and replay nonce."""
+    """Verify & decrypt a ``v2`` (or legacy ``v1``) envelope's auth, timestamp, context binding, and replay nonce."""
     clean_secret = normalize_auth_key(secret)
     if not clean_secret:
         return EnvelopeVerifyResult(valid=False, reason="Auth key is not configured")
+
+    if reject_legacy_v1 is not None:
+        effective_strict_v2 = bool(reject_legacy_v1)
+    elif strict_v2_only is not None:
+        effective_strict_v2 = bool(strict_v2_only)
+    else:
+        effective_strict_v2 = is_master_key_format(clean_secret)
 
     obj: Any = envelope_input
     if isinstance(envelope_input, str):
@@ -492,19 +538,26 @@ def verify_envelope(
         return EnvelopeVerifyResult(valid=False, reason="Invalid envelope version")
     if raw_v not in (ENVELOPE_VERSION_V1, ENVELOPE_VERSION_V2):
         return EnvelopeVerifyResult(valid=False, reason=f"Unsupported envelope version: {raw_v}")
+    if effective_strict_v2 and raw_v != ENVELOPE_VERSION_V2:
+        return EnvelopeVerifyResult(
+            valid=False,
+            version=raw_v,
+            reason="Legacy v1 unencrypted envelope rejected (strict v2-only mode active)",
+        )
 
     raw_alg = obj.get("alg")
     if not isinstance(raw_alg, str) or not raw_alg.strip():
         return EnvelopeVerifyResult(valid=False, reason="Missing algorithm", version=raw_v)
     alg = raw_alg.strip()
+    if alg.lower() == "none":
+        return EnvelopeVerifyResult(valid=False, alg=alg, version=raw_v, reason="Algorithm 'none' is forbidden")
     if is_pqc_stub_algorithm(alg):
         return EnvelopeVerifyResult(
             valid=False, alg=alg, version=raw_v, reason=f"PQC provider not yet enabled: {alg}"
         )
-    try:
-        provider = get_provider(alg)
-    except ValueError:
+    if alg not in ALLOWED_VERIFY_ALGORITHMS:
         return EnvelopeVerifyResult(valid=False, alg=alg, version=raw_v, reason=f"Unsupported algorithm: {alg}")
+    provider = get_provider(alg)
 
     if raw_v == ENVELOPE_VERSION_V2 and alg != ALG_AES_GCM_HMAC_SHA256:
         return EnvelopeVerifyResult(
@@ -514,6 +567,29 @@ def verify_envelope(
         return EnvelopeVerifyResult(
             valid=False, alg=alg, version=raw_v, reason=f"Algorithm {alg} requires v2 envelope"
         )
+
+    raw_ctx = obj.get("ctx")
+    ctx_tag: str | None = None
+    if raw_ctx is not None:
+        if not isinstance(raw_ctx, str) or not _CTX_HEX_RE.match(raw_ctx.strip()):
+            return EnvelopeVerifyResult(valid=False, alg=alg, version=raw_v, reason="Invalid envelope context tag")
+        ctx_tag = raw_ctx.strip().lower()
+
+    expected_ctx = compute_context_tag(expected_topic, expected_channel)
+    if expected_ctx is not None:
+        if ctx_tag is None:
+            if require_context_binding:
+                return EnvelopeVerifyResult(
+                    valid=False, alg=alg, version=raw_v, reason="Missing required envelope context binding"
+                )
+        elif not hmac.compare_digest(ctx_tag, expected_ctx):
+            return EnvelopeVerifyResult(
+                valid=False,
+                alg=alg,
+                version=raw_v,
+                ctx=ctx_tag,
+                reason="Envelope context binding mismatch (topic/channel)",
+            )
 
     raw_ts = obj.get("ts")
     if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
@@ -559,7 +635,11 @@ def verify_envelope(
                 reason="Missing envelope payload object",
             )
         payload_json = canonical_json(payload_obj)
-        canonical_input = f"{ENVELOPE_VERSION_V1}|{alg}|{raw_ts}|{nonce}|{payload_json}".encode("utf-8")
+        canonical_input = (
+            f"{ENVELOPE_VERSION_V1}|{alg}|{raw_ts}|{nonce}|{ctx_tag}|{payload_json}"
+            if ctx_tag
+            else f"{ENVELOPE_VERSION_V1}|{alg}|{raw_ts}|{nonce}|{payload_json}"
+        ).encode("utf-8")
         try:
             sig_ok = provider.verify(canonical_input, sig, clean_secret)
         except NotImplementedError as exc:
@@ -591,7 +671,11 @@ def verify_envelope(
             )
         ct_b64 = raw_ct.strip()
 
-        mac_input = f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}|{iv}|{ct_b64}".encode("utf-8")
+        mac_input = (
+            f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}|{iv}|{ct_b64}|{ctx_tag}"
+            if ctx_tag
+            else f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}|{iv}|{ct_b64}"
+        ).encode("utf-8")
         if not provider.verify(mac_input, sig, clean_secret):
             return EnvelopeVerifyResult(
                 valid=False,
@@ -602,7 +686,11 @@ def verify_envelope(
                 reason="Invalid cryptographic signature",
             )
 
-        aad = f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}".encode("utf-8")
+        aad = (
+            f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}|{ctx_tag}"
+            if ctx_tag
+            else f"{ENVELOPE_VERSION_V2}|{alg}|{raw_ts}|{nonce}"
+        ).encode("utf-8")
         try:
             plaintext_bytes = provider.decrypt_payload(ct_b64, clean_secret, bytes.fromhex(iv), aad)
             decrypted_obj = json.loads(plaintext_bytes.decode("utf-8"))
@@ -644,5 +732,6 @@ def verify_envelope(
         ts=raw_ts,
         nonce=nonce,
         version=raw_v,
+        ctx=ctx_tag or "",
         reason="OK",
     )

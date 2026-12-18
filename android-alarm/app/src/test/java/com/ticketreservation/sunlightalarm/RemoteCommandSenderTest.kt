@@ -7,8 +7,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedInputStream
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -129,11 +131,17 @@ class RemoteCommandSenderTest {
     }
 
     @Test
-    fun buildCommandUrl_normalizesServerAndCommandTopic() {
+    fun buildCommandUrl_normalizesServerAndCommandTopicAndRejectsHttp() {
         assertEquals(
             "https://ntfy.sh/my-topic-cmd",
             RemoteCommandSender.buildCommandUrl("https://ntfy.sh/", "/my-topic-cmd")
         )
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            RemoteCommandSender.buildCommandUrl("http://ntfy.sh", "my-topic-cmd")
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            RemoteCommandSender.buildCommandUrl("http://127.0.0.1:8080", "my-topic-cmd")
+        }
     }
 
     @Test
@@ -145,19 +153,22 @@ class RemoteCommandSenderTest {
         }
 
         try {
-            val baseUrl = "http://127.0.0.1:${serverSocket.localPort}"
+            val baseUrl = "https://127.0.0.1:${serverSocket.localPort}"
             val latch = CountDownLatch(1)
             val resultRef = AtomicReference<RemoteCommandResult>()
 
-            RemoteCommandSender.sendCommandAsync(
-                server = baseUrl,
-                commandTopic = "dune3-alert-cmd",
-                cmd = "STOP",
-                pin = authKey
-            ) { result ->
+            Thread {
+                val result = RemoteCommandSender.sendCommandSyncWithOpener(
+                    server = baseUrl,
+                    commandTopic = "dune3-alert-cmd",
+                    cmd = "STOP",
+                    pin = authKey
+                ) { httpsUrl ->
+                    URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
+                }
                 resultRef.set(result)
                 latch.countDown()
-            }
+            }.start()
 
             assertTrue("Timed out waiting for async callback", latch.await(5, TimeUnit.SECONDS))
             val result = resultRef.get()
@@ -179,18 +190,32 @@ class RemoteCommandSenderTest {
             val parsedEnv = JSONObject(req.body)
             assertEquals(2, parsedEnv.getInt("v"))
             assertEquals("AES-256-GCM+HMAC-SHA256", parsedEnv.getString("alg"))
-            val verified = CryptoAuth.verifyEnvelope(req.body, authKey)
+            val verified = CryptoAuth.verifyEnvelope(
+                req.body,
+                authKey,
+                expectedTopic = "dune3-alert-cmd",
+                expectedChannel = "remote-cmd",
+                requireContextBinding = true
+            )
             assertTrue(verified.valid)
             val parsedBody = verified.payload!!
             assertEquals("STOP", parsedBody.getString("cmd"))
             assertEquals("android", parsedBody.getString("source"))
+            assertFalse(
+                CryptoAuth.verifyEnvelope(
+                    req.body,
+                    authKey,
+                    expectedTopic = "dune3-alert-cmd",
+                    expectedChannel = "ntfy-alert"
+                ).valid
+            )
         } finally {
             serverSocket.close()
         }
     }
 
     @Test
-    fun sendCommandAsync_returnsFailureForBlankPinOrHttpError() {
+    fun sendCommandAsync_returnsFailureForBlankPinInsecureHttpOrHttpError() {
         val blankLatch = CountDownLatch(1)
         val blankResultRef = AtomicReference<RemoteCommandResult>()
         RemoteCommandSender.sendCommandAsync(
@@ -205,21 +230,25 @@ class RemoteCommandSenderTest {
         assertTrue(blankLatch.await(3, TimeUnit.SECONDS))
         assertFalse(blankResultRef.get().success)
 
+        val httpRejected = RemoteCommandSender.sendCommandSync(
+            server = "http://ntfy.sh",
+            commandTopic = "dune3-alert-cmd",
+            cmd = "STOP",
+            pin = "112233"
+        )
+        assertFalse(httpRejected.success)
+        assertTrue(httpRejected.message.contains("https://", ignoreCase = true))
+
         val (serverSocket, _) = startSingleRequestServer(429, "rate limited") { }
         try {
-            val errLatch = CountDownLatch(1)
-            val errResultRef = AtomicReference<RemoteCommandResult>()
-            RemoteCommandSender.sendCommandAsync(
-                server = "http://127.0.0.1:${serverSocket.localPort}",
+            val errResult = RemoteCommandSender.sendCommandSyncWithOpener(
+                server = "https://127.0.0.1:${serverSocket.localPort}",
                 commandTopic = "dune3-alert-cmd",
                 cmd = "STATUS",
                 pin = "112233"
-            ) { result ->
-                errResultRef.set(result)
-                errLatch.countDown()
+            ) { httpsUrl ->
+                URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
             }
-            assertTrue(errLatch.await(5, TimeUnit.SECONDS))
-            val errResult = errResultRef.get()
             assertFalse(errResult.success)
             assertEquals(429, errResult.statusCode)
         } finally {

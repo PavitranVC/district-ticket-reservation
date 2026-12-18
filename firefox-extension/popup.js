@@ -6,6 +6,7 @@
     PRESET_THEATRES,
     generateAuthKey,
     getTheatresByRegion,
+    isStrictHttpsUrl,
     normalizeConfig,
     sanitizeNtfyTopic,
     rewriteMovieUrlForCity,
@@ -56,6 +57,7 @@
     toggleTopicLockBtn: document.getElementById("toggleTopicLockBtn"),
     topicLockStatusText: document.getElementById("topicLockStatusText"),
     remoteControlEnabled: document.getElementById("remoteControlEnabled"),
+    strictV2Only: document.getElementById("strictV2Only"),
     rotateKeyBtn: document.getElementById("rotateKeyBtn"),
     pairedKeyDisplay: document.getElementById("pairedKeyDisplay"),
     pairPhoneQrBtn: document.getElementById("pairPhoneQrBtn"),
@@ -202,6 +204,7 @@
       autoRebookOnExpire: Boolean(els.autoRebookOnExpire.checked),
       patternWatchEnabled: Boolean(els.patternWatchEnabled.checked),
       remoteControlEnabled: Boolean(els.remoteControlEnabled.checked),
+      strictV2Only: els.strictV2Only ? Boolean(els.strictV2Only.checked) : DEFAULT_CONFIG.strictV2Only,
       authKey: activeKey,
       remotePin: activeKey,
       topicLocked: Boolean(currentConfig.topicLocked),
@@ -263,6 +266,7 @@
     els.autoRebookOnExpire.checked = Boolean(currentConfig.autoRebookOnExpire);
     els.patternWatchEnabled.checked = Boolean(currentConfig.patternWatchEnabled);
     els.remoteControlEnabled.checked = Boolean(currentConfig.remoteControlEnabled);
+    if (els.strictV2Only) els.strictV2Only.checked = Boolean(currentConfig.strictV2Only);
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
     if (els.laptopChimeEnabled) els.laptopChimeEnabled.checked = Boolean(currentConfig.laptopChimeEnabled);
@@ -430,8 +434,14 @@
     if (!normalized.ntfyTopic) {
       return "Enter an ntfy.sh topic name.";
     }
-    if (!/^https?:\/\/.+/i.test(normalized.ntfyServer)) {
-      return "ntfy Server must start with https:// or http://.";
+    if (!isStrictHttpsUrl(normalized.ntfyServer)) {
+      return "ntfy Server must use https:// (insecure http:// is not allowed).";
+    }
+    if (normalized.discordEnabled && normalized.discordWebhookUrl && multiNotifier) {
+      const dcBatch = multiNotifier.buildDiscordRequests(normalized, {});
+      if (!dcBatch.ready || (dcBatch.invalidErrors && dcBatch.invalidErrors.length > 0)) {
+        return "Discord Webhook URL(s) must use https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/.";
+      }
     }
     return null;
   }
@@ -699,6 +709,7 @@
 
     currentConfig.authKey = parsed.key;
     currentConfig.remotePin = parsed.key;
+    currentConfig.strictV2Only = true;
     if (parsed.topic) {
       const cleanTopic = sanitizeNtfyTopic(parsed.topic);
       if (cleanTopic) {
@@ -758,6 +769,7 @@
       els.autoRebookOnExpire,
       els.patternWatchEnabled,
       els.remoteControlEnabled,
+      els.strictV2Only,
       els.ntfyTopic,
       els.ntfyServer,
       els.laptopChimeEnabled,
@@ -808,7 +820,9 @@
       const freshKey = cryptoAuth ? cryptoAuth.generateAuthKey() : generateAuthKey();
       currentConfig.authKey = freshKey;
       currentConfig.remotePin = freshKey;
+      currentConfig.strictV2Only = true;
       currentConfig = normalizeConfig(currentConfig);
+      if (els.strictV2Only) els.strictV2Only.checked = Boolean(currentConfig.strictV2Only);
       await browser.storage.local.set({ watcherConfig: currentConfig });
       await notifyBackgroundConfigUpdated(currentConfig);
       await renderKeyFingerprint(currentConfig);

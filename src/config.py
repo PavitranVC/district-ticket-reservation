@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Optional
+from urllib.parse import urlparse
 
-from src.crypto_auth import normalize_auth_key
+from src.crypto_auth import is_master_key_format, normalize_auth_key
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +25,15 @@ def sanitize_ntfy_topic(raw: str | None) -> str:
     cleaned = _INVALID_NTFY_CHAR_KEEP_SPACE_RE.sub("", cleaned).strip()
     cleaned = _WHITESPACE_RE.sub("-", cleaned)
     return cleaned.strip("-")
+
+
+def is_strict_https_url(url: str | None) -> bool:
+    """Return True only if ``url`` uses https:// with a valid non-empty host."""
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False
+    parsed = urlparse(clean)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
 
 
 @dataclass(slots=True)
@@ -117,6 +127,7 @@ class NotificationConfig:
     ntfy_token: str | None = None
     auth_key: Optional[str] = None
     remote_pin: Optional[str] = None
+    strict_v2_only: bool | None = None
     seat_hold_minutes: int = 8
     notify_on_captcha: bool = True
     notify_on_start: bool = False
@@ -162,6 +173,12 @@ class NotificationConfig:
             return None
         cleaned = normalize_auth_key(raw)
         return cleaned or None
+
+    @property
+    def effective_strict_v2_only(self) -> bool:
+        if self.strict_v2_only is not None:
+            return bool(self.strict_v2_only)
+        return is_master_key_format(self.effective_auth_key)
 
 
 @dataclass(slots=True)
@@ -244,8 +261,8 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         raise ValueError("notifications.seat_hold_minutes must be >= 1.")
 
     cfg.notifications.ntfy_server = cfg.notifications.ntfy_server.strip().rstrip("/")
-    if not re.match(r"^https?://.+", cfg.notifications.ntfy_server, re.IGNORECASE):
-        raise ValueError("notifications.ntfy_server must start with https:// or http://.")
+    if not is_strict_https_url(cfg.notifications.ntfy_server):
+        raise ValueError("notifications.ntfy_server must use https:// (insecure http:// is rejected).")
 
     cfg.notifications.ntfy_topic = sanitize_ntfy_topic(cfg.notifications.ntfy_topic)
     if not cfg.notifications.ntfy_topic:
@@ -260,6 +277,13 @@ def validate_config(cfg: BotConfig) -> BotConfig:
     if eff_key:
         cfg.notifications.auth_key = eff_key
         cfg.notifications.remote_pin = eff_key
+    if cfg.notifications.strict_v2_only is not None:
+        cfg.notifications.strict_v2_only = _parse_bool_flag(
+            cfg.notifications.strict_v2_only,
+            field_name="notifications.strict_v2_only",
+        )
+    elif is_master_key_format(eff_key):
+        cfg.notifications.strict_v2_only = True
 
     for attr in (
         "telegram_bot_token",
@@ -335,6 +359,8 @@ def load_config(
     raw_notifications = raw.get("notifications") or {}
     if "auto_rebook_on_expire" not in raw_polling and "auto_rebook_on_expire" in raw_notifications:
         polling.auto_rebook_on_expire = bool(raw_notifications["auto_rebook_on_expire"])
+    if notifications.strict_v2_only is None and "reject_legacy_v1" in raw_notifications:
+        notifications.strict_v2_only = raw_notifications["reject_legacy_v1"]
 
     resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
 
@@ -353,6 +379,13 @@ def load_config(
         cleaned_env_key = normalize_auth_key(env_key)
         notifications.auth_key = cleaned_env_key
         notifications.remote_pin = cleaned_env_key
+
+    env_strict_v2 = _first_nonempty_env("DISTRICT_STRICT_V2_ONLY", "STRICT_V2_ONLY")
+    if env_strict_v2 is not None:
+        notifications.strict_v2_only = _parse_bool_flag(
+            env_strict_v2,
+            field_name="DISTRICT_STRICT_V2_ONLY/STRICT_V2_ONLY",
+        )
 
     env_signal_enabled = _first_nonempty_env("DISTRICT_SIGNAL_ENABLED", "SIGNAL_ENABLED")
     if env_signal_enabled is not None:

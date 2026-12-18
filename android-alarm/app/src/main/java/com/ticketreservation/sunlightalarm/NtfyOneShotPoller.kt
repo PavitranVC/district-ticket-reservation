@@ -25,11 +25,8 @@ object NtfyOneShotPoller {
         since: String = ListenerWatchdogPolicy.POLL_LOOKBACK_WINDOW
     ): String {
         val cleanServer = server.trim().trimEnd('/')
-        require(
-            cleanServer.startsWith("http://", ignoreCase = true) ||
-                cleanServer.startsWith("https://", ignoreCase = true)
-        ) {
-            "Invalid ntfy server URL: $server"
+        require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
+            "ntfy poll server URL must use https://: $server"
         }
         val cleanTopic = TopicSanitizer.sanitize(topic)
         val encodedTopic = URLEncoder.encode(cleanTopic, "UTF-8").replace("+", "%20")
@@ -41,10 +38,26 @@ object NtfyOneShotPoller {
         urlString: String,
         connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
+    ): List<String> = fetchPollLinesWithOpener(
+        urlString = urlString,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        connectionOpener = null
+    )
+
+    internal fun fetchPollLinesWithOpener(
+        urlString: String,
+        connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        connectionOpener: ((String) -> HttpURLConnection)? = null
     ): List<String> {
+        require(CryptoAuth.isStrictHttpsUrl(urlString)) {
+            "Poller URL must use https://: $urlString"
+        }
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+            conn = (connectionOpener?.invoke(urlString)
+                ?: (URL(urlString).openConnection() as HttpURLConnection)).apply {
                 requestMethod = "GET"
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
@@ -81,6 +94,9 @@ object NtfyOneShotPoller {
         seenIds: MutableSet<String>? = null,
         nowMs: Long = System.currentTimeMillis(),
         maxClockSkewMs: Long = ListenerWatchdogPolicy.POLL_MAX_CLOCK_SKEW_MS,
+        strictV2Only: Boolean? = null,
+        expectedTopic: String? = null,
+        expectedChannel: String? = "ntfy-alert",
         onVerifiedNonce: ((String) -> Unit)? = null
     ): List<NtfyAlarmPayload> {
         val triggered = mutableListOf<NtfyAlarmPayload>()
@@ -92,6 +108,9 @@ object NtfyOneShotPoller {
                 replayCache = replayCache,
                 nowMs = nowMs,
                 maxClockSkewMs = maxClockSkewMs,
+                strictV2Only = strictV2Only,
+                expectedTopic = expectedTopic,
+                expectedChannel = expectedChannel,
                 onVerifiedNonce = onVerifiedNonce
             ) ?: continue
             if (payload.id.isNotBlank() && seenIds != null) {

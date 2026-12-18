@@ -27,6 +27,7 @@
   const {
     DEFAULT_CONFIG,
     normalizeConfig,
+    isStrictHttpsUrl,
     sanitizeNtfyTopic,
     getTargetCitySlugs,
     rewriteMovieUrlForCity
@@ -56,6 +57,8 @@
     let activeRemoteKey = "";
     const seenRemoteIds = new Set();
     const remoteReplayCache = cryptoAuth ? cryptoAuth.createNonceReplayCache({ maxSize: 256 }) : null;
+    const pendingAlertTasks = new Set();
+    let logQueue = Promise.resolve();
 
     const runtimeState = {
       status: "IDLE",
@@ -90,15 +93,42 @@
       return String(str || "").replace(/[^\x20-\x7E]/g, "").trim();
     }
 
-    async function appendLog(message, level = "info") {
-      if (!browserApi || !browserApi.storage || !browserApi.storage.local) return;
-      const stored = await browserApi.storage.local.get("watcherLogs");
-      const logs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs : [];
-      logs.push({ time: formatTimeStamp(), level, message });
-      if (logs.length > 80) {
-        logs.splice(0, logs.length - 80);
+    function appendLog(message, level = "info") {
+      if (!browserApi || !browserApi.storage || !browserApi.storage.local) return Promise.resolve();
+      const task = logQueue
+        .then(async () => {
+          const stored = await browserApi.storage.local.get("watcherLogs");
+          const logs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs : [];
+          logs.push({ time: formatTimeStamp(), level, message });
+          if (logs.length > 80) {
+            logs.splice(0, logs.length - 80);
+          }
+          await browserApi.storage.local.set({ watcherLogs: logs });
+        })
+        .catch((err) => {
+          console.warn("[DistrictWatcher] appendLog failed:", err);
+        });
+      logQueue = task;
+      return task;
+    }
+
+    function fireAlertTask(promise) {
+      const tracked = Promise.resolve(promise)
+        .catch((err) => {
+          console.warn("[DistrictWatcher] Async alert task error:", err);
+        })
+        .finally(() => {
+          pendingAlertTasks.delete(tracked);
+        });
+      pendingAlertTasks.add(tracked);
+      return tracked;
+    }
+
+    async function flushPendingAlerts() {
+      while (pendingAlertTasks.size > 0) {
+        await Promise.allSettled(Array.from(pendingAlertTasks));
       }
-      await browserApi.storage.local.set({ watcherLogs: logs });
+      await logQueue;
     }
 
     async function syncState(patch) {
@@ -168,6 +198,9 @@
       if (!topic) {
         throw new Error("ntfy topic is empty.");
       }
+      if (!isStrictHttpsUrl(server)) {
+        throw new Error("ntfyServer must use https:// (cleartext http:// is rejected).");
+      }
       if (!fetchFn) {
         throw new Error("fetch API unavailable.");
       }
@@ -184,7 +217,11 @@
           click: String(clickUrl || ""),
           source: "firefox-extension"
         };
-        wireBody = await cryptoAuth.signEnvelope(innerPayload, cleanKey, { nowMs: nowFn() });
+        wireBody = await cryptoAuth.signEnvelope(innerPayload, cleanKey, {
+          nowMs: nowFn(),
+          topic,
+          channel: "ntfy-alert"
+        });
         headers = {
           Title: "Encrypted Ticket Alert",
           Priority: priority,
@@ -253,8 +290,14 @@
       if (!multiResult || !Array.isArray(multiResult.summaryList)) return;
       for (const item of multiResult.summaryList) {
         if (!item.enabled) continue;
+        const targetInfo = item.targetCount > 1 ? ` (${item.sentTargets}/${item.targetCount} targets)` : "";
         if (item.status === "sent") {
-          await appendLog(`Backup alert delivered via ${item.label}.`, "success");
+          await appendLog(`Backup alert delivered via ${item.label}${targetInfo}.`, "success");
+        } else if (item.status === "partial") {
+          await appendLog(
+            `Backup alert partially delivered via ${item.label}${targetInfo}: ${item.error || "Some targets failed"}`,
+            "warn"
+          );
         } else if (item.status === "failed") {
           await appendLog(`Backup alert failed via ${item.label}: ${item.error || "Unknown error"}`, "warn");
         } else if (item.skipped) {
@@ -460,7 +503,7 @@
       });
     }
 
-    async function sendTabMessageWithRetry(tabId, payload, maxAttempts = 8, shouldAbort = null) {
+    async function sendTabMessageWithRetry(tabId, payload, maxAttempts = 12, shouldAbort = null) {
       let lastError = null;
       for (let i = 0; i < maxAttempts; i++) {
         if (shouldAbort && shouldAbort()) {
@@ -477,7 +520,7 @@
           if (/channel closed|message manager disconnected/i.test(msg) && runtimeState.pendingShowMeta) {
             throw err;
           }
-          await new Promise((r) => setTimeoutFn(r, 250));
+          await new Promise((r) => setTimeoutFn(r, 50));
         }
       }
       throw lastError || new Error("Unable to reach District content script.");
@@ -567,30 +610,6 @@
       runtimeState.lockedMeta = null;
 
       if (norm.autoRebookOnExpire) {
-        await appendLog(`Hold expired or payment failed — cooling down before auto-rebook (${reason})`, "warn");
-        await dispatchAllAlertsAndLog(
-          norm,
-          {
-            alertType: "HOLD_EXPIRED",
-            title: "HOLD EXPIRED — Re-booking...",
-            priority: "urgent",
-            tags: "warning,rotating_light,ticket",
-            clickUrl: norm.directMovieUrl || meta.checkoutUrl || "",
-            body: [
-              `Movie: ${meta.movie || ""}`,
-              `Theatre: ${meta.theatre || ""}`,
-              `Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
-              `Seats: ${seatSummary}`,
-              `Reason: ${reason}`,
-              "Cooling down briefly, then resuming watcher to re-book automatically."
-            ].filter(Boolean).join("\n")
-          },
-          "Sent HOLD EXPIRED — Re-booking alert to ntfy.sh.",
-          "warn",
-          "Failed to send hold expiry ntfy alert"
-        );
-        showDesktopNotification("HOLD EXPIRED — Re-booking...", `${seatSummary} — resuming watcher after cooldown`);
-
         const cooldownSec = holdHygiene.computeRebookCooldownSeconds();
         const cooldownMs = Math.round(cooldownSec * 1000);
         await syncState({
@@ -599,7 +618,7 @@
           nextPollAt: nowFn() + cooldownMs,
           holdDeadlineAt: null
         });
-        await appendLog(`Auto-rebook cooldown: waiting ${cooldownSec.toFixed(1)}s before resuming polling.`, "info");
+        showDesktopNotification("HOLD EXPIRED — Re-booking...", `${seatSummary} — resuming watcher after cooldown`);
 
         clearPollTimer();
         pollTimerId = setTimeoutFn(() => {
@@ -609,6 +628,32 @@
             runPollCycle(cycleToken);
           }
         }, cooldownMs);
+
+        fireAlertTask(appendLog(`Hold expired or payment failed — cooling down before auto-rebook (${reason})`, "warn"));
+        fireAlertTask(
+          dispatchAllAlertsAndLog(
+            norm,
+            {
+              alertType: "HOLD_EXPIRED",
+              title: "HOLD EXPIRED — Re-booking...",
+              priority: "urgent",
+              tags: "warning,rotating_light,ticket",
+              clickUrl: norm.directMovieUrl || meta.checkoutUrl || "",
+              body: [
+                `Movie: ${meta.movie || ""}`,
+                `Theatre: ${meta.theatre || ""}`,
+                `Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
+                `Seats: ${seatSummary}`,
+                `Reason: ${reason}`,
+                "Cooling down briefly, then resuming watcher to re-book automatically."
+              ].filter(Boolean).join("\n")
+            },
+            "Sent HOLD EXPIRED — Re-booking alert to ntfy.sh.",
+            "warn",
+            "Failed to send hold expiry ntfy alert"
+          )
+        );
+        fireAlertTask(appendLog(`Auto-rebook cooldown: waiting ${cooldownSec.toFixed(1)}s before resuming polling.`, "info"));
         return;
       }
 
@@ -676,29 +721,33 @@
       if (holdResult && holdResult.state === "CAPTCHA") {
         clearPollTimer();
         runtimeState.holdDeadlineAt = null;
-        await syncState({
-          status: "CAPTCHA_PAUSED",
-          statusText: `CAPTCHA detected: ${holdResult.reason}`,
-          nextPollAt: null,
-          holdDeadlineAt: null
-        });
-        await appendLog(`CAPTCHA / Verification pause during hold: ${holdResult.reason}.`, "warn");
-        await focusTab(tabId);
-        await dispatchAllAlertsAndLog(
-          config,
-          {
-            alertType: "CAPTCHA",
-            title: "CAPTCHA / Verification needed (Extension)",
-            priority: "urgent",
-            tags: "warning,shield,lock",
-            clickUrl: holdResult.url || currentUrl,
-            body: `CAPTCHA detected while holding seat(s): ${holdResult.reason}. Solve manually in Firefox.`
-          },
-          "Sent urgent CAPTCHA alert to ntfy.sh.",
-          "warn",
-          "Failed to send CAPTCHA ntfy alert"
-        );
+        await Promise.all([
+          syncState({
+            status: "CAPTCHA_PAUSED",
+            statusText: `CAPTCHA detected: ${holdResult.reason}`,
+            nextPollAt: null,
+            holdDeadlineAt: null
+          }),
+          focusTab(tabId)
+        ]);
         showDesktopNotification("CAPTCHA Detected", `${holdResult.reason} — solve in Firefox`);
+        fireAlertTask(appendLog(`CAPTCHA / Verification pause during hold: ${holdResult.reason}.`, "warn"));
+        fireAlertTask(
+          dispatchAllAlertsAndLog(
+            config,
+            {
+              alertType: "CAPTCHA",
+              title: "CAPTCHA / Verification needed (Extension)",
+              priority: "urgent",
+              tags: "warning,shield,lock",
+              clickUrl: holdResult.url || currentUrl,
+              body: `CAPTCHA detected while holding seat(s): ${holdResult.reason}. Solve manually in Firefox.`
+            },
+            "Sent urgent CAPTCHA alert to ntfy.sh.",
+            "warn",
+            "Failed to send CAPTCHA ntfy alert"
+          )
+        );
         return;
       }
 
@@ -713,31 +762,35 @@
           nextPollAt: null,
           holdDeadlineAt: null
         });
-        await appendLog(
-          `BOOKING CONFIRMED! ${meta.movie || ""} | ${meta.theatre || ""} | ${meta.showtime || ""} | Seats: ${seatSummary}`,
-          "success"
-        );
-        await dispatchAllAlertsAndLog(
-          config,
-          {
-            alertType: "BOOKING_CONFIRMED",
-            title: `BOOKING CONFIRMED: ${meta.movie || "Ticket"} (${seatSummary})`,
-            priority: "high",
-            tags: "white_check_mark,ticket,cinema",
-            clickUrl: holdResult.url || currentUrl,
-            body: [
-              `Movie: ${meta.movie || ""}` + (meta.format ? ` (${meta.format})` : ""),
-              `Theatre: ${meta.theatre || ""}`,
-              `Date/Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
-              `Seats: ${seatSummary}` + (meta.tierLabel ? ` [${meta.tierLabel}]` : ""),
-              "Payment confirmed on District.in — watcher stopped."
-            ].filter(Boolean).join("\n")
-          },
-          "Sent BOOKING CONFIRMED notification to ntfy.sh!",
-          "success",
-          "Booking confirmed, but ntfy push failed"
-        );
         showDesktopNotification("BOOKING CONFIRMED!", `${seatSummary} — ${meta.theatre || ""}`);
+        fireAlertTask(
+          appendLog(
+            `BOOKING CONFIRMED! ${meta.movie || ""} | ${meta.theatre || ""} | ${meta.showtime || ""} | Seats: ${seatSummary}`,
+            "success"
+          )
+        );
+        fireAlertTask(
+          dispatchAllAlertsAndLog(
+            config,
+            {
+              alertType: "BOOKING_CONFIRMED",
+              title: `BOOKING CONFIRMED: ${meta.movie || "Ticket"} (${seatSummary})`,
+              priority: "high",
+              tags: "white_check_mark,ticket,cinema",
+              clickUrl: holdResult.url || currentUrl,
+              body: [
+                `Movie: ${meta.movie || ""}` + (meta.format ? ` (${meta.format})` : ""),
+                `Theatre: ${meta.theatre || ""}`,
+                `Date/Showtime: ${meta.dateLabel || ""} ${meta.showtime || ""}`.trim(),
+                `Seats: ${seatSummary}` + (meta.tierLabel ? ` [${meta.tierLabel}]` : ""),
+                "Payment confirmed on District.in — watcher stopped."
+              ].filter(Boolean).join("\n")
+            },
+            "Sent BOOKING CONFIRMED notification to ntfy.sh!",
+            "success",
+            "Booking confirmed, but ntfy push failed"
+          )
+        );
         return;
       }
 
@@ -789,42 +842,48 @@
         ? `Hold timer fallback: ${norm.seatHoldMinutes}m + 15s buffer (${deadlineInfo.totalSeconds}s)`
         : `Live hold timer detected: ${holdHygiene.formatDurationMMSS(deadlineInfo.detectedSeconds)} + 15s buffer (${deadlineInfo.totalSeconds}s)`;
 
-      await syncState({
-        status: "HOLD_MONITORING",
-        statusText: `HOLDING: ${seatSummary} @ ${res.showtime || ""} — ${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)} left`,
-        nextPollAt: null,
-        holdDeadlineAt
-      });
-      await appendLog(
-        `SEAT LOCKED AT CHECKOUT! ${res.movie || ""} | ${res.theatre || ""} | ${res.showtime || ""} | Seats: ${seatSummary} [${res.tierLabel || "STANDARD"}] | ${timerSourceMsg}`,
-        "success"
-      );
-      await focusTab(tabId);
-      await playLaptopChime(norm, { tabId });
-      await dispatchAllAlertsAndLog(
-        norm,
-        {
-          alertType: "SEAT_LOCKED",
-          title: `SEAT LOCKED: ${res.movie || "Ticket"} (${seatSummary})`,
-          priority: "urgent",
-          tags: "rotating_light,ticket,cinema",
-          clickUrl: res.checkoutUrl || "",
-          body: [
-            `Movie: ${res.movie || ""}` + (res.format ? ` (${res.format})` : ""),
-            `Theatre: ${res.theatre || ""}`,
-            `Date/Showtime: ${res.dateLabel || ""} ${res.showtime || ""}`.trim(),
-            `Seats: ${seatSummary}` + (res.tierLabel ? ` [${res.tierLabel}]` : ""),
-            `HOLD TIMER: Complete payment within ~${approxHoldMins} min (${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)}) before hold expires!`,
-            res.checkoutUrl ? `Checkout URL: ${res.checkoutUrl}` : ""
-          ].filter(Boolean).join("\n")
-        },
-        "Urgent SEAT LOCKED alert sent to ntfy.sh!",
-        "success",
-        "Seat locked, but ntfy push failed"
-      );
+      await Promise.all([
+        syncState({
+          status: "HOLD_MONITORING",
+          statusText: `LOCKED (${seatSummary}) @ ${res.showtime || ""} — ${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)} left`,
+          nextPollAt: null,
+          holdDeadlineAt
+        }),
+        focusTab(tabId)
+      ]);
       showDesktopNotification("SEAT LOCKED AT CHECKOUT!", `${seatSummary} — ${res.theatre || ""} (${res.showtime || ""})`);
-
       scheduleHoldCheck(norm, cycleToken);
+
+      fireAlertTask(
+        appendLog(
+          `SEAT LOCKED AT CHECKOUT! ${res.movie || ""} | ${res.theatre || ""} | ${res.showtime || ""} | Seats: ${seatSummary} [${res.tierLabel || "STANDARD"}] | ${timerSourceMsg}`,
+          "success"
+        )
+      );
+      fireAlertTask(playLaptopChime(norm, { tabId }));
+      fireAlertTask(
+        dispatchAllAlertsAndLog(
+          norm,
+          {
+            alertType: "SEAT_LOCKED",
+            title: `SEAT LOCKED: ${res.movie || "Ticket"} (${seatSummary})`,
+            priority: "urgent",
+            tags: "rotating_light,ticket,cinema",
+            clickUrl: res.checkoutUrl || "",
+            body: [
+              `Movie: ${res.movie || ""}` + (res.format ? ` (${res.format})` : ""),
+              `Theatre: ${res.theatre || ""}`,
+              `Date/Showtime: ${res.dateLabel || ""} ${res.showtime || ""}`.trim(),
+              `Seats: ${seatSummary}` + (res.tierLabel ? ` [${res.tierLabel}]` : ""),
+              `HOLD TIMER: Complete payment within ~${approxHoldMins} min (${holdHygiene.formatDurationMMSS(deadlineInfo.totalSeconds)}) before hold expires!`,
+              res.checkoutUrl ? `Checkout URL: ${res.checkoutUrl}` : ""
+            ].filter(Boolean).join("\n")
+          },
+          "Urgent SEAT LOCKED alert sent to ntfy.sh!",
+          "success",
+          "Seat locked, but ntfy push failed"
+        )
+      );
     }
 
     async function handleContentResult(res, config, tabId, cycleToken, citySlug, depth = 0) {
@@ -886,34 +945,38 @@
         runtimeState.consecutiveErrors = 0;
         runtimeState.lastSoftEligible = false;
         runtimeState.lastWasSoftRefresh = false;
-        await syncState({
-          status: "CAPTCHA_PAUSED",
-          statusText: `CAPTCHA detected: ${res.reason}`,
-          nextPollAt: null,
-          holdDeadlineAt: null
-        });
-        await appendLog(`CAPTCHA / Verification pause: ${res.reason}. Solve manually in Firefox then click Start Watcher.`, "warn");
-        await focusTab(tabId);
-        await dispatchAllAlertsAndLog(
-          config,
-          {
-            alertType: "CAPTCHA",
-            title: "CAPTCHA / Verification needed (Extension)",
-            priority: "urgent",
-            tags: "warning,shield,lock",
-            clickUrl: res.url || "",
-            body: [
-              "Manual verification required: CAPTCHA / anti-bot challenge detected.",
-              `Details: ${res.reason}`,
-              res.url ? `Page: ${res.url}` : "",
-              "Solve the challenge directly in Firefox, then resume the watcher."
-            ].filter(Boolean).join("\n")
-          },
-          "Sent urgent CAPTCHA alert to ntfy.sh.",
-          "warn",
-          "Failed to send CAPTCHA ntfy alert"
-        );
+        await Promise.all([
+          syncState({
+            status: "CAPTCHA_PAUSED",
+            statusText: `CAPTCHA detected: ${res.reason}`,
+            nextPollAt: null,
+            holdDeadlineAt: null
+          }),
+          focusTab(tabId)
+        ]);
         showDesktopNotification("CAPTCHA Detected", `${res.reason} — solve in Firefox`);
+        fireAlertTask(appendLog(`CAPTCHA / Verification pause: ${res.reason}. Solve manually in Firefox then click Start Watcher.`, "warn"));
+        fireAlertTask(
+          dispatchAllAlertsAndLog(
+            config,
+            {
+              alertType: "CAPTCHA",
+              title: "CAPTCHA / Verification needed (Extension)",
+              priority: "urgent",
+              tags: "warning,shield,lock",
+              clickUrl: res.url || "",
+              body: [
+                "Manual verification required: CAPTCHA / anti-bot challenge detected.",
+                `Details: ${res.reason}`,
+                res.url ? `Page: ${res.url}` : "",
+                "Solve the challenge directly in Firefox, then resume the watcher."
+              ].filter(Boolean).join("\n")
+            },
+            "Sent urgent CAPTCHA alert to ntfy.sh.",
+            "warn",
+            "Failed to send CAPTCHA ntfy alert"
+          )
+        );
         return { done: true };
       }
 
@@ -923,29 +986,33 @@
         runtimeState.consecutiveErrors = 0;
         runtimeState.lastSoftEligible = false;
         runtimeState.lastWasSoftRefresh = false;
-        await syncState({
-          status: "LOGIN_REQUIRED",
-          statusText: "District requested OTP login at Proceed — sign in and restart",
-          nextPollAt: null,
-          holdDeadlineAt: null
-        });
-        await appendLog("District requested login at checkout. Log in on district.in in Firefox and restart watcher.", "warn");
-        await focusTab(tabId);
-        await dispatchAllAlertsAndLog(
-          config,
-          {
-            alertType: "LOGIN_REQUIRED",
-            title: "LOGIN REQUIRED on District.in",
-            priority: "urgent",
-            tags: "warning,lock",
-            clickUrl: res.url || "",
-            body: `District prompted for OTP login when locking seat(s): ${res.seatLabel || ""}. Log in on Firefox now!`
-          },
-          "Sent urgent LOGIN REQUIRED alert to ntfy.sh.",
-          "warn",
-          "Failed to send LOGIN REQUIRED ntfy alert"
-        );
+        await Promise.all([
+          syncState({
+            status: "LOGIN_REQUIRED",
+            statusText: "District requested OTP login at Proceed — sign in and restart",
+            nextPollAt: null,
+            holdDeadlineAt: null
+          }),
+          focusTab(tabId)
+        ]);
         showDesktopNotification("District Login Required", "Sign in via OTP in the open Firefox tab.");
+        fireAlertTask(appendLog("District requested login at checkout. Log in on district.in in Firefox and restart watcher.", "warn"));
+        fireAlertTask(
+          dispatchAllAlertsAndLog(
+            config,
+            {
+              alertType: "LOGIN_REQUIRED",
+              title: "LOGIN REQUIRED on District.in",
+              priority: "urgent",
+              tags: "warning,lock",
+              clickUrl: res.url || "",
+              body: `District prompted for OTP login when locking seat(s): ${res.seatLabel || ""}. Log in on Firefox now!`
+            },
+            "Sent urgent LOGIN REQUIRED alert to ntfy.sh.",
+            "warn",
+            "Failed to send LOGIN REQUIRED ntfy alert"
+          )
+        );
         return { done: true };
       }
 
@@ -1127,6 +1194,16 @@
       activeCycleToken += 1;
       const cycleToken = activeCycleToken;
       const cfg = normalizeConfig(rawConfig || runtimeState.activeConfig || DEFAULT_CONFIG);
+      if (!isStrictHttpsUrl(cfg.ntfyServer)) {
+        await syncState({
+          status: "IDLE",
+          statusText: "Invalid ntfyServer: must use https://",
+          nextPollAt: null,
+          holdDeadlineAt: null
+        });
+        await appendLog("Refused to start watcher: ntfyServer must use https://.", "error");
+        return { ok: false, error: "ntfyServer must use https://" };
+      }
       cfg.topicLocked = true;
       runtimeState.activeConfig = cfg;
       runtimeState.pollCount = 0;
@@ -1224,9 +1301,13 @@
         return { ok: false, ignored: true, reason: "Remote control disabled" };
       }
 
+      const cmdTopic = holdHygiene.getCommandTopic(norm.ntfyTopic);
       const parsed = await holdHygiene.parseAndValidateRemoteCommand(rawData, activeKey, {
         replayCache: remoteReplayCache,
-        nowMs: nowFn()
+        nowMs: nowFn(),
+        strictV2Only: norm.strictV2Only,
+        expectedTopic: cmdTopic || null,
+        expectedChannel: "remote-cmd"
       });
       if (!parsed.valid) {
         if (parsed.ignore) {
@@ -1342,6 +1423,14 @@
 
     function connectRemoteSse(norm, cmdTopic) {
       closeRemoteEventSource();
+      if (!isStrictHttpsUrl(norm.ntfyServer)) {
+        syncRemoteState({
+          status: "ERROR",
+          commandTopic: cmdTopic,
+          lastError: "ntfyServer must use https://"
+        });
+        return;
+      }
       const url = `${norm.ntfyServer}/${encodeURIComponent(cmdTopic)}/sse`;
       syncRemoteState({
         status: "CONNECTING",
@@ -1413,6 +1502,7 @@
         norm.remoteControlEnabled &&
         activeKey &&
         cmdTopic &&
+        isStrictHttpsUrl(norm.ntfyServer) &&
         typeof EventSourceCtor === "function"
       );
 
@@ -1420,9 +1510,11 @@
         activeRemoteKey = "";
         closeRemoteEventSource();
         syncRemoteState({
-          status: "OFF",
+          status: norm.remoteControlEnabled && activeKey && cmdTopic && !isStrictHttpsUrl(norm.ntfyServer) ? "ERROR" : "OFF",
           commandTopic: cmdTopic,
-          lastError: null
+          lastError: norm.remoteControlEnabled && activeKey && cmdTopic && !isStrictHttpsUrl(norm.ntfyServer)
+            ? "ntfyServer must use https://"
+            : null
         });
         return;
       }
@@ -1598,7 +1690,8 @@
       handleContentResult,
       postRemoteStatus,
       dispatchMultiAlerts,
-      playLaptopChime
+      playLaptopChime,
+      flushPendingAlerts
     };
   }
 

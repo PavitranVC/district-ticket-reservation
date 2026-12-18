@@ -20,6 +20,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.Log
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -58,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var scanQrBtn: Button
     private lateinit var pasteKeyBtn: Button
     private lateinit var requireSignedSwitch: SwitchCompat
+    private lateinit var strictV2Switch: SwitchCompat
+    private lateinit var screenPrivacySwitch: SwitchCompat
     private lateinit var remoteStopBtn: Button
     private lateinit var remotePauseBtn: Button
     private lateinit var remoteResumeBtn: Button
@@ -66,6 +69,9 @@ class MainActivity : AppCompatActivity() {
 
     private var updatingSwitchUi = false
     private var updatingSignedUi = false
+    private var updatingStrictV2Ui = false
+    private var updatingPrivacyUi = false
+    private var pasteDialogOpen = false
     private var statusReceiverRegistered = false
     private var remoteReqSeq = 0L
     private val healthHandler = Handler(Looper.getMainLooper())
@@ -146,6 +152,8 @@ class MainActivity : AppCompatActivity() {
         scanQrBtn = findViewById(R.id.scanQrBtn)
         pasteKeyBtn = findViewById(R.id.pasteKeyBtn)
         requireSignedSwitch = findViewById(R.id.requireSignedSwitch)
+        strictV2Switch = findViewById(R.id.strictV2Switch)
+        screenPrivacySwitch = findViewById(R.id.screenPrivacySwitch)
         remoteStopBtn = findViewById(R.id.remoteStopBtn)
         remotePauseBtn = findViewById(R.id.remotePauseBtn)
         remoteResumeBtn = findViewById(R.id.remoteResumeBtn)
@@ -156,6 +164,15 @@ class MainActivity : AppCompatActivity() {
         updatingSignedUi = true
         requireSignedSwitch.isChecked = AlarmPreferences.isRequireSignedAlerts(this)
         updatingSignedUi = false
+
+        updatingStrictV2Ui = true
+        strictV2Switch.isChecked = AlarmPreferences.isStrictV2Only(this)
+        updatingStrictV2Ui = false
+
+        updatingPrivacyUi = true
+        screenPrivacySwitch.isChecked = AlarmPreferences.isScreenPrivacyEnabled(this)
+        updatingPrivacyUi = false
+        updateSecureWindowFlag()
 
         topicInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -170,6 +187,18 @@ class MainActivity : AppCompatActivity() {
             if (updatingSignedUi) return@setOnCheckedChangeListener
             AlarmPreferences.setRequireSignedAlerts(this, isChecked)
             refreshUi()
+        }
+
+        strictV2Switch.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingStrictV2Ui) return@setOnCheckedChangeListener
+            AlarmPreferences.setStrictV2Only(this, isChecked)
+            refreshUi()
+        }
+
+        screenPrivacySwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingPrivacyUi) return@setOnCheckedChangeListener
+            AlarmPreferences.setScreenPrivacyEnabled(this, isChecked)
+            updateSecureWindowFlag()
         }
 
         topicLockBtn.setOnClickListener { handleTopicLockToggle() }
@@ -410,6 +439,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateSecureWindowFlag() {
+        val shouldSecure = pasteDialogOpen || AlarmPreferences.isScreenPrivacyEnabled(this)
+        if (shouldSecure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     private fun showMaskedPasteDialog() {
         val keyField = EditText(this).apply {
             hint = "{\"v\":2,\"topic\":\"...\",\"key\":\"dtk_...\"} or dtk_..."
@@ -445,8 +483,16 @@ class MainActivity : AppCompatActivity() {
             }
             .create()
 
+        dialog.window?.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
+        pasteDialogOpen = true
+        updateSecureWindowFlag()
         dialog.setOnDismissListener {
             keyField.text?.clear()
+            pasteDialogOpen = false
+            updateSecureWindowFlag()
         }
         dialog.show()
     }
@@ -469,6 +515,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlarmPreferences.setAuthKey(this, parsed.key)
         AlarmPreferences.setRequireSignedAlerts(this, true)
+        AlarmPreferences.setStrictV2Only(this, CryptoAuth.isMasterKeyFormat(parsed.key))
         AlarmPreferences.setTopicLocked(this, true)
 
         if (AlarmPreferences.isListenerEnabled(this)) {
@@ -542,6 +589,8 @@ class MainActivity : AppCompatActivity() {
         val locked = AlarmPreferences.isTopicLocked(this)
         val authKey = AlarmPreferences.getAuthKey(this)
         val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+        val strictV2 = AlarmPreferences.isStrictV2Only(this)
+        val modeSuffix = if (strictV2) "Strict v2-only" else "v1+v2"
 
         when {
             authKey.isEmpty() -> {
@@ -564,14 +613,14 @@ class MainActivity : AppCompatActivity() {
             locked -> {
                 val fp = CryptoAuth.keyFingerprint(authKey)
                 topicSecurityHint.setTextColor(Color.parseColor("#34D399"))
-                topicSecurityHint.text = "Topic locked • AES-256-GCM+HMAC-SHA256 E2E active"
+                topicSecurityHint.text = "Topic locked • AES-256-GCM+HMAC-SHA256 E2E active ($modeSuffix)"
                 pairedKeyStatusText.setTextColor(Color.parseColor("#34D399"))
                 pairedKeyStatusText.text = fp.display
             }
             else -> {
                 val fp = CryptoAuth.keyFingerprint(authKey)
                 topicSecurityHint.setTextColor(Color.parseColor("#34D399"))
-                topicSecurityHint.text = "Topic unlocked • AES-256-GCM+HMAC-SHA256 E2E active"
+                topicSecurityHint.text = "Topic unlocked • AES-256-GCM+HMAC-SHA256 E2E active ($modeSuffix)"
                 pairedKeyStatusText.setTextColor(Color.parseColor("#34D399"))
                 pairedKeyStatusText.text = fp.display
             }
@@ -585,6 +634,8 @@ class MainActivity : AppCompatActivity() {
         val locked = AlarmPreferences.isTopicLocked(this)
         val authKey = AlarmPreferences.getAuthKey(this)
         val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+        val strictV2 = AlarmPreferences.isStrictV2Only(this)
+        val screenPrivacy = AlarmPreferences.isScreenPrivacyEnabled(this)
 
         updatingSwitchUi = true
         listenerSwitch.isChecked = enabled
@@ -593,6 +644,15 @@ class MainActivity : AppCompatActivity() {
         updatingSignedUi = true
         requireSignedSwitch.isChecked = requireSigned
         updatingSignedUi = false
+
+        updatingStrictV2Ui = true
+        strictV2Switch.isChecked = strictV2
+        updatingStrictV2Ui = false
+
+        updatingPrivacyUi = true
+        screenPrivacySwitch.isChecked = screenPrivacy
+        updatingPrivacyUi = false
+        updateSecureWindowFlag()
 
         val currentSavedTopic = AlarmPreferences.getTopic(this)
         if (topicInput.text.toString() != currentSavedTopic && !topicInput.hasFocus()) {

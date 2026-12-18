@@ -3,6 +3,8 @@ package com.ticketreservation.sunlightalarm
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.net.URI
+import java.net.URISyntaxException
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
@@ -90,7 +92,8 @@ data class EnvelopeVerifyResult(
     val ts: Long = 0L,
     val nonce: String = "",
     val reason: String = "",
-    val version: Int = 0
+    val version: Int = 0,
+    val ctx: String = ""
 )
 
 data class KeyFingerprint(
@@ -138,6 +141,10 @@ object CryptoAuth {
         ALG_AES_GCM_HMAC_SHA256,
         ALG_HMAC_SHA256
     )
+    val ALLOWED_VERIFY_ALGORITHMS: Set<String> = linkedSetOf(
+        ALG_AES_GCM_HMAC_SHA256,
+        ALG_HMAC_SHA256
+    )
     val REGISTERED_ALGORITHMS: Set<String> = linkedSetOf(
         ALG_AES_GCM_HMAC_SHA256,
         ALG_HMAC_SHA256,
@@ -149,6 +156,7 @@ object CryptoAuth {
     private val NONCE_REGEX = Regex("^[A-Za-z0-9_-]{16,128}$")
     private val IV_HEX_REGEX = Regex("^[0-9a-fA-F]{24}$")
     private val HEX_SIG_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val CTX_HEX_REGEX = Regex("^[0-9a-fA-F]{16}$")
     private val PBKDF2_SALT_BYTES = PBKDF2_SALT.toByteArray(StandardCharsets.UTF_8)
     private val ENC_V2_DOMAIN = "enc-v2".toByteArray(StandardCharsets.UTF_8)
     private val MAC_V2_DOMAIN = "mac-v2".toByteArray(StandardCharsets.UTF_8)
@@ -253,6 +261,24 @@ object CryptoAuth {
 
     fun isMasterKeyFormat(secret: String?): Boolean =
         MASTER_KEY_REGEX.matches(secret?.trim().orEmpty())
+
+    fun isStrictHttpsUrl(url: String?): Boolean {
+        val clean = url?.trim().orEmpty()
+        if (clean.isEmpty() || clean.any { it.isWhitespace() }) return false
+        return try {
+            val uri = URI(clean)
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+        } catch (_: URISyntaxException) {
+            false
+        }
+    }
+
+    fun computeContextTag(topic: String? = null, channel: String? = null): String? {
+        val cleanTopic = topic?.trim().orEmpty()
+        val cleanChannel = channel?.trim().orEmpty()
+        if (cleanTopic.isEmpty() && cleanChannel.isEmpty()) return null
+        return sha256Hex("ctx-v2|$cleanTopic|$cleanChannel").take(16)
+    }
 
     fun normalizeAuthKey(secret: String?): String {
         val clean = secret?.trim().orEmpty()
@@ -385,6 +411,11 @@ object CryptoAuth {
             .firstNotNullOfOrNull { k ->
                 if (obj.isNull(k)) null else obj.optString(k, "").trim().trimEnd('/').takeIf { it.isNotEmpty() }
             }
+        if (server != null) {
+            require(isStrictHttpsUrl(server)) {
+                "Pairing server URL must use strict https://: $server"
+            }
+        }
 
         val rawV = if (obj.has("v")) obj.opt("v") else ENVELOPE_VERSION_V2
         val version = when (rawV) {
@@ -537,7 +568,9 @@ object CryptoAuth {
         nowMs: Long = System.currentTimeMillis(),
         nonce: String? = null,
         iv: String? = null,
-        version: Int? = null
+        version: Int? = null,
+        topic: String? = null,
+        channel: String? = null
     ): String {
         val effAlg = alg ?: if (version == ENVELOPE_VERSION_V1) ALG_HMAC_SHA256 else ALG_AES_GCM_HMAC_SHA256
         val effVersion = version ?: if (effAlg == ALG_HMAC_SHA256) ENVELOPE_VERSION_V1 else ENVELOPE_VERSION_V2
@@ -546,6 +579,7 @@ object CryptoAuth {
         require(nowMs > 0L) { "Invalid envelope timestamp." }
         val effNonce = nonce?.trim() ?: generateNonceHex()
         require(NONCE_REGEX.matches(effNonce)) { "Invalid nonce format." }
+        val ctxTag = computeContextTag(topic, channel)
 
         if (isPqcStubAlgorithm(effAlg)) {
             provider.sign(ByteArray(0), secret)
@@ -554,7 +588,11 @@ object CryptoAuth {
         if (effVersion == ENVELOPE_VERSION_V1) {
             require(effAlg == ALG_HMAC_SHA256) { "Algorithm $effAlg is incompatible with v1 envelope." }
             val payloadJson = canonicalJson(payload)
-            val canonicalInput = "$ENVELOPE_VERSION_V1|$effAlg|$nowMs|$effNonce|$payloadJson"
+            val canonicalInput = if (ctxTag != null) {
+                "$ENVELOPE_VERSION_V1|$effAlg|$nowMs|$effNonce|$ctxTag|$payloadJson"
+            } else {
+                "$ENVELOPE_VERSION_V1|$effAlg|$nowMs|$effNonce|$payloadJson"
+            }
             val sig = provider.sign(canonicalInput.toByteArray(StandardCharsets.UTF_8), secret)
             val envelope = linkedMapOf<String, Any?>(
                 "v" to ENVELOPE_VERSION_V1,
@@ -564,6 +602,9 @@ object CryptoAuth {
                 "payload" to payload,
                 "sig" to sig
             )
+            if (ctxTag != null) {
+                envelope["ctx"] = ctxTag
+            }
             return canonicalJson(envelope)
         }
 
@@ -575,14 +616,23 @@ object CryptoAuth {
         val ivBytes = hexToBytes(effIv) ?: throw IllegalArgumentException("Invalid AES-GCM IV bytes.")
 
         val payloadJson = canonicalJson(payload)
-        val aad = "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce".toByteArray(StandardCharsets.UTF_8)
+        val aadString = if (ctxTag != null) {
+            "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce|$ctxTag"
+        } else {
+            "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce"
+        }
+        val aad = aadString.toByteArray(StandardCharsets.UTF_8)
         val ctB64 = aesGcmProvider.encryptPayload(
             payloadJson.toByteArray(StandardCharsets.UTF_8),
             secret,
             ivBytes,
             aad
         )
-        val macInput = "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce|$effIv|$ctB64"
+        val macInput = if (ctxTag != null) {
+            "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce|$effIv|$ctB64|$ctxTag"
+        } else {
+            "$ENVELOPE_VERSION_V2|$effAlg|$nowMs|$effNonce|$effIv|$ctB64"
+        }
         val sig = provider.sign(macInput.toByteArray(StandardCharsets.UTF_8), secret)
 
         val envelope = linkedMapOf<String, Any?>(
@@ -594,6 +644,9 @@ object CryptoAuth {
             "ct" to ctB64,
             "sig" to sig
         )
+        if (ctxTag != null) {
+            envelope["ctx"] = ctxTag
+        }
         return canonicalJson(envelope)
     }
 
@@ -602,12 +655,18 @@ object CryptoAuth {
         secret: String,
         replayCache: NonceReplayCache? = null,
         nowMs: Long = System.currentTimeMillis(),
-        maxClockSkewMs: Long = MAX_CLOCK_SKEW_MS
+        maxClockSkewMs: Long = MAX_CLOCK_SKEW_MS,
+        strictV2Only: Boolean? = null,
+        rejectLegacyV1: Boolean? = null,
+        expectedTopic: String? = null,
+        expectedChannel: String? = null,
+        requireContextBinding: Boolean = false
     ): EnvelopeVerifyResult {
         val cleanSecret = normalizeAuthKey(secret)
         if (cleanSecret.isEmpty()) {
             return EnvelopeVerifyResult(valid = false, reason = "Auth key is not configured")
         }
+        val effectiveStrictV2 = strictV2Only ?: rejectLegacyV1 ?: isMasterKeyFormat(cleanSecret)
 
         val trimmed = envelopeJson.trim()
         if (!trimmed.startsWith("{")) {
@@ -628,26 +687,74 @@ object CryptoAuth {
         if (version != ENVELOPE_VERSION_V1 && version != ENVELOPE_VERSION_V2) {
             return EnvelopeVerifyResult(valid = false, reason = "Unsupported envelope version: $rawVersion")
         }
+        if (effectiveStrictV2 && version != ENVELOPE_VERSION_V2) {
+            return EnvelopeVerifyResult(
+                valid = false,
+                version = version,
+                reason = "Legacy v1 unencrypted envelope rejected (strict v2-only mode active)"
+            )
+        }
 
         val rawAlg = obj.opt("alg")
         if (rawAlg !is String || rawAlg.isBlank()) {
             return EnvelopeVerifyResult(valid = false, version = version, reason = "Missing algorithm")
         }
         val alg = rawAlg.trim()
+        if (alg.equals("none", ignoreCase = true)) {
+            return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Algorithm 'none' is forbidden")
+        }
         if (isPqcStubAlgorithm(alg)) {
             return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "PQC provider not yet enabled: $alg")
         }
-        val provider = try {
-            getProvider(alg)
-        } catch (_: IllegalArgumentException) {
+        if (!ALLOWED_VERIFY_ALGORITHMS.contains(alg)) {
             return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Unsupported algorithm: $alg")
         }
+        val provider = getProvider(alg)
 
         if (version == ENVELOPE_VERSION_V2 && alg != ALG_AES_GCM_HMAC_SHA256) {
             return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Algorithm $alg requires v1 envelope")
         }
         if (version == ENVELOPE_VERSION_V1 && alg != ALG_HMAC_SHA256) {
             return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Algorithm $alg requires v2 envelope")
+        }
+
+        val hasCtx = obj.has("ctx") && !obj.isNull("ctx")
+        var ctxTag: String? = null
+        if (hasCtx) {
+            val rawCtx = obj.opt("ctx")
+            if (rawCtx !is String || !CTX_HEX_REGEX.matches(rawCtx.trim())) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Invalid envelope context tag")
+            }
+            ctxTag = rawCtx.trim().lowercase()
+        }
+
+        val expectedCtx = computeContextTag(expectedTopic, expectedChannel)
+        if (expectedCtx != null) {
+            if (ctxTag == null) {
+                if (requireContextBinding) {
+                    return EnvelopeVerifyResult(
+                        valid = false,
+                        alg = alg,
+                        version = version,
+                        reason = "Missing required envelope context binding"
+                    )
+                }
+            } else if (!constantTimeEquals(ctxTag, expectedCtx)) {
+                return EnvelopeVerifyResult(
+                    valid = false,
+                    alg = alg,
+                    version = version,
+                    ctx = ctxTag,
+                    reason = "Envelope context binding mismatch (topic/channel)"
+                )
+            }
+        } else if (requireContextBinding && ctxTag == null) {
+            return EnvelopeVerifyResult(
+                valid = false,
+                alg = alg,
+                version = version,
+                reason = "Missing required envelope context binding"
+            )
         }
 
         val rawTs = obj.opt("ts")
@@ -675,7 +782,11 @@ object CryptoAuth {
             val candidate = obj.opt("payload") as? JSONObject
                 ?: return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Missing envelope payload object")
             val payloadJson = canonicalJson(candidate)
-            val canonicalInput = "$ENVELOPE_VERSION_V1|$alg|$ts|$nonce|$payloadJson"
+            val canonicalInput = if (ctxTag != null) {
+                "$ENVELOPE_VERSION_V1|$alg|$ts|$nonce|$ctxTag|$payloadJson"
+            } else {
+                "$ENVELOPE_VERSION_V1|$alg|$ts|$nonce|$payloadJson"
+            }
             val sigOk = try {
                 provider.verify(canonicalInput.toByteArray(StandardCharsets.UTF_8), sig, cleanSecret)
             } catch (e: UnsupportedOperationException) {
@@ -700,7 +811,11 @@ object CryptoAuth {
             }
             val ctB64 = rawCt.trim()
 
-            val macInput = "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce|$iv|$ctB64"
+            val macInput = if (ctxTag != null) {
+                "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce|$iv|$ctB64|$ctxTag"
+            } else {
+                "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce|$iv|$ctB64"
+            }
             val sigOk = try {
                 provider.verify(macInput.toByteArray(StandardCharsets.UTF_8), sig, cleanSecret)
             } catch (e: UnsupportedOperationException) {
@@ -710,7 +825,12 @@ object CryptoAuth {
                 return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Invalid cryptographic signature")
             }
 
-            val aad = "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce".toByteArray(StandardCharsets.UTF_8)
+            val aadString = if (ctxTag != null) {
+                "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce|$ctxTag"
+            } else {
+                "$ENVELOPE_VERSION_V2|$alg|$ts|$nonce"
+            }
+            val aad = aadString.toByteArray(StandardCharsets.UTF_8)
             val plaintextBytes = try {
                 aesGcmProvider.decryptPayload(ctB64, cleanSecret, ivBytes, aad)
             } catch (_: GeneralSecurityException) {
@@ -738,7 +858,8 @@ object CryptoAuth {
             ts = ts,
             nonce = nonce,
             reason = "OK",
-            version = version
+            version = version,
+            ctx = ctxTag.orEmpty()
         )
     }
 

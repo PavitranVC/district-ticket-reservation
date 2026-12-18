@@ -48,6 +48,10 @@ class AdbPairingReceiver : BroadcastReceiver() {
         }
         AlarmPreferences.setAuthKey(context, resolvedKey)
         AlarmPreferences.setRequireSignedAlerts(context, intent.getBooleanExtra("require_signed", true))
+        AlarmPreferences.setStrictV2Only(
+            context,
+            intent.getBooleanExtra("strict_v2_only", CryptoAuth.isMasterKeyFormat(resolvedKey))
+        )
         AlarmPreferences.setTopicLocked(context, intent.getBooleanExtra("lock_topic", true))
 
         if (AlarmPreferences.isListenerEnabled(context)) {

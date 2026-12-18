@@ -753,6 +753,9 @@ class NtfyListenerService : Service() {
                 val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
                 val sinceValue = URLEncoder.encode(cursorTracker.buildSinceQueryValue(), "UTF-8")
                 val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse?since=$sinceValue"
+                require(CryptoAuth.isStrictHttpsUrl(sseUrl)) {
+                    "ntfy SSE stream requires strict https://"
+                }
 
                 val cm = connectivityManager
                     ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {

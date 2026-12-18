@@ -126,6 +126,7 @@ def merge_shared_prefs_xml(existing_xml: str | None, *, topic: str, auth_key: st
     set_string("remote_pin", auth_key)
     set_boolean("topic_locked", True)
     set_boolean("require_signed_alerts", True)
+    set_boolean("strict_v2_only", True)
 
     ET.indent(root, space="    ")
     xml_body = ET.tostring(root, encoding="unicode")
@@ -148,6 +149,7 @@ def update_config_files(
         if topic:
             notif["ntfy_topic"] = topic
         notif["auth_key"] = auth_key
+        notif["strict_v2_only"] = True
         notif.pop("remote_pin", None)
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         updated.append(path)
@@ -203,6 +205,9 @@ def provision_android_via_adb(
         auth_key,
         "--ez",
         "require_signed",
+        "true",
+        "--ez",
+        "strict_v2_only",
         "true",
         "--ez",
         "lock_topic",

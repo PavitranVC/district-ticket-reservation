@@ -52,6 +52,7 @@ class TestPairPhoneCli:
         assert booleans["listener_enabled"] == "true"
         assert booleans["topic_locked"] == "true"
         assert booleans["require_signed_alerts"] == "true"
+        assert booleans["strict_v2_only"] == "true"
 
     def test_main_updates_configs_and_calls_adb_provision(
         self, tmp_path: Path, monkeypatch, capsys

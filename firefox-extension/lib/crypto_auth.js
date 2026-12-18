@@ -20,6 +20,10 @@
     ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256
   ]);
+  const ALLOWED_VERIFY_ALGORITHMS = Object.freeze([
+    ALG_AES_GCM_HMAC_SHA256,
+    ALG_HMAC_SHA256
+  ]);
   const REGISTERED_ALGORITHMS = Object.freeze([
     ALG_AES_GCM_HMAC_SHA256,
     ALG_HMAC_SHA256,
@@ -43,6 +47,7 @@
   const NONCE_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
   const IV_HEX_REGEX = /^[0-9a-fA-F]{24}$/;
   const HEX_SIG_REGEX = /^[0-9a-fA-F]{64}$/;
+  const CTX_HEX_REGEX = /^[0-9a-fA-F]{16}$/;
   const BASE64_REGEX = /^[A-Za-z0-9+/]+={0,2}$/;
 
   const encoder = new TextEncoder();
@@ -139,6 +144,16 @@
     const bytes = input instanceof Uint8Array ? input : encoder.encode(String(input ?? ""));
     const digest = await webCrypto.subtle.digest("SHA-256", bytes);
     return bytesToHex(new Uint8Array(digest));
+  }
+
+  async function computeContextTag(topic = null, channel = null) {
+    const cleanTopic = String(topic ?? "").trim();
+    const cleanChannel = String(channel ?? "").trim();
+    if (!cleanTopic && !cleanChannel) {
+      return null;
+    }
+    const digestHex = await sha256Hex(`ctx-v2|${cleanTopic}|${cleanChannel}`);
+    return digestHex.slice(0, 16);
   }
 
   async function constantTimeEqualSecrets(candidate, expected) {
@@ -387,6 +402,17 @@
     const topic = typeof rawTopic === "string" && rawTopic.trim() ? rawTopic.trim() : null;
     const rawServer = obj.server || obj.ntfy_server || obj.ntfyServer;
     const server = typeof rawServer === "string" && rawServer.trim() ? rawServer.trim().replace(/\/+$/, "") : null;
+    if (server !== null) {
+      let parsedServer = null;
+      try {
+        parsedServer = new URL(server);
+      } catch (_) {
+        parsedServer = null;
+      }
+      if (!parsedServer || parsedServer.protocol !== "https:" || !parsedServer.hostname) {
+        throw new Error("Pairing JSON 'server' must use https://.");
+      }
+    }
     const rawV = obj.v !== undefined ? obj.v : ENVELOPE_VERSION_V2;
     if (typeof rawV !== "number" || !Number.isInteger(rawV) || (rawV !== 1 && rawV !== 2)) {
       throw new Error(`Unsupported pairing version: ${rawV}`);
@@ -569,7 +595,7 @@
   async function signEnvelope(
     payload,
     secret,
-    { alg = null, nowMs = Date.now(), nonce = null, iv = null, version = null } = {}
+    { alg = null, nowMs = Date.now(), nonce = null, iv = null, version = null, topic = null, channel = null } = {}
   ) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       throw new Error("Envelope payload must be a plain object.");
@@ -591,6 +617,7 @@
     if (!NONCE_REGEX.test(effNonce)) {
       throw new Error("Invalid nonce format.");
     }
+    const ctxTag = await computeContextTag(topic, channel);
 
     if (isPqcStubAlgorithm(effAlg)) {
       await provider.sign(new Uint8Array(0), secret);
@@ -601,16 +628,22 @@
         throw new Error(`Algorithm ${effAlg} is incompatible with v1 envelope.`);
       }
       const payloadJson = canonicalJson(payload);
-      const canonicalInput = `${ENVELOPE_VERSION_V1}|${effAlg}|${ts}|${effNonce}|${payloadJson}`;
+      const canonicalInput = ctxTag
+        ? `${ENVELOPE_VERSION_V1}|${effAlg}|${ts}|${effNonce}|${ctxTag}|${payloadJson}`
+        : `${ENVELOPE_VERSION_V1}|${effAlg}|${ts}|${effNonce}|${payloadJson}`;
       const sig = await provider.sign(encoder.encode(canonicalInput), secret);
-      return canonicalJson({
+      const envV1 = {
         v: ENVELOPE_VERSION_V1,
         alg: effAlg,
         ts,
         nonce: effNonce,
         payload,
         sig
-      });
+      };
+      if (ctxTag !== null) {
+        envV1.ctx = ctxTag;
+      }
+      return canonicalJson(envV1);
     }
 
     if (effVersion !== ENVELOPE_VERSION_V2 || effAlg !== ALG_AES_GCM_HMAC_SHA256) {
@@ -623,12 +656,18 @@
     }
     const ivBytes = hexToBytes(effIv);
     const payloadJson = canonicalJson(payload);
-    const aad = encoder.encode(`${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}`);
+    const aad = encoder.encode(
+      ctxTag
+        ? `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}|${ctxTag}`
+        : `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}`
+    );
     const ctB64 = await provider.encryptPayload(encoder.encode(payloadJson), secret, ivBytes, aad);
-    const macInput = `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}|${effIv}|${ctB64}`;
+    const macInput = ctxTag
+      ? `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}|${effIv}|${ctB64}|${ctxTag}`
+      : `${ENVELOPE_VERSION_V2}|${effAlg}|${ts}|${effNonce}|${effIv}|${ctB64}`;
     const sig = await provider.sign(encoder.encode(macInput), secret);
 
-    return canonicalJson({
+    const envV2 = {
       v: ENVELOPE_VERSION_V2,
       alg: effAlg,
       ts,
@@ -636,17 +675,39 @@
       iv: effIv,
       ct: ctB64,
       sig
-    });
+    };
+    if (ctxTag !== null) {
+      envV2.ctx = ctxTag;
+    }
+    return canonicalJson(envV2);
   }
 
   async function verifyEnvelope(
     envelopeInput,
     secret,
-    { replayCache = null, nowMs = Date.now(), maxClockSkewMs = MAX_CLOCK_SKEW_MS } = {}
+    {
+      replayCache = null,
+      nowMs = Date.now(),
+      maxClockSkewMs = MAX_CLOCK_SKEW_MS,
+      strictV2Only = null,
+      rejectLegacyV1 = null,
+      expectedTopic = null,
+      expectedChannel = null,
+      requireContextBinding = false
+    } = {}
   ) {
     const cleanSecret = normalizeAuthKey(secret);
     if (!cleanSecret) {
       return { valid: false, reason: "Auth key is not configured" };
+    }
+
+    let effectiveStrictV2;
+    if (typeof rejectLegacyV1 === "boolean") {
+      effectiveStrictV2 = rejectLegacyV1;
+    } else if (typeof strictV2Only === "boolean") {
+      effectiveStrictV2 = strictV2Only;
+    } else {
+      effectiveStrictV2 = isMasterKeyFormat(cleanSecret);
     }
 
     let obj = envelopeInput;
@@ -673,26 +734,53 @@
     if (v !== ENVELOPE_VERSION_V1 && v !== ENVELOPE_VERSION_V2) {
       return { valid: false, reason: `Unsupported envelope version: ${v}` };
     }
+    if (effectiveStrictV2 && v !== ENVELOPE_VERSION_V2) {
+      return {
+        valid: false,
+        version: v,
+        reason: "Legacy v1 unencrypted envelope rejected (strict v2-only mode active)"
+      };
+    }
 
     if (typeof obj.alg !== "string" || !obj.alg.trim()) {
       return { valid: false, version: v, reason: "Missing algorithm" };
     }
     const alg = obj.alg.trim();
+    if (alg.toLowerCase() === "none") {
+      return { valid: false, alg, version: v, reason: "Algorithm 'none' is forbidden" };
+    }
     if (isPqcStubAlgorithm(alg)) {
       return { valid: false, alg, version: v, reason: `PQC provider not yet enabled: ${alg}` };
     }
-    let provider;
-    try {
-      provider = getProvider(alg);
-    } catch (_) {
+    if (!ALLOWED_VERIFY_ALGORITHMS.includes(alg)) {
       return { valid: false, alg, version: v, reason: `Unsupported algorithm: ${alg}` };
     }
+    const provider = getProvider(alg);
 
     if (v === ENVELOPE_VERSION_V2 && alg !== ALG_AES_GCM_HMAC_SHA256) {
       return { valid: false, alg, version: v, reason: `Algorithm ${alg} requires v1 envelope` };
     }
     if (v === ENVELOPE_VERSION_V1 && alg !== ALG_HMAC_SHA256) {
       return { valid: false, alg, version: v, reason: `Algorithm ${alg} requires v2 envelope` };
+    }
+
+    let ctxTag = null;
+    if (obj.ctx !== undefined && obj.ctx !== null) {
+      if (typeof obj.ctx !== "string" || !CTX_HEX_REGEX.test(obj.ctx.trim())) {
+        return { valid: false, alg, version: v, reason: "Invalid envelope context tag" };
+      }
+      ctxTag = obj.ctx.trim().toLowerCase();
+    }
+
+    const expectedCtx = await computeContextTag(expectedTopic, expectedChannel);
+    if (expectedCtx !== null) {
+      if (ctxTag === null) {
+        if (requireContextBinding) {
+          return { valid: false, alg, version: v, reason: "Missing required envelope context binding" };
+        }
+      } else if (!constantTimeEqualBytes(hexToBytes(ctxTag), hexToBytes(expectedCtx))) {
+        return { valid: false, alg, version: v, ctx: ctxTag, reason: "Envelope context binding mismatch (topic/channel)" };
+      }
     }
 
     if (typeof obj.ts !== "number" || !Number.isInteger(obj.ts) || obj.ts <= 0) {
@@ -719,7 +807,9 @@
         return { valid: false, alg, ts, nonce, version: v, reason: "Missing envelope payload object" };
       }
       const payloadJson = canonicalJson(obj.payload);
-      const canonicalInput = `${ENVELOPE_VERSION_V1}|${alg}|${ts}|${nonce}|${payloadJson}`;
+      const canonicalInput = ctxTag
+        ? `${ENVELOPE_VERSION_V1}|${alg}|${ts}|${nonce}|${ctxTag}|${payloadJson}`
+        : `${ENVELOPE_VERSION_V1}|${alg}|${ts}|${nonce}|${payloadJson}`;
       let sigOk = false;
       try {
         sigOk = await provider.verify(encoder.encode(canonicalInput), sig, cleanSecret);
@@ -744,7 +834,9 @@
       }
       const ctB64 = obj.ct.trim();
 
-      const macInput = `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}|${iv}|${ctB64}`;
+      const macInput = ctxTag
+        ? `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}|${iv}|${ctB64}|${ctxTag}`
+        : `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}|${iv}|${ctB64}`;
       let sigOk = false;
       try {
         sigOk = await provider.verify(encoder.encode(macInput), sig, cleanSecret);
@@ -755,7 +847,11 @@
         return { valid: false, alg, ts, nonce, version: v, reason: "Invalid cryptographic signature" };
       }
 
-      const aad = encoder.encode(`${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}`);
+      const aad = encoder.encode(
+        ctxTag
+          ? `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}|${ctxTag}`
+          : `${ENVELOPE_VERSION_V2}|${alg}|${ts}|${nonce}`
+      );
       let plaintextBytes;
       try {
         plaintextBytes = await provider.decryptPayload(ctB64, cleanSecret, ivBytes, aad);
@@ -785,6 +881,7 @@
       ts,
       nonce,
       version: v,
+      ctx: ctxTag || "",
       reason: "OK"
     };
   }
@@ -798,6 +895,7 @@
     ALG_ML_DSA_65,
     ALG_ML_KEM_768_AES_GCM,
     SUPPORTED_ALGORITHMS,
+    ALLOWED_VERIFY_ALGORITHMS,
     REGISTERED_ALGORITHMS,
     KEY_PREFIX,
     PBKDF2_SALT,
@@ -810,6 +908,7 @@
     PROVIDERS,
     canonicalJson,
     sha256Hex,
+    computeContextTag,
     constantTimeEqualBytes,
     constantTimeEqualSecrets,
     isMasterKeyFormat,

@@ -349,9 +349,6 @@ object SunlightAlarmCoordinator {
 
     private fun sanitizeCheckoutUrl(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
-        return trimmed.takeIf {
-            it.startsWith("https://", ignoreCase = true) ||
-                it.startsWith("http://", ignoreCase = true)
-        }
+        return trimmed.takeIf { CryptoAuth.isStrictHttpsUrl(it) }
     }
 }

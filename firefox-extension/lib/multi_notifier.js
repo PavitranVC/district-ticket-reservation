@@ -23,8 +23,28 @@
     return String(value ?? "").trim();
   }
 
-  function isHttpUrl(url) {
-    return /^https?:\/\/\S+$/i.test(cleanStr(url));
+  function isHttpsUrl(url) {
+    const clean = cleanStr(url);
+    if (!clean || /\s/.test(clean)) return false;
+    try {
+      const parsed = new URL(clean);
+      return parsed.protocol === "https:" && Boolean(parsed.hostname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function splitMultiValues(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const part of cleanStr(raw).split(/[,\r\n]+/)) {
+      const item = part.trim();
+      if (item && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
   }
 
   function formatAlertText(alert = {}) {
@@ -50,50 +70,80 @@
     return 0x3b82f6;
   }
 
-  function buildTelegramRequest(config, alert = {}) {
+  function buildTelegramRequests(config, alert = {}) {
     const cfg = config || {};
     if (!cfg.telegramEnabled) {
-      return { enabled: false, ready: false, reason: "disabled" };
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
     }
     const token = cleanStr(cfg.telegramBotToken);
-    const chatId = cleanStr(cfg.telegramChatId);
-    if (!token || !chatId) {
-      return { enabled: true, ready: false, reason: "Missing Telegram bot token or chat ID" };
+    const chatIds = splitMultiValues(cfg.telegramChatId);
+    if (!token || chatIds.length === 0) {
+      return { enabled: true, ready: false, reason: "Missing Telegram bot token or chat ID", requests: [], invalidErrors: [] };
     }
     if (/[\s/?#]/.test(token)) {
-      return { enabled: true, ready: false, reason: "Invalid Telegram bot token format" };
+      return { enabled: true, ready: false, reason: "Invalid Telegram bot token format", requests: [], invalidErrors: [] };
     }
-    return {
-      enabled: true,
-      ready: true,
-      method: "POST",
-      url: `https://api.telegram.org/bot${token}/sendMessage`,
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: formatAlertText(alert).slice(0, 4096),
-        disable_web_page_preview: true
-      })
-    };
-  }
+    const endpoint = `https://api.telegram.org/bot${token}/sendMessage`;
+    const text = formatAlertText(alert).slice(0, 4096);
+    const requests = [];
+    const invalidErrors = [];
 
-  function buildDiscordRequest(config, alert = {}) {
-    const cfg = config || {};
-    if (!cfg.discordEnabled) {
-      return { enabled: false, ready: false, reason: "disabled" };
+    for (const chatId of chatIds) {
+      if (/\s/.test(chatId)) {
+        invalidErrors.push(`Invalid Telegram chat ID "${chatId}"`);
+        continue;
+      }
+      requests.push({
+        enabled: true,
+        ready: true,
+        target: chatId,
+        method: "POST",
+        url: endpoint,
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text,
+          disable_web_page_preview: true
+        })
+      });
     }
-    const webhookUrl = cleanStr(cfg.discordWebhookUrl);
-    if (!webhookUrl) {
-      return { enabled: true, ready: false, reason: "Missing Discord webhook URL" };
-    }
-    if (!DISCORD_WEBHOOK_RE.test(webhookUrl)) {
+
+    if (requests.length === 0) {
       return {
         enabled: true,
         ready: false,
-        reason: "Discord webhook URL must start with https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/"
+        reason: invalidErrors[0] || "Invalid Telegram chat ID",
+        requests: [],
+        invalidErrors
       };
+    }
+
+    return {
+      enabled: true,
+      ready: true,
+      requests,
+      invalidErrors
+    };
+  }
+
+  function buildTelegramRequest(config, alert = {}) {
+    const batch = buildTelegramRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
+  }
+
+  function buildDiscordRequests(config, alert = {}) {
+    const cfg = config || {};
+    if (!cfg.discordEnabled) {
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
+    }
+    const webhookUrls = splitMultiValues(cfg.discordWebhookUrl);
+    if (webhookUrls.length === 0) {
+      return { enabled: true, ready: false, reason: "Missing Discord webhook URL", requests: [], invalidErrors: [] };
     }
 
     const title = cleanStr(alert.title) || "District Ticket Alert";
@@ -106,24 +156,62 @@
       description: (body || title).slice(0, 4000),
       color: resolveDiscordColor(alert)
     };
-    if (isHttpUrl(clickUrl)) {
+    if (isHttpsUrl(clickUrl)) {
       embed.url = clickUrl;
+    }
+
+    const payloadStr = JSON.stringify({
+      username: "District Ticket Watcher",
+      content: priority === "urgent" ? `**${title}**` : title,
+      embeds: [embed]
+    });
+
+    const requests = [];
+    const invalidErrors = [];
+    for (const webhookUrl of webhookUrls) {
+      if (!DISCORD_WEBHOOK_RE.test(webhookUrl) || !isHttpsUrl(webhookUrl)) {
+        invalidErrors.push(
+          "Discord webhook URL must start with https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/"
+        );
+        continue;
+      }
+      requests.push({
+        enabled: true,
+        ready: true,
+        target: webhookUrl,
+        method: "POST",
+        url: webhookUrl,
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: payloadStr
+      });
+    }
+
+    if (requests.length === 0) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: invalidErrors[0] || "Invalid Discord webhook URL",
+        requests: [],
+        invalidErrors
+      };
     }
 
     return {
       enabled: true,
       ready: true,
-      method: "POST",
-      url: webhookUrl,
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        username: "District Ticket Watcher",
-        content: priority === "urgent" ? `**${title}**` : title,
-        embeds: [embed]
-      })
+      requests,
+      invalidErrors
     };
+  }
+
+  function buildDiscordRequest(config, alert = {}) {
+    const batch = buildDiscordRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
   }
 
   function normalizePushoverPriority(rawPriority) {
@@ -132,15 +220,15 @@
     return Math.max(-2, Math.min(2, parsed));
   }
 
-  function buildPushoverRequest(config, alert = {}) {
+  function buildPushoverRequests(config, alert = {}) {
     const cfg = config || {};
     if (!cfg.pushoverEnabled) {
-      return { enabled: false, ready: false, reason: "disabled" };
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
     }
     const appToken = cleanStr(cfg.pushoverAppToken);
-    const userKey = cleanStr(cfg.pushoverUserKey);
-    if (!appToken || !userKey) {
-      return { enabled: true, ready: false, reason: "Missing Pushover app token or user key" };
+    const userKeys = splitMultiValues(cfg.pushoverUserKey);
+    if (!appToken || userKeys.length === 0) {
+      return { enabled: true, ready: false, reason: "Missing Pushover app token or user key", requests: [], invalidErrors: [] };
     }
 
     const priority = normalizePushoverPriority(cfg.pushoverPriority);
@@ -148,75 +236,127 @@
     const message = cleanStr(alert.body) || title;
     const clickUrl = cleanStr(alert.clickUrl);
 
-    const payload = {
-      token: appToken,
-      user: userKey,
-      title: title.slice(0, 250),
-      message: message.slice(0, 1024),
-      priority
-    };
-    if (priority === 2) {
-      payload.retry = 30;
-      payload.expire = 300;
+    const requests = [];
+    const invalidErrors = [];
+    for (const userKey of userKeys) {
+      if (/\s/.test(userKey)) {
+        invalidErrors.push("Pushover user key contains whitespace");
+        continue;
+      }
+      const payload = {
+        token: appToken,
+        user: userKey,
+        title: title.slice(0, 250),
+        message: message.slice(0, 1024),
+        priority
+      };
+      if (priority === 2) {
+        payload.retry = 30;
+        payload.expire = 300;
+      }
+      if (isHttpsUrl(clickUrl)) {
+        payload.url = clickUrl;
+        payload.url_title = "Open District Checkout";
+      }
+      requests.push({
+        enabled: true,
+        ready: true,
+        target: userKey,
+        method: "POST",
+        url: "https://api.pushover.net/1/messages.json",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(payload)
+      });
     }
-    if (isHttpUrl(clickUrl)) {
-      payload.url = clickUrl;
-      payload.url_title = "Open District Checkout";
+
+    if (requests.length === 0) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: invalidErrors[0] || "Invalid Pushover user key",
+        requests: [],
+        invalidErrors
+      };
     }
 
     return {
       enabled: true,
       ready: true,
-      method: "POST",
-      url: "https://api.pushover.net/1/messages.json",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
+      requests,
+      invalidErrors
     };
   }
 
-  function parseEmailRecipients(rawTo) {
-    return cleanStr(rawTo)
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.includes("@") && !/\s/.test(s));
+  function buildPushoverRequest(config, alert = {}) {
+    const batch = buildPushoverRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
   }
 
-  function buildEmailRequest(config, alert = {}) {
+  function parseEmailRecipients(rawTo) {
+    return splitMultiValues(rawTo).filter((s) => {
+      const parts = s.split("@");
+      return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]) && !/\s/.test(s);
+    });
+  }
+
+  function buildEmailRequests(config, alert = {}) {
     const cfg = config || {};
     if (!cfg.emailEnabled) {
-      return { enabled: false, ready: false, reason: "disabled" };
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
     }
     const apiKey = cleanStr(cfg.resendApiKey);
     const recipients = parseEmailRecipients(cfg.emailTo);
     const fromAddr = cleanStr(cfg.emailFrom) || "onboarding@resend.dev";
     if (!apiKey || recipients.length === 0) {
-      return { enabled: true, ready: false, reason: "Missing Resend API key or valid recipient email" };
+      return { enabled: true, ready: false, reason: "Missing Resend API key or valid recipient email", requests: [], invalidErrors: [] };
     }
     if (!fromAddr.includes("@") || /\s/.test(fromAddr)) {
-      return { enabled: true, ready: false, reason: "Invalid sender email address" };
+      return { enabled: true, ready: false, reason: "Invalid sender email address", requests: [], invalidErrors: [] };
     }
 
     const title = cleanStr(alert.title) || "District Ticket Alert";
     const textBody = formatAlertText(alert);
+    const requests = [];
+    for (let i = 0; i < recipients.length; i += 50) {
+      const batch = recipients.slice(i, i + 50);
+      requests.push({
+        enabled: true,
+        ready: true,
+        target: batch.join(", "),
+        method: "POST",
+        url: "https://api.resend.com/emails",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          from: fromAddr,
+          to: batch,
+          subject: title.slice(0, 250),
+          text: textBody
+        })
+      });
+    }
 
     return {
       enabled: true,
       ready: true,
-      method: "POST",
-      url: "https://api.resend.com/emails",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        from: fromAddr,
-        to: recipients,
-        subject: title.slice(0, 250),
-        text: textBody
-      })
+      requests,
+      invalidErrors: []
     };
+  }
+
+  function buildEmailRequest(config, alert = {}) {
+    const batch = buildEmailRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
   }
 
   const CALLMEBOT_PHONE_RE = /^\+?\d{7,18}$/;
@@ -237,46 +377,111 @@
     return Boolean(allowUuid && CALLMEBOT_UUID_RE.test(recipient));
   }
 
-  function buildCallMeBotRequest(config, alert = {}, spec) {
-    const cfg = config || {};
-    if (!cfg[spec.enabledKey]) {
-      return { enabled: false, ready: false, reason: "disabled" };
-    }
-    const phone = normalizeCallMeBotRecipient(cfg[spec.phoneKey], { allowUuid: spec.allowUuid });
-    const apiKey = cleanStr(cfg[spec.apiKeyKey]);
-    if (!phone || !apiKey) {
+  function parseCallMeBotTargets(rawPhone, rawApiKey, { allowUuid = false, label = "CallMeBot" } = {}) {
+    const phoneEntries = splitMultiValues(rawPhone);
+    const keyEntries = splitMultiValues(rawApiKey);
+    if (phoneEntries.length === 0) {
       return {
-        enabled: true,
-        ready: false,
-        reason: `Missing ${spec.label} ${spec.allowUuid ? "phone/UUID" : "phone"} or CallMeBot API key`
-      };
-    }
-    if (!isValidCallMeBotRecipient(phone, { allowUuid: spec.allowUuid })) {
-      return {
-        enabled: true,
-        ready: false,
-        reason: `Invalid ${spec.label} ${spec.allowUuid ? "phone number or UUID" : "phone number"} format`
+        targets: [],
+        invalidErrors: [`Missing ${label} ${allowUuid ? "phone/UUID" : "phone"}`]
       };
     }
 
-    const params = new URLSearchParams({
-      phone,
-      text: formatAlertText(alert).slice(0, 2000),
-      apikey: apiKey
+    const targets = [];
+    const invalidErrors = [];
+    const seenPairs = new Set();
+
+    for (let i = 0; i < phoneEntries.length; i++) {
+      const entry = phoneEntries[i];
+      const colonIdx = entry.indexOf(":");
+      let rawRecip;
+      let apiKey;
+      if (colonIdx !== -1) {
+        rawRecip = entry.slice(0, colonIdx);
+        apiKey = entry.slice(colonIdx + 1).trim();
+      } else {
+        rawRecip = entry;
+        if (keyEntries.length === phoneEntries.length) {
+          apiKey = keyEntries[i];
+        } else if (keyEntries.length === 1) {
+          apiKey = keyEntries[0];
+        } else {
+          apiKey = "";
+        }
+      }
+
+      const phone = normalizeCallMeBotRecipient(rawRecip, { allowUuid });
+      if (!phone || !apiKey) {
+        invalidErrors.push(`Missing ${label} ${allowUuid ? "phone/UUID" : "phone"} or CallMeBot API key`);
+        continue;
+      }
+      if (!isValidCallMeBotRecipient(phone, { allowUuid })) {
+        invalidErrors.push(`Invalid ${label} ${allowUuid ? "phone number or UUID" : "phone number"} format`);
+        continue;
+      }
+
+      const pairKey = `${phone}:${apiKey}`;
+      if (!seenPairs.has(pairKey)) {
+        seenPairs.add(pairKey);
+        targets.push({ phone, apiKey });
+      }
+    }
+
+    return { targets, invalidErrors };
+  }
+
+  function buildCallMeBotRequests(config, alert = {}, spec) {
+    const cfg = config || {};
+    if (!cfg[spec.enabledKey]) {
+      return { enabled: false, ready: false, reason: "disabled", requests: [], invalidErrors: [] };
+    }
+    if (!isHttpsUrl(spec.endpoint)) {
+      return { enabled: true, ready: false, reason: `${spec.label} endpoint must use https://`, requests: [], invalidErrors: [] };
+    }
+
+    const { targets, invalidErrors } = parseCallMeBotTargets(cfg[spec.phoneKey], cfg[spec.apiKeyKey], {
+      allowUuid: spec.allowUuid,
+      label: spec.label
+    });
+
+    if (targets.length === 0) {
+      return {
+        enabled: true,
+        ready: false,
+        reason: invalidErrors[0] || `Missing ${spec.label} ${spec.allowUuid ? "phone/UUID" : "phone"} or CallMeBot API key`,
+        requests: [],
+        invalidErrors
+      };
+    }
+
+    const textPayload = formatAlertText(alert).slice(0, 2000);
+    const requests = targets.map(({ phone, apiKey }) => {
+      const params = new URLSearchParams({
+        phone,
+        text: textPayload,
+        apikey: apiKey
+      });
+      return {
+        enabled: true,
+        ready: true,
+        target: phone,
+        method: "GET",
+        url: `${spec.endpoint}?${params.toString()}`,
+        headers: {},
+        body: undefined
+      };
     });
 
     return {
       enabled: true,
       ready: true,
-      method: "GET",
-      url: `${spec.endpoint}?${params.toString()}`,
-      headers: {},
-      body: undefined
+      requests,
+      invalidErrors
     };
   }
 
-  function buildWhatsappRequest(config, alert = {}) {
-    return buildCallMeBotRequest(config, alert, {
+  function buildWhatsappRequests(config, alert = {}) {
+    return buildCallMeBotRequests(config, alert, {
       label: "WhatsApp",
       enabledKey: "whatsappEnabled",
       phoneKey: "whatsappPhone",
@@ -286,8 +491,16 @@
     });
   }
 
-  function buildSignalRequest(config, alert = {}) {
-    return buildCallMeBotRequest(config, alert, {
+  function buildWhatsappRequest(config, alert = {}) {
+    const batch = buildWhatsappRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
+  }
+
+  function buildSignalRequests(config, alert = {}) {
+    return buildCallMeBotRequests(config, alert, {
       label: "Signal",
       enabledKey: "signalEnabled",
       phoneKey: "signalPhone",
@@ -297,20 +510,32 @@
     });
   }
 
-  const BUILDERS = {
-    telegram: buildTelegramRequest,
-    discord: buildDiscordRequest,
-    pushover: buildPushoverRequest,
-    email: buildEmailRequest,
-    whatsapp: buildWhatsappRequest,
-    signal: buildSignalRequest
+  function buildSignalRequest(config, alert = {}) {
+    const batch = buildSignalRequests(config, alert);
+    if (!batch.enabled || !batch.ready) {
+      return { enabled: batch.enabled, ready: false, reason: batch.reason };
+    }
+    return batch.requests[0];
+  }
+
+  const BATCH_BUILDERS = {
+    telegram: buildTelegramRequests,
+    discord: buildDiscordRequests,
+    pushover: buildPushoverRequests,
+    email: buildEmailRequests,
+    whatsapp: buildWhatsappRequests,
+    signal: buildSignalRequests
   };
 
   async function sendChannelRequest(channel, label, spec, fetchFn) {
+    if (!isHttpsUrl(spec && spec.url)) {
+      throw new Error("Insecure non-HTTPS URL rejected");
+    }
     if (!fetchFn) {
       return {
         channel,
         label,
+        target: spec.target || "",
         enabled: true,
         skipped: false,
         ok: false,
@@ -336,6 +561,7 @@
     return {
       channel,
       label,
+      target: spec.target || "",
       enabled: true,
       skipped: false,
       ok: true,
@@ -349,10 +575,11 @@
     const results = {};
     const summaryList = [];
     const activeTasks = [];
+    const channelMeta = new Map();
 
     for (const { key, label } of CHANNEL_SPECS) {
-      const spec = BUILDERS[key](config, alert);
-      if (!spec.enabled) {
+      const batch = BATCH_BUILDERS[key](config, alert);
+      if (!batch.enabled) {
         const res = {
           channel: key,
           label,
@@ -366,7 +593,7 @@
         summaryList.push(res);
         continue;
       }
-      if (!spec.ready) {
+      if (!batch.ready || batch.requests.length === 0) {
         const res = {
           channel: key,
           label,
@@ -374,14 +601,18 @@
           skipped: true,
           ok: false,
           status: "skipped",
-          reason: spec.reason
+          reason: batch.reason
         };
         results[key] = res;
         summaryList.push(res);
         continue;
       }
 
-      activeTasks.push({ key, label, spec });
+      const invalidErrors = Array.isArray(batch.invalidErrors) ? batch.invalidErrors : [];
+      channelMeta.set(key, { label, invalidErrors, outcomes: [] });
+      for (const spec of batch.requests) {
+        activeTasks.push({ key, label, spec });
+      }
     }
 
     const settled = await Promise.allSettled(
@@ -392,12 +623,12 @@
     let failedCount = 0;
 
     for (let i = 0; i < activeTasks.length; i++) {
-      const { key, label } = activeTasks[i];
+      const { key, label, spec } = activeTasks[i];
       const outcome = settled[i];
-      let res;
+      let targetRes;
       if (outcome.status === "fulfilled") {
-        res = outcome.value;
-        if (res.ok) {
+        targetRes = outcome.value;
+        if (targetRes.ok) {
           sentCount += 1;
         } else {
           failedCount += 1;
@@ -407,14 +638,57 @@
         const msg = outcome.reason && outcome.reason.message
           ? outcome.reason.message
           : String(outcome.reason || "Request failed");
-        res = {
+        targetRes = {
           channel: key,
           label,
+          target: spec.target || "",
           enabled: true,
           skipped: false,
           ok: false,
           status: "failed",
           error: msg
+        };
+      }
+      channelMeta.get(key).outcomes.push(targetRes);
+    }
+
+    for (const { key } of CHANNEL_SPECS) {
+      const meta = channelMeta.get(key);
+      if (!meta) continue;
+
+      const { label, invalidErrors, outcomes } = meta;
+      failedCount += invalidErrors.length;
+      const sentTargets = outcomes.filter((o) => o.ok).length;
+      const failedTargets = outcomes.filter((o) => !o.ok).length + invalidErrors.length;
+      const targetCount = outcomes.length + invalidErrors.length;
+      const allErrors = [
+        ...outcomes.filter((o) => !o.ok).map((o) => o.error || "Request failed"),
+        ...invalidErrors
+      ];
+
+      let res;
+      if (outcomes.length === 1 && invalidErrors.length === 0) {
+        res = Object.assign({}, outcomes[0], {
+          targetCount: 1,
+          sentTargets,
+          failedTargets,
+          targetResults: outcomes
+        });
+      } else {
+        const allOk = failedTargets === 0 && sentTargets > 0;
+        const status = allOk ? "sent" : (sentTargets > 0 ? "partial" : "failed");
+        res = {
+          channel: key,
+          label,
+          enabled: true,
+          skipped: false,
+          ok: allOk,
+          status,
+          targetCount,
+          sentTargets,
+          failedTargets,
+          targetResults: outcomes,
+          error: allErrors.length > 0 ? allErrors.join("; ") : undefined
         };
       }
       results[key] = res;
@@ -518,14 +792,22 @@
   return {
     CHANNEL_SPECS,
     CHIME_FREQUENCIES_HZ,
+    isHttpsUrl,
+    splitMultiValues,
     formatAlertText,
     normalizePushoverPriority,
     buildTelegramRequest,
+    buildTelegramRequests,
     buildDiscordRequest,
+    buildDiscordRequests,
     buildPushoverRequest,
+    buildPushoverRequests,
     buildEmailRequest,
+    buildEmailRequests,
     buildWhatsappRequest,
+    buildWhatsappRequests,
     buildSignalRequest,
+    buildSignalRequests,
     dispatchAlerts,
     playChime
   };

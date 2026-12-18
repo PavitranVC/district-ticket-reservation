@@ -72,7 +72,19 @@ class NtfyEventFilterTest {
         assertNotNull(parsed)
         assertEquals("Ticket Alert", parsed!!.title)
         assertEquals("SEAT LOCKED!", parsed.message)
-        assertNull(parsed.clickUrl)
+        val httpUrl = """
+            {
+              "id": "m6b",
+              "event": "message",
+              "priority": 5,
+              "title": "SEAT LOCKED",
+              "message": "Checkout http://www.district.in/checkout/insecure",
+              "click": "http://www.district.in/checkout/insecure"
+            }
+        """.trimIndent()
+        val parsedHttp = NtfyEventFilter.parseAndFilter(httpUrl)
+        assertNotNull(parsedHttp)
+        assertNull("Insecure http:// click URLs must be stripped", parsedHttp!!.clickUrl)
     }
 
     @Test
@@ -195,6 +207,72 @@ class NtfyEventFilterTest {
                 requireSignedAlerts = false,
                 replayCache = NonceReplayCache(),
                 nowMs = now + 1_000L
+            )
+        )
+
+        // Legacy v1 unencrypted alert rejected under strict v2-only default when dtk_ key configured
+        val v1Encrypted = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            version = CryptoAuth.ENVELOPE_VERSION_V1,
+            nowMs = now
+        )
+        val v1Frame = org.json.JSONObject()
+            .put("id", "s-v1")
+            .put("event", "message")
+            .put("topic", "district-palazzo-dune3-chennai-alert")
+            .put("priority", 5)
+            .put("message", v1Encrypted)
+            .toString()
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = v1Frame,
+                remotePin = authKey,
+                requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L
+            )
+        )
+
+        // Context-bound ntfy-alert succeeds on matching topic & channel, rejects cross-channel command
+        val boundAlert = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            nowMs = now,
+            topic = "district-palazzo-dune3-chennai-alert",
+            channel = "ntfy-alert"
+        )
+        val boundFrame = org.json.JSONObject(sseFrame).put("message", boundAlert).toString()
+        assertNotNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = boundFrame,
+                remotePin = authKey,
+                requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L,
+                expectedTopic = "district-palazzo-dune3-chennai-alert",
+                expectedChannel = "ntfy-alert",
+                requireContextBinding = true
+            )
+        )
+
+        val remoteCmdBound = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            nowMs = now,
+            topic = "district-palazzo-dune3-chennai-alert",
+            channel = "remote-cmd"
+        )
+        val crossChannelFrame = org.json.JSONObject(sseFrame).put("message", remoteCmdBound).toString()
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = crossChannelFrame,
+                remotePin = authKey,
+                requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L,
+                expectedTopic = "district-palazzo-dune3-chennai-alert",
+                expectedChannel = "ntfy-alert"
             )
         )
     }

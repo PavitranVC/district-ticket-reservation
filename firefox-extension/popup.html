@@ -210,6 +210,10 @@
             </label>
             <button id="rotateKeyBtn" type="button" class="btn-mini" title="Generate a fresh 256-bit key">Rotate Key</button>
           </div>
+          <label class="toggle-row compact-toggle">
+            <input id="strictV2Only" type="checkbox">
+            <span>Strict v2 AES-256-GCM only (reject legacy v1)</span>
+          </label>
           <div class="pairing-key-row">
             <span id="pairedKeyDisplay" class="paired-key-fp">Paired Key: initializing...</span>
           </div>
@@ -267,8 +271,8 @@
                   <input id="telegramBotToken" type="password" autocomplete="off" placeholder="123456:ABC-DEF...">
                 </label>
                 <label class="field">
-                  <span>Chat ID</span>
-                  <input id="telegramChatId" type="text" autocomplete="off" placeholder="e.g. 987654321">
+                  <span>Chat ID(s) <small>(comma-separated)</small></span>
+                  <input id="telegramChatId" type="text" autocomplete="off" placeholder="e.g. 8089267055, 123456789">
                 </label>
               </div>
             </div>
@@ -279,8 +283,8 @@
                 <span>Discord Webhook</span>
               </label>
               <label class="field channel-fields">
-                <span>Webhook URL</span>
-                <input id="discordWebhookUrl" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/...">
+                <span>Webhook URL(s) <small>(comma-separated HTTPS)</small></span>
+                <input id="discordWebhookUrl" type="password" autocomplete="off" placeholder="https://discord.com/api/webhooks/... , https://...">
               </label>
             </div>
 
@@ -295,8 +299,8 @@
                   <input id="pushoverAppToken" type="password" autocomplete="off" placeholder="App Token">
                 </label>
                 <label class="field">
-                  <span>User Key</span>
-                  <input id="pushoverUserKey" type="password" autocomplete="off" placeholder="User Key">
+                  <span>User Key(s) <small>(comma-separated)</small></span>
+                  <input id="pushoverUserKey" type="password" autocomplete="off" placeholder="userKey1, userKey2">
                 </label>
                 <label class="field">
                   <span>Priority</span>
@@ -321,8 +325,8 @@
                   <input id="resendApiKey" type="password" autocomplete="off" placeholder="re_...">
                 </label>
                 <label class="field">
-                  <span>To Email</span>
-                  <input id="emailTo" type="email" autocomplete="off" placeholder="you@example.com">
+                  <span>To Email(s) <small>(comma-separated)</small></span>
+                  <input id="emailTo" type="text" autocomplete="off" placeholder="you@example.com, friend@example.com">
                 </label>
                 <label class="field">
                   <span>From Email</span>
@@ -338,12 +342,12 @@
               </label>
               <div class="grid-2 channel-fields">
                 <label class="field">
-                  <span>Phone (+CC...)</span>
-                  <input id="whatsappPhone" type="text" autocomplete="off" placeholder="+919876543210">
+                  <span>Phone(s) or phone:apikey pairs</span>
+                  <input id="whatsappPhone" type="text" autocomplete="off" placeholder="+919876543210:key1, +919123456789:key2">
                 </label>
                 <label class="field">
-                  <span>CallMeBot API Key</span>
-                  <input id="whatsappApiKey" type="password" autocomplete="off" placeholder="API key">
+                  <span>CallMeBot API Key <small>(single phone)</small></span>
+                  <input id="whatsappApiKey" type="password" autocomplete="off" placeholder="API key (or phone:apikey above)">
                 </label>
               </div>
             </div>
@@ -355,12 +359,12 @@
               </label>
               <div class="grid-2 channel-fields">
                 <label class="field">
-                  <span>Phone (+CC... / UUID)</span>
-                  <input id="signalPhone" type="text" autocomplete="off" placeholder="+919876543210 or UUID">
+                  <span>Phone(s)/UUID(s) or phone:apikey pairs</span>
+                  <input id="signalPhone" type="text" autocomplete="off" placeholder="+919876543210:key1, +919123456789:key2">
                 </label>
                 <label class="field">
-                  <span>CallMeBot API Key</span>
-                  <input id="signalApiKey" type="password" autocomplete="off" placeholder="API key">
+                  <span>CallMeBot API Key <small>(single target)</small></span>
+                  <input id="signalApiKey" type="password" autocomplete="off" placeholder="API key (or phone:apikey above)">
                 </label>
               </div>
             </div>
