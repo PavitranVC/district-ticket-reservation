@@ -94,7 +94,7 @@
           </label>
         </div>
 
-        <div class="grid-3">
+        <div class="grid-2">
           <label class="field">
             <span>Preferred Time</span>
             <input id="preferredTime" type="text" placeholder="1:05 PM">
@@ -103,6 +103,9 @@
             <span>± Window (min)</span>
             <input id="timeWindowMinutes" type="number" min="0" max="180" step="5">
           </label>
+        </div>
+
+        <div class="grid-2">
           <label class="field">
             <span>Seats (Same Row)</span>
             <select id="seatCount">
@@ -114,10 +117,14 @@
               <option value="6">6 Adjacent</option>
             </select>
           </label>
+          <label class="field">
+            <span>Preferred Rows <small>(Optional)</small></span>
+            <input id="preferredRows" type="text" placeholder="e.g. H, F, I, G, E (blank = auto)">
+          </label>
         </div>
 
         <div class="rule-note">
-          Excludes <strong>Box, VIP, Recliner</strong>. Priority: Middle rows (40%–70%) &amp; center cols &rarr; adjacent non-wing center &rarr; front/back fallback excluding outer 15% wall columns.
+          Excludes <strong>Box, VIP, Recliner</strong>. Priority: Preferred rows (center/non-wing) &rarr; Middle rows (40%–70%) &amp; center cols &rarr; adjacent non-wing center &rarr; front/back fallback excluding outer 15% wall columns.
         </div>
 
         <div class="grid-2">

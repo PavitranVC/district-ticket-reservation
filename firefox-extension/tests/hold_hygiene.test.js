@@ -234,6 +234,8 @@ describe("popup UI wiring for hold wait, pattern insights, masked key pairing, &
     const html = fs.readFileSync(path.join(__dirname, "../popup.html"), "utf8");
     const js = fs.readFileSync(path.join(__dirname, "../popup.js"), "utf8");
     assert.match(html, /id="seatHoldMinutes"/);
+    assert.match(html, /id="preferredRows"/);
+    assert.match(html, /placeholder="e\.g\. H, F, I, G, E \(blank = auto\)"/);
     assert.match(html, /Hold Wait \(min\)/);
     assert.match(html, /id="autoRebookOnExpire"/);
     assert.match(html, /Auto-Rebook on Expiry/);
@@ -256,6 +258,7 @@ describe("popup UI wiring for hold wait, pattern insights, masked key pairing, &
     assert.doesNotMatch(html, /id="remotePin"/);
     assert.doesNotMatch(html, /id="topicUnlockPinInput"/);
     assert.match(js, /seatHoldMinutes/);
+    assert.match(js, /preferredRows/);
     assert.match(js, /autoRebookOnExpire/);
     assert.match(js, /HOLD_MONITORING/);
     assert.match(js, /patternWatchEnabled/);

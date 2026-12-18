@@ -285,6 +285,24 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
     assert.equal(res.detectedHoldSeconds, 599);
     // Only the first seat needed to be clicked; seats 2 & 3 were auto-selected and NOT toggled off!
     assert.equal(seatClicks.length, 1);
+
+    // Also verify preferredRows from config is passed into seat scoring
+    body.innerText = "";
+    globalThis.window.location.href = "https://www.district.in/seat-layout/123";
+    for (const el of seatEls) el.removeAttribute("aria-selected");
+    const proceedBtn2 = new FakeElement("button", {}, "Proceed");
+    proceedBtn2._clickHandlers.push(() => {
+      globalThis.window.location.href = "https://www.district.in/checkout/order-100";
+      body.innerText = "Order Summary — Time Left 08:00";
+    });
+    body.appendChild(proceedBtn2);
+    const prefRes = await content.completeSeatSelectionAndCheckout(
+      { seatCount: 2, showFormat: "2D", excludedTiers: ["Box", "VIP", "Recliner"], preferredRows: ["E", "C"] },
+      { movie: "Coolie", theatre: "PVR Sathyam", showtime: "1:05 PM", dateLabel: "27 Dec" }
+    );
+    assert.equal(prefRes.status, "SEAT_LOCKED");
+    assert.equal(prefRes.zone, "preferred_row_center");
+    assert.ok(prefRes.seats.every((lbl) => lbl.startsWith("E")));
   });
 
   it("extracts visible MM:SS checkout countdown and ignores hidden timers", () => {

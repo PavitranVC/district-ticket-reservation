@@ -9,6 +9,7 @@ import httpx
 from src.config import (
     BotConfig,
     NotificationConfig,
+    SeatSelectionConfig,
     is_loopback_bridge_url,
     load_config,
     sanitize_ntfy_topic,
@@ -76,6 +77,7 @@ class TestConfigLoading:
         assert cfg.notifications.signal_api_key is None
         assert cfg.notifications.laptop_chime_enabled is False
         assert cfg.safety.stop_at_checkout is True
+        assert cfg.seat_selection.preferred_rows == ["H", "F", "I", "G", "E"]
         assert any("Dune" in name for name in cfg.target.movie_names)
         assert cfg.browser.profile_dir == "./ff_profile"
 
@@ -84,6 +86,8 @@ class TestConfigLoading:
         assert cfg.mode == "demo"
         assert cfg.target.city == "Chennai"
         assert cfg.target.seat_count == 1
+        assert cfg.seat_selection.preferred_rows == ["H", "F", "I", "G", "E"]
+        assert SeatSelectionConfig().preferred_rows == []
         assert cfg.polling.auto_rebook_on_expire is True
         assert cfg.notifications.seat_hold_minutes == 8
         assert cfg.notifications.telegram_enabled is False
@@ -250,6 +254,15 @@ class TestConfigLoading:
         cfg.notifications.ntfy_server = "http://ntfy.sh"
         with pytest.raises(ValueError, match="https://"):
             validate_config(cfg)
+
+        cfg = load_config(mode="prod")
+        cfg.seat_selection.preferred_rows = ["h", " f ", "i", "h", ""]
+        validated_rows = validate_config(cfg)
+        assert validated_rows.seat_selection.preferred_rows == ["H", "F", "I"]
+
+        cfg = load_config(mode="prod")
+        cfg.seat_selection.preferred_rows = []
+        assert validate_config(cfg).seat_selection.preferred_rows == []
 
         cfg = load_config(mode="prod")
         cfg.notifications.auth_key = "dtk_" + ("12" * 32)

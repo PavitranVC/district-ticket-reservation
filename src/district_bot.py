@@ -1270,7 +1270,7 @@ async def _extract_and_score_seats(page: Page, cfg: BotConfig) -> SeatSelectionR
     score_ms = (time.perf_counter() - t1) * 1000.0
     logger.info(
         "Single-pass seat scan complete in %.2fms (DOM %.2fms + score %.2fms) | "
-        "total=%d avail=%d excluded_tier=%d excluded_wall=%d screen=%s",
+        "total=%d avail=%d excluded_tier=%d excluded_wall=%d screen=%s preferred_rows=%s",
         dom_ms + score_ms,
         dom_ms,
         score_ms,
@@ -1279,6 +1279,7 @@ async def _extract_and_score_seats(page: Page, cfg: BotConfig) -> SeatSelectionR
         result.excluded_tier_count,
         result.excluded_wall_count,
         result.screen_position,
+        cfg.seat_selection.preferred_rows,
     )
     return result
 

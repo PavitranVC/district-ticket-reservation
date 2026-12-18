@@ -41,6 +41,7 @@
     preferredTime: document.getElementById("preferredTime"),
     timeWindowMinutes: document.getElementById("timeWindowMinutes"),
     seatCount: document.getElementById("seatCount"),
+    preferredRows: document.getElementById("preferredRows"),
     jitterMinSeconds: document.getElementById("jitterMinSeconds"),
     jitterMaxSeconds: document.getElementById("jitterMaxSeconds"),
     seatHoldMinutes: document.getElementById("seatHoldMinutes"),
@@ -207,6 +208,7 @@
       preferredTime: els.preferredTime.value.trim(),
       timeWindowMinutes: Number.isFinite(rawWindow) ? Math.max(0, rawWindow) : DEFAULT_CONFIG.timeWindowMinutes,
       seatCount: Number.isFinite(rawSeats) ? Math.max(1, Math.min(6, rawSeats)) : DEFAULT_CONFIG.seatCount,
+      preferredRows: els.preferredRows ? els.preferredRows.value.trim() : DEFAULT_CONFIG.preferredRows,
       jitterMinSeconds: Number.isFinite(rawMin) ? Math.max(5, rawMin) : DEFAULT_CONFIG.jitterMinSeconds,
       jitterMaxSeconds: Number.isFinite(rawMax) ? Math.max(5, rawMax) : DEFAULT_CONFIG.jitterMaxSeconds,
       seatHoldMinutes: Number.isFinite(rawHold) ? Math.max(1, Math.min(60, rawHold)) : DEFAULT_CONFIG.seatHoldMinutes,
@@ -279,6 +281,11 @@
     els.preferredTime.value = currentConfig.preferredTime;
     els.timeWindowMinutes.value = String(currentConfig.timeWindowMinutes);
     els.seatCount.value = String(currentConfig.seatCount);
+    if (els.preferredRows) {
+      els.preferredRows.value = Array.isArray(currentConfig.preferredRows)
+        ? currentConfig.preferredRows.join(", ")
+        : String(currentConfig.preferredRows || "");
+    }
     els.jitterMinSeconds.value = String(currentConfig.jitterMinSeconds);
     els.jitterMaxSeconds.value = String(currentConfig.jitterMaxSeconds);
     els.seatHoldMinutes.value = String(currentConfig.seatHoldMinutes);
@@ -802,6 +809,7 @@
       els.preferredTime,
       els.timeWindowMinutes,
       els.seatCount,
+      els.preferredRows,
       els.jitterMinSeconds,
       els.jitterMaxSeconds,
       els.seatHoldMinutes,

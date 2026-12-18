@@ -59,6 +59,13 @@
       "VIP",
       "Recliner"
     ],
+    "preferred_rows": [
+      "H",
+      "F",
+      "I",
+      "G",
+      "E"
+    ],
     "middle_row_min_ratio": 0.4,
     "middle_row_max_ratio": 0.7,
     "ideal_row_ratio": 0.55,

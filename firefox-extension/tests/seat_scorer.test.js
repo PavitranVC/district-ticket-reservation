@@ -140,4 +140,132 @@ describe("selectBestSeatGroup", () => {
     assert.equal(res6.winner.priorityTier, 1);
     assert.deepEqual(res6.winner.labels, ["E6", "E7", "E8", "E9", "E10", "E11"]);
   });
+
+  it("picks preferred row H center over geometric center G when both are open", () => {
+    const pref = ["H", "F", "I", "G", "E"];
+    // 11 rows (A..K) x 15 cols, bottom screen -> row K is front (0.0), row F is geometric middle (0.5), row G is 0.4, row H is 0.3
+    const { seats, screen } = buildGrid({
+      rows: 11,
+      cols: 15,
+      bottomScreen: true
+    });
+
+    const singleRes = scorer.selectBestSeatGroup(seats, 1, { preferredRows: pref }, screen);
+    assert.ok(singleRes.winner);
+    assert.equal(singleRes.winner.priorityTier, 0);
+    assert.equal(singleRes.winner.zoneName, "preferred_row_center");
+    assert.equal(singleRes.winner.seat.row_label, "H");
+    assert.deepEqual(singleRes.winner.labels, ["H8"]);
+
+    // Also verifies multi-seat contiguous group in preferred row H, and that off-center H inside [0.25, 0.75] beats dead-center F
+    const bookedForRankCheck = new Set();
+    for (let c = 6; c <= 15; c++) bookedForRankCheck.add(`H${c}`); // leaves H5 (colRatio 4/14 = 0.2857) open
+    const { seats: rankSeats, screen: rankScreen } = buildGrid({
+      rows: 11,
+      cols: 15,
+      bottomScreen: true,
+      booked: bookedForRankCheck
+    });
+    const rankRes = scorer.selectBestSeatGroup(rankSeats, 1, { preferredRows: pref }, rankScreen);
+    assert.ok(rankRes.winner);
+    assert.equal(rankRes.winner.priorityTier, 0);
+    assert.deepEqual(rankRes.winner.labels, ["H5"]);
+
+    // 3 adjacent seats in row H center
+    const groupRes = scorer.selectBestSeatGroup(seats, 3, { preferredRows: pref }, screen);
+    assert.ok(groupRes.winner);
+    assert.equal(groupRes.winner.priorityTier, 0);
+    assert.deepEqual(groupRes.winner.labels, ["H7", "H8", "H9"]);
+  });
+
+  it("falls back through F -> I -> G -> E -> normal geometry as preferred rows sell out", () => {
+    const pref = ["H", "F", "I", "G", "E"];
+    const bookRow = (booked, rowLetter, cols = 15) => {
+      for (let c = 1; c <= cols; c++) booked.add(`${rowLetter}${c}`);
+    };
+
+    const booked = new Set();
+    bookRow(booked, "H");
+    let grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    let res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 0);
+    assert.equal(res.winner.zoneName, "preferred_row_center");
+    assert.equal(res.winner.seat.row_label, "F");
+
+    bookRow(booked, "F");
+    grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 0);
+    assert.equal(res.winner.seat.row_label, "I");
+
+    bookRow(booked, "I");
+    grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 0);
+    assert.equal(res.winner.seat.row_label, "G");
+
+    bookRow(booked, "G");
+    grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 0);
+    assert.equal(res.winner.seat.row_label, "E");
+
+    // All preferred rows sold out -> falls back seamlessly to middle_center (row D: ratio 6/9 = 0.6667)
+    bookRow(booked, "E");
+    grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 1);
+    assert.equal(res.winner.zoneName, "middle_center");
+    assert.equal(res.winner.seat.row_label, "D");
+
+    // Book D as well -> falls back seamlessly to adjacent_center (row C: ratio 7/9 = 0.7778)
+    bookRow(booked, "D");
+    grid = buildGrid({ rows: 10, cols: 15, bottomScreen: true, booked });
+    res = scorer.selectBestSeatGroup(grid.seats, 2, { preferredRows: pref }, grid.screen);
+    assert.equal(res.winner.priorityTier, 2);
+    assert.equal(res.winner.zoneName, "adjacent_center");
+    assert.equal(res.winner.seat.row_label, "C");
+  });
+
+  it("still rejects outer 15% wall seats and Box/VIP/Recliner even when in preferred row H", () => {
+    const pref = ["H", "F", "I", "G", "E"];
+
+    // Only outer 15% wall seats open in row H (H1, H2, H14, H15); all other rows booked except F8
+    const bookedWall = new Set();
+    for (const r of "ABCDEFGHIJK".split("")) {
+      for (let c = 1; c <= 15; c++) bookedWall.add(`${r}${c}`);
+    }
+    bookedWall.delete("H1");
+    bookedWall.delete("H2");
+    bookedWall.delete("H14");
+    bookedWall.delete("H15");
+    const wallOnlyH = buildGrid({ rows: 11, cols: 15, bottomScreen: true, booked: bookedWall });
+    const wallOnlyRes = scorer.selectBestSeatGroup(wallOnlyH.seats, 1, { preferredRows: pref }, wallOnlyH.screen);
+    assert.equal(wallOnlyRes.winner, null);
+    assert.equal(wallOnlyRes.excludedWallCount, 4);
+
+    // Inner-wing H seat (H4, colRatio = 3/14 = 0.214 < 0.25) does NOT get Priority 0 over middle_center D8
+    bookedWall.delete("H4");
+    bookedWall.delete("D8");
+    const wingH = buildGrid({ rows: 11, cols: 15, bottomScreen: true, booked: bookedWall });
+    const wingHRes = scorer.selectBestSeatGroup(wingH.seats, 1, { preferredRows: pref }, wingH.screen);
+    assert.ok(wingHRes.winner);
+    assert.equal(wingHRes.winner.priorityTier, 1);
+    assert.deepEqual(wingHRes.winner.labels, ["D8"]);
+
+    // Recliner/VIP/Box in row H must still be excluded and fall back to F
+    for (const badTier of ["RECLINER", "VIP", "BOX"]) {
+      const tiered = buildGrid({
+        rows: 11,
+        cols: 15,
+        bottomScreen: true,
+        rowTiers: { H: badTier }
+      });
+      const tierRes = scorer.selectBestSeatGroup(tiered.seats, 1, { preferredRows: pref }, tiered.screen);
+      assert.ok(tierRes.winner);
+      assert.equal(tierRes.winner.priorityTier, 0);
+      assert.equal(tierRes.winner.seat.row_label, "F");
+      assert.equal(tierRes.excludedTierCount, 15);
+    }
+  });
 });

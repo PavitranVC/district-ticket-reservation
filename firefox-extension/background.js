@@ -1220,9 +1220,12 @@
       }
       ensureRemoteListener(cfg);
       const modeDesc = cfg.patternWatchEnabled ? "Pattern Watch 5-7m" : `Jitter ${cfg.jitterMinSeconds}-${cfg.jitterMaxSeconds}s`;
+      const prefRowsDesc = Array.isArray(cfg.preferredRows) && cfg.preferredRows.length > 0
+        ? cfg.preferredRows.join(",")
+        : "auto";
       await appendLog(
         startReason ||
-          `Watcher started: "${cfg.movieNames}" | ${cfg.region} | Date ${cfg.targetDate} ${cfg.targetMonthHint || ""} | ${cfg.preferredTime} (±${cfg.timeWindowMinutes}m) | ${cfg.showFormat} | ${cfg.seatCount} seat(s) | Hold ${cfg.seatHoldMinutes}m | ${modeDesc}`,
+          `Watcher started: "${cfg.movieNames}" | ${cfg.region} | Date ${cfg.targetDate} ${cfg.targetMonthHint || ""} | ${cfg.preferredTime} (±${cfg.timeWindowMinutes}m) | ${cfg.showFormat} | ${cfg.seatCount} seat(s) | Rows ${prefRowsDesc} | Hold ${cfg.seatHoldMinutes}m | ${modeDesc}`,
         "success"
       );
       runPollCycle(cycleToken);

@@ -145,6 +145,7 @@
     preferredTime: "1:05 PM",
     timeWindowMinutes: 15,
     seatCount: 1,
+    preferredRows: "H, F, I, G, E",
     excludedTiers: ["Box", "VIP", "Recliner"],
     jitterMinSeconds: 45,
     jitterMaxSeconds: 60,
@@ -256,6 +257,24 @@
       .replace(/^-+|-+$/g, "");
   }
 
+  function parsePreferredRows(raw) {
+    if (raw === undefined || raw === null) return [];
+    const rawItems = Array.isArray(raw) ? raw : [raw];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawItems) {
+      const parts = String(item ?? "").split(/[\s,;]+/);
+      for (const part of parts) {
+        const cleaned = part.trim().toUpperCase();
+        if (cleaned && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          out.push(cleaned);
+        }
+      }
+    }
+    return out;
+  }
+
   function parseBoundedInt(value, fallback, min, max) {
     const parsed = typeof value === "number" ? Math.trunc(value) : parseInt(String(value ?? ""), 10);
     if (!Number.isFinite(parsed)) return fallback;
@@ -287,6 +306,11 @@
     merged.preferredTime = String(merged.preferredTime || "").trim();
     merged.timeWindowMinutes = parseBoundedInt(merged.timeWindowMinutes, DEFAULT_CONFIG.timeWindowMinutes, 0, 180);
     merged.seatCount = parseBoundedInt(merged.seatCount, DEFAULT_CONFIG.seatCount, 1, 6);
+    const rawPreferredRows =
+      rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, "preferredRows") && rawConfig.preferredRows !== undefined
+        ? rawConfig.preferredRows
+        : DEFAULT_CONFIG.preferredRows;
+    merged.preferredRows = parsePreferredRows(rawPreferredRows);
     merged.excludedTiers = Array.isArray(merged.excludedTiers)
       ? merged.excludedTiers.map((t) => String(t).trim()).filter(Boolean)
       : DEFAULT_CONFIG.excludedTiers.slice();
@@ -487,6 +511,7 @@
     isStrictHttpsUrl,
     isLoopbackBridgeUrl,
     sanitizeNtfyTopic,
+    parsePreferredRows,
     normalizeConfig,
     getTheatresByRegion,
     getCitySlugForRegion,

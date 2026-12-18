@@ -952,7 +952,10 @@
     const seatRes = scorer.selectBestSeatGroup(
       snapshot.seats,
       config.seatCount,
-      { excludedTiers: config.excludedTiers || ["Box", "VIP", "Recliner"] },
+      {
+        excludedTiers: config.excludedTiers || ["Box", "VIP", "Recliner"],
+        preferredRows: config.preferredRows
+      },
       snapshot.screen
     );
 

@@ -9,6 +9,7 @@
 
   const DEFAULT_SEAT_CONFIG = {
     excludedTiers: ["Box", "VIP", "Recliner"],
+    preferredRows: [],
     middleRowMinRatio: 0.40,
     middleRowMaxRatio: 0.70,
     idealRowRatio: 0.55,
@@ -21,6 +22,32 @@
     outerWallExcludeRatio: 0.15,
     allowExtremeWallFallback: false
   };
+
+  function normalizePreferredRows(rawRows) {
+    if (!rawRows) return [];
+    const rawItems = Array.isArray(rawRows) ? rawRows : [rawRows];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawItems) {
+      const parts = String(item ?? "").split(/[\s,;]+/);
+      for (const part of parts) {
+        const cleaned = part.trim().toUpperCase();
+        if (cleaned && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          out.push(cleaned);
+        }
+      }
+    }
+    return out;
+  }
+
+  function extractRowLabel(seat) {
+    const direct = String((seat && seat.row_label) || "").trim().toUpperCase();
+    if (direct) return direct;
+    const rawLabel = String((seat && seat.label) || "").trim();
+    const m = /^([A-Za-z]{1,3})[-:]?\d{1,3}$/.exec(rawLabel);
+    return m ? m[1].toUpperCase() : "";
+  }
 
   function escapeRegex(str) {
     return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -213,6 +240,9 @@
 
     let excludedWallCount = 0;
     const ranked = [];
+    const preferredRows = normalizePreferredRows(cfg.preferredRows);
+    const preferredIndexMap = new Map();
+    preferredRows.forEach((rowLabel, idx) => preferredIndexMap.set(rowLabel, idx));
 
     for (const row of rows) {
       if (row.length < seatCount) continue;
@@ -265,11 +295,23 @@
         const inAdjacentRows = groupRowRatio >= cfg.adjacentRowMinRatio && groupRowRatio <= cfg.adjacentRowMaxRatio;
         const inNonWingCols = groupColRatio >= cfg.nonWingMinRatio && groupColRatio <= cfg.nonWingMaxRatio;
 
+        let preferredIndex;
+        if (preferredIndexMap.size > 0) {
+          const blockRow = extractRowLabel(block[0]);
+          if (blockRow && block.every((s) => extractRowLabel(s) === blockRow)) {
+            preferredIndex = preferredIndexMap.get(blockRow);
+          }
+        }
+
         let priorityTier;
         let zoneName;
         let penalty;
 
-        if (inMiddleRows && inCenterCols) {
+        if (preferredIndex !== undefined && inNonWingCols) {
+          priorityTier = 0;
+          zoneName = "preferred_row_center";
+          penalty = preferredIndex * 2.0 + colDist * 1.4 + wingBleed * 0.35;
+        } else if (inMiddleRows && inCenterCols) {
           priorityTier = 1;
           zoneName = "middle_center";
           penalty = colDist * 1.4 + rowDist * 1.0 + wingBleed * 0.35;
@@ -339,6 +381,7 @@
 
   return {
     DEFAULT_SEAT_CONFIG,
+    normalizePreferredRows,
     isExcludedSeat,
     inferScreenPosition,
     selectBestSeatGroup

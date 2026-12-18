@@ -61,6 +61,12 @@ describe("theatres presets and config normalization", () => {
 
     assert.equal(theatres.sanitizeNtfyTopic("   /// !!!   "), "");
     assert.equal(theatres.sanitizeNtfyTopic("/my / topic!!"), "my-topic");
+
+    assert.equal(theatres.DEFAULT_CONFIG.preferredRows, "H, F, I, G, E");
+    assert.deepEqual(defaults.preferredRows, ["H", "F", "I", "G", "E"]);
+    assert.deepEqual(theatres.normalizeConfig({ preferredRows: "h f, i  g, e, h" }).preferredRows, ["H", "F", "I", "G", "E"]);
+    assert.deepEqual(theatres.normalizeConfig({ preferredRows: ["e", " g "] }).preferredRows, ["E", "G"]);
+    assert.deepEqual(theatres.normalizeConfig({ preferredRows: "" }).preferredRows, []);
   });
 
   it("resolves target city slugs and rewrites direct movie URL for Vellore vs dual-city", () => {

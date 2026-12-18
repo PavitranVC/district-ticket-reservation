@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from src.config import SeatSelectionConfig
+from src.config import SeatSelectionConfig, normalize_preferred_rows
+
+
+_ROW_PREFIX_RE = re.compile(r"^([A-Za-z]{1,3})[-:]?\d{1,3}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +59,7 @@ class ScoredSeat:
     """Candidate seat enriched with normalized hall ratios, priority tier, and final score."""
 
     seat: RawSeat
-    priority_tier: int  # 1 = middle-center, 2 = adjacent non-wing, 3 = front/rear center, 4 = inner-wing fallback
+    priority_tier: int  # 0 = preferred row center, 1 = middle-center, 2 = adjacent non-wing, 3 = front/rear center, 4 = inner-wing fallback
     zone_name: str
     row_ratio: float
     col_ratio: float
@@ -106,6 +109,14 @@ def is_excluded_seat(seat: RawSeat, excluded_tiers: list[str]) -> bool:
     return bool(pattern.search(text_fields))
 
 
+def _extract_row_label(seat: RawSeat) -> str:
+    direct = (seat.row_label or "").strip().upper()
+    if direct:
+        return direct
+    match = _ROW_PREFIX_RE.match((seat.label or "").strip())
+    return match.group(1).upper() if match else ""
+
+
 def infer_screen_position(seats: list[RawSeat], screen: ScreenBounds | None) -> str:
     """Determine whether the auditorium SCREEN is at the 'top' or 'bottom' of the seat map."""
     if not seats or screen is None:
@@ -130,6 +141,7 @@ def select_best_seat(
     """Score all available seats and pick the best anti-parallelogram single seat.
 
     Priorities:
+        0. Preferred rows (``cfg.preferred_rows`` order) within the center/non-wing columns.
         1. Middle rows (~40%-70% back from screen) & dead-center columns.
         2. Adjacent rows/columns near the middle-center zone (never left/right wings).
         3. Last-resort fallback: bottom/front (or rear) rows, still excluding
@@ -148,6 +160,8 @@ def select_best_seat(
         )
 
     screen_pos = infer_screen_position(seats, screen)
+    preferred_rows = normalize_preferred_rows(cfg.preferred_rows)
+    preferred_index_map = {row: idx for idx, row in enumerate(preferred_rows)}
 
     non_excluded_all = [s for s in seats if not is_excluded_seat(s, cfg.excluded_tiers)]
     geometry_pool = non_excluded_all if non_excluded_all else seats
@@ -197,7 +211,13 @@ def select_best_seat(
         in_adjacent_rows = cfg.adjacent_row_min_ratio <= row_ratio <= cfg.adjacent_row_max_ratio
         in_non_wing_cols = cfg.non_wing_min_ratio <= col_ratio <= cfg.non_wing_max_ratio
 
-        if in_middle_rows and in_center_cols:
+        preferred_idx = preferred_index_map.get(_extract_row_label(seat)) if preferred_index_map else None
+
+        if preferred_idx is not None and in_non_wing_cols:
+            priority_tier = 0
+            zone_name = "preferred_row_center"
+            penalty = (preferred_idx * 2.0) + (col_dist * 1.4)
+        elif in_middle_rows and in_center_cols:
             priority_tier = 1
             zone_name = "middle_center"
             penalty = (col_dist * 1.4) + (row_dist * 1.0)

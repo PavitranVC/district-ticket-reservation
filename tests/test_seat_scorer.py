@@ -163,3 +163,85 @@ class TestSeatPriorities:
         res = select_best_seat(seats, cfg, screen)
         assert res.winner is not None
         assert res.winner.seat.label == "F11"
+
+
+class TestPreferredRowsPriority:
+    def test_preferred_rows_picks_h_center_over_g_center_when_both_open(self) -> None:
+        cfg = SeatSelectionConfig(preferred_rows=["H", "F", "I", "G", "E"])
+        # 15 rows (A..O): G(6/14=0.429), H(0.50), I(0.571), J(0.643); screen at bottom
+        seats, screen = _make_grid(rows=15, cols=20, screen_at_bottom=True)
+        res = select_best_seat(seats, cfg, screen)
+        assert res.winner is not None
+        assert res.winner.priority_tier == 0
+        assert res.winner.zone_name == "preferred_row_center"
+        assert res.winner.seat.row_label == "H"
+        assert res.winner.seat.label in {"H10", "H11"}
+
+        # Off-center H inside [0.25, 0.75] (col index 5 -> H6, col_ratio=5/19=0.2632) still beats dead-center F
+        booked = {(7, c) for c in range(20) if c != 5}
+        seats_off, screen_off = _make_grid(rows=15, cols=20, booked_coords=booked, screen_at_bottom=True)
+        res_off = select_best_seat(seats_off, cfg, screen_off)
+        assert res_off.winner is not None
+        assert res_off.winner.priority_tier == 0
+        assert res_off.winner.seat.label == "H6"
+
+    def test_preferred_rows_fallback_order_and_normal_geometry(self) -> None:
+        cfg = SeatSelectionConfig(preferred_rows=["h", "f", "i", "g", "e"])
+        row_idx = {chr(ord("A") + r): r for r in range(15)}
+        booked: set[tuple[int, int]] = set()
+
+        for expected_row in ("F", "I", "G", "E"):
+            # Book the previous top preferred row cleanly
+            prev = {"F": "H", "I": "F", "G": "I", "E": "G"}[expected_row]
+            for c in range(20):
+                booked.add((row_idx[prev], c))
+            seats, screen = _make_grid(rows=15, cols=20, booked_coords=booked, screen_at_bottom=True)
+            res = select_best_seat(seats, cfg, screen)
+            assert res.winner is not None
+            assert res.winner.priority_tier == 0
+            assert res.winner.zone_name == "preferred_row_center"
+            assert res.winner.seat.row_label == expected_row
+            assert res.winner.seat.label in {f"{expected_row}10", f"{expected_row}11"}
+
+        # Book E too -> all preferred rows sold out -> falls back cleanly to normal middle_center (row J, ratio 9/14=0.643)
+        for c in range(20):
+            booked.add((row_idx["E"], c))
+        seats, screen = _make_grid(rows=15, cols=20, booked_coords=booked, screen_at_bottom=True)
+        res = select_best_seat(seats, cfg, screen)
+        assert res.winner is not None
+        assert res.winner.priority_tier == 1
+        assert res.winner.zone_name == "middle_center"
+        assert res.winner.seat.row_label == "J"
+
+    def test_preferred_rows_rejects_outer_walls_wings_and_excluded_tiers_in_row_h(self) -> None:
+        cfg = SeatSelectionConfig(preferred_rows=["H", "F", "I", "G", "E"])
+
+        # Only outer 15% wall seats in row H (cols 0..2, 17..19) open
+        booked = {(r, c) for r in range(15) for c in range(20) if not (r == 7 and c in (0, 1, 2, 17, 18, 19))}
+        seats, screen = _make_grid(rows=15, cols=20, booked_coords=booked, screen_at_bottom=True)
+        res = select_best_seat(seats, cfg, screen)
+        assert res.winner is None
+        assert res.excluded_wall_count == 6
+
+        # Inner-wing H seat (col 4 -> H5, col_ratio=4/19=0.2105 < 0.25) must NOT win Priority 0 over middle_center J10
+        booked.remove((7, 4))
+        booked.remove((9, 9))
+        seats_wing, screen_wing = _make_grid(rows=15, cols=20, booked_coords=booked, screen_at_bottom=True)
+        res_wing = select_best_seat(seats_wing, cfg, screen_wing)
+        assert res_wing.winner is not None
+        assert res_wing.winner.priority_tier == 1
+        assert res_wing.winner.seat.label == "J10"
+
+        # Box/VIP/Recliner in row H must still be excluded and fall back to F
+        for bad_tier in ("RECLINER", "VIP", "BOX"):
+            seats_tier, screen_tier = _make_grid(
+                rows=15,
+                cols=20,
+                row_tiers={7: bad_tier},
+                screen_at_bottom=True,
+            )
+            res_tier = select_best_seat(seats_tier, cfg, screen_tier)
+            assert res_tier.winner is not None
+            assert res_tier.winner.priority_tier == 0
+            assert res_tier.winner.seat.row_label == "F"
+            assert res_tier.excluded_tier_count == 20

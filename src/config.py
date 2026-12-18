@@ -27,6 +27,28 @@ def sanitize_ntfy_topic(raw: str | None) -> str:
     return cleaned.strip("-")
 
 
+def normalize_preferred_rows(raw: Any) -> list[str]:
+    """Parse and normalize preferred row labels into ordered uppercase tokens."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise ValueError(f"seat_selection.preferred_rows must be a list or string, got {raw!r}.")
+
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in items:
+        for part in re.split(r"[\s,;]+", str(item or "")):
+            cleaned = part.strip().upper()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+    return normalized
+
+
 _LOOPBACK_BRIDGE_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -114,6 +136,7 @@ class SeatSelectionConfig:
     """Anti-parallelogram single-seat geometric scoring configuration."""
 
     excluded_tiers: list[str] = field(default_factory=lambda: ["Box", "VIP", "Recliner"])
+    preferred_rows: list[str] = field(default_factory=list)
     middle_row_min_ratio: float = 0.40
     middle_row_max_ratio: float = 0.70
     ideal_row_ratio: float = 0.55
@@ -286,6 +309,7 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         raise ValueError("Showtime window minutes must be non-negative.")
     if not (0.0 <= cfg.seat_selection.outer_wall_exclude_ratio < 0.40):
         raise ValueError("outer_wall_exclude_ratio must be in [0.0, 0.40).")
+    cfg.seat_selection.preferred_rows = normalize_preferred_rows(cfg.seat_selection.preferred_rows)
     if not cfg.safety.stop_at_checkout:
         raise ValueError("safety.stop_at_checkout must remain True; automated payment submission is prohibited.")
     if cfg.notifications.seat_hold_minutes < 1:
