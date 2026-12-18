@@ -61,7 +61,7 @@ object NotificationBridgeMatcher {
         "Dune" to Regex("""\bdune\b""", RegexOption.IGNORE_CASE)
     )
 
-    private val CHECKOUT_URL_REGEX = Regex("""https?://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
+    private val CHECKOUT_URL_REGEX = Regex("""(?:https?|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
 
     fun isWatchedPackage(packageName: String?): Boolean =
         !packageName.isNullOrBlank() && packageName in WATCHED_PACKAGES

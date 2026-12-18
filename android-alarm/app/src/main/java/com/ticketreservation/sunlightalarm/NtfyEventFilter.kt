@@ -16,7 +16,7 @@ data class NtfyAlarmPayload(
 
 object NtfyEventFilter {
     private val TRIGGER_KEYWORDS = listOf("dune", "locked", "test", "captcha")
-    private val CHECKOUT_URL_REGEX = Regex("""https://[^\s<>"')\]]+""")
+    private val CHECKOUT_URL_REGEX = Regex("""(?:https|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
 
     private fun JSONObject.optNonNullString(key: String): String =
         if (isNull(key)) "" else optString(key, "")
@@ -222,7 +222,7 @@ object NtfyEventFilter {
             return null
         }
 
-        val validClick = rawClickCandidate?.takeIf { CryptoAuth.isStrictHttpsUrl(it) }
+        val validClick = rawClickCandidate?.let { DistrictDeepLinkHelper.sanitizeTargetUrl(it) }
 
         return NtfyAlarmPayload(
             id = id,

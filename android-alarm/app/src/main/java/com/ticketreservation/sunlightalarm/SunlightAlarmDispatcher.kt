@@ -38,7 +38,7 @@ object SunlightAlarmDispatcher {
     private var seededFromPrefs = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val checkoutUrlRegex = Regex("""https://[^\s<>"')\]]+""")
+    private val checkoutUrlRegex = Regex("""(?:https|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
 
     fun ensureNotificationChannels(context: Context) {
         val appContext = context.applicationContext
@@ -169,7 +169,7 @@ object SunlightAlarmDispatcher {
             val clickUrl = payloadObj.optString("click", "").trim()
                 .ifBlank { payloadObj.optString("clickUrl", "").trim() }
                 .ifBlank { checkoutUrlRegex.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?').orEmpty() }
-                .takeIf { CryptoAuth.isStrictHttpsUrl(it) }
+                .let { DistrictDeepLinkHelper.sanitizeTargetUrl(it) }
 
             NtfyAlarmPayload(
                 id = "",

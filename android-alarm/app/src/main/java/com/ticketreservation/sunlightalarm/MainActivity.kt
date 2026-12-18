@@ -226,7 +226,7 @@ class MainActivity : AppCompatActivity() {
                 context = this,
                 title = "TEST: SEAT LOCKED - Dune: Part Three (E7)",
                 message = "Theatre: PVR Palazzo - The Nexus Vijaya Mall\nShowtime: 1:05 PM (IMAX 2D)\nTopic: $sanitizedTopic\n\nTap 'Open District' or 'Dismiss' to stop heavy silent vibration.",
-                checkoutUrl = "https://www.district.in"
+                checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL
             )
             launchSettingsOrActivity(testIntent, "Unable to launch test alarm screen")
         }

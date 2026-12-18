@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
-import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.VibrationAttributes
@@ -33,8 +32,6 @@ data class ActiveAlarmState(
 object SunlightAlarmCoordinator {
 
     private const val TAG = "SunlightAlarmCoord"
-    private const val DISTRICT_PACKAGE = "com.application.zomato.district"
-    private const val DISTRICT_FALLBACK_URL = "https://www.district.in"
     private const val WAKE_LOCK_TIMEOUT_MS = 30_000L
 
     private val lock = Any()
@@ -179,7 +176,7 @@ object SunlightAlarmCoordinator {
         val appContext = context.applicationContext
         stopAlarm(appContext)
 
-        val validUrl = sanitizeCheckoutUrl(checkoutUrl) ?: DISTRICT_FALLBACK_URL
+        val targetUrl = sanitizeCheckoutUrl(checkoutUrl)
         if (activity != null) {
             val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             if (km != null && km.isKeyguardLocked) {
@@ -187,12 +184,12 @@ object SunlightAlarmCoordinator {
                     activity,
                     object : KeyguardManager.KeyguardDismissCallback() {
                         override fun onDismissSucceeded() {
-                            launchDistrictIntent(appContext, validUrl)
+                            launchDistrictIntent(appContext, targetUrl)
                         }
 
                         override fun onDismissError() {
                             Log.w(TAG, "Keyguard dismiss error; attempting District launch anyway")
-                            launchDistrictIntent(appContext, validUrl)
+                            launchDistrictIntent(appContext, targetUrl)
                         }
 
                         override fun onDismissCancelled() {
@@ -204,37 +201,33 @@ object SunlightAlarmCoordinator {
             }
         }
 
-        launchDistrictIntent(appContext, validUrl)
+        launchDistrictIntent(appContext, targetUrl)
     }
 
-    private fun launchDistrictIntent(appContext: Context, validUrl: String) {
-        val pm = appContext.packageManager
-        val appIntent = pm.getLaunchIntentForPackage(DISTRICT_PACKAGE)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        if (appIntent != null) {
+    private fun launchDistrictIntent(appContext: Context, targetUrl: String?) {
+        val intents = DistrictDeepLinkHelper.resolveLaunchIntents(appContext.packageManager, targetUrl)
+        var lastError: Exception? = null
+        for (intent in intents) {
             try {
-                appContext.startActivity(appIntent)
+                appContext.startActivity(intent)
                 return
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to launch District app package $DISTRICT_PACKAGE; falling back to URL", e)
+                lastError = e
+                Log.w(
+                    TAG,
+                    "Failed to launch District intent (action=${intent.action}, pkg=${intent.`package`}, data=${intent.data}); trying next fallback",
+                    e
+                )
             }
         }
 
-        try {
-            appContext.startActivity(webIntent)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to open fallback District URL: $validUrl", e)
-            Toast.makeText(
-                appContext,
-                "Unable to open District app or browser (${e.javaClass.simpleName})",
-                Toast.LENGTH_LONG
-            ).show()
-        }
+        val displayUrl = targetUrl ?: DistrictDeepLinkHelper.DISTRICT_FALLBACK_URL
+        Log.e(TAG, "Failed to open District app or browser for: $displayUrl", lastError)
+        Toast.makeText(
+            appContext,
+            "Unable to open District app or browser (${lastError?.javaClass?.simpleName ?: "UnknownError"})",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     @Suppress("DEPRECATION")
@@ -347,8 +340,6 @@ object SunlightAlarmCoordinator {
         }
     }
 
-    private fun sanitizeCheckoutUrl(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
-        return trimmed.takeIf { CryptoAuth.isStrictHttpsUrl(it) }
-    }
+    private fun sanitizeCheckoutUrl(raw: String?): String? =
+        DistrictDeepLinkHelper.sanitizeTargetUrl(raw)
 }
