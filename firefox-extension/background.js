@@ -49,6 +49,7 @@
     const nowFn = overrides.now || (() => Date.now());
 
     let pollTimerId = null;
+    let scheduledPollCadence = null;
     let activeCycleToken = 0;
 
     let remoteEventSource = null;
@@ -159,6 +160,7 @@
         clearTimeoutFn(pollTimerId);
         pollTimerId = null;
       }
+      scheduledPollCadence = null;
     }
 
     function clearRemoteReconnectTimer() {
@@ -582,7 +584,14 @@
       );
 
       clearPollTimer();
+      scheduledPollCadence = {
+        patternWatchEnabled: isPatternWatch,
+        jitterMinSeconds: norm.jitterMinSeconds,
+        jitterMaxSeconds: norm.jitterMaxSeconds
+      };
       pollTimerId = setTimeoutFn(() => {
+        pollTimerId = null;
+        scheduledPollCadence = null;
         if (cycleToken === activeCycleToken) {
           runPollCycle(cycleToken);
         }
@@ -595,6 +604,8 @@
       const delayMs = Math.round(checkSeconds * 1000);
       clearPollTimer();
       pollTimerId = setTimeoutFn(() => {
+        pollTimerId = null;
+        scheduledPollCadence = null;
         if (cycleToken === activeCycleToken) {
           runHoldCheck(cycleToken);
         }
@@ -622,6 +633,8 @@
 
         clearPollTimer();
         pollTimerId = setTimeoutFn(() => {
+          pollTimerId = null;
+          scheduledPollCadence = null;
           if (cycleToken === activeCycleToken) {
             runtimeState.lastSoftEligible = false;
             runtimeState.lastWasSoftRefresh = false;
@@ -1158,7 +1171,8 @@
           runtimeState.consecutiveErrors += 1;
           runtimeState.lastSoftEligible = false;
           runtimeState.lastWasSoftRefresh = false;
-          scheduleNextPoll(config, cycleToken, lastNote, { backoffLevel: runtimeState.consecutiveErrors });
+          const latestCfg = normalizeConfig(runtimeState.activeConfig || config);
+          scheduleNextPoll(latestCfg, cycleToken, lastNote, { backoffLevel: runtimeState.consecutiveErrors });
           return;
         }
 
@@ -1174,7 +1188,8 @@
         }
         runtimeState.lastSoftEligible = tabStillOnMoviePage;
         runtimeState.lastWasSoftRefresh = usedSoftThisCycle;
-        scheduleNextPoll(config, cycleToken, lastNote);
+        const latestCfg = normalizeConfig(runtimeState.activeConfig || config);
+        scheduleNextPoll(latestCfg, cycleToken, lastNote);
       } catch (err) {
         if (cycleToken !== activeCycleToken) return;
         runtimeState.pendingShowMeta = null;
@@ -1183,7 +1198,8 @@
         runtimeState.lastWasSoftRefresh = false;
         const msg = err && err.message ? err.message : String(err);
         await appendLog(`Poll #${runtimeState.pollCount} error: ${msg}`, "error");
-        scheduleNextPoll(config, cycleToken, `Recovering from error (${msg})`, {
+        const latestCfg = normalizeConfig(runtimeState.activeConfig || config);
+        scheduleNextPoll(latestCfg, cycleToken, `Recovering from error (${msg})`, {
           backoffLevel: runtimeState.consecutiveErrors
         });
       }
@@ -1549,9 +1565,22 @@
       }
 
       if (message.type === "CONFIG_UPDATED") {
+        const prev = scheduledPollCadence || normalizeConfig(runtimeState.activeConfig || DEFAULT_CONFIG);
         const cfg = normalizeConfig(message.config || DEFAULT_CONFIG);
         runtimeState.activeConfig = cfg;
         ensureRemoteListener(cfg);
+        const timingChanged =
+          prev.patternWatchEnabled !== cfg.patternWatchEnabled ||
+          prev.jitterMinSeconds !== cfg.jitterMinSeconds ||
+          prev.jitterMaxSeconds !== cfg.jitterMaxSeconds;
+        if (timingChanged && runtimeState.status === "WATCHING" && pollTimerId !== null) {
+          const modeLabel = cfg.patternWatchEnabled
+            ? "Pattern Watch (5-7m)"
+            : `Jitter (${cfg.jitterMinSeconds}-${cfg.jitterMaxSeconds}s)`;
+          scheduleNextPoll(cfg, activeCycleToken, `Updated cadence to ${modeLabel}`, {
+            backoffLevel: runtimeState.consecutiveErrors
+          });
+        }
         return { ok: true };
       }
 

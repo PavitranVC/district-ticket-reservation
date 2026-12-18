@@ -918,27 +918,31 @@
     });
 
     els.applyRecommendedBtn.addEventListener("click", async () => {
-      const storedPattern = await browser.storage.local.get(["patternInsights", "patternHistory", "patternEvents"]);
-      const recs = latestRecommendations || patternTracker.recommendSettings(
-        patternTracker.predictDropWindow(storedPattern.patternEvents || [], currentConfig),
-        patternTracker.analyzeVelocity(storedPattern.patternHistory || [])
-      );
-      const extRec = (recs && recs.firefox_extension) || recs || {};
-      const recMin = Number(extRec.jitterMinSeconds || currentConfig.jitterMinSeconds);
-      const recMax = Number(extRec.jitterMaxSeconds || currentConfig.jitterMaxSeconds);
-      const recWin = Number(extRec.timeWindowMinutes ?? currentConfig.timeWindowMinutes);
-      const recRebook = extRec.autoRebookOnExpire !== undefined ? Boolean(extRec.autoRebookOnExpire) : true;
+      try {
+        const storedPattern = await browser.storage.local.get(["patternInsights", "patternHistory", "patternEvents"]);
+        const recs = latestRecommendations || patternTracker.recommendSettings(
+          patternTracker.predictDropWindow(storedPattern.patternEvents || [], currentConfig),
+          patternTracker.analyzeVelocity(storedPattern.patternHistory || [])
+        );
+        const extRec = (recs && recs.firefox_extension) || recs || {};
+        const recMin = Number(extRec.jitterMinSeconds || currentConfig.jitterMinSeconds);
+        const recMax = Number(extRec.jitterMaxSeconds || currentConfig.jitterMaxSeconds);
+        const recWin = Number(extRec.timeWindowMinutes ?? currentConfig.timeWindowMinutes);
+        const recRebook = extRec.autoRebookOnExpire !== undefined ? Boolean(extRec.autoRebookOnExpire) : true;
 
-      els.jitterMinSeconds.value = String(recMin);
-      els.jitterMaxSeconds.value = String(recMax);
-      els.timeWindowMinutes.value = String(recWin);
-      els.autoRebookOnExpire.checked = recRebook;
-      els.patternWatchEnabled.checked = false;
+        els.jitterMinSeconds.value = String(recMin);
+        els.jitterMaxSeconds.value = String(recMax);
+        els.timeWindowMinutes.value = String(recWin);
+        els.autoRebookOnExpire.checked = recRebook;
+        els.patternWatchEnabled.checked = false;
 
-      const { normalized } = await persistConfig();
-      await notifyBackgroundConfigUpdated(normalized);
-      els.patternFeedback.textContent =
-        `Applied ${recs.demand_tier}: ${normalized.jitterMinSeconds}-${normalized.jitterMaxSeconds}s, ±${normalized.timeWindowMinutes}m, auto-rebook=${normalized.autoRebookOnExpire}`;
+        const { normalized } = await persistConfig();
+        await notifyBackgroundConfigUpdated(normalized);
+        els.patternFeedback.textContent =
+          `Applied ${recs.demand_tier}: ${normalized.jitterMinSeconds}-${normalized.jitterMaxSeconds}s, ±${normalized.timeWindowMinutes}m, auto-rebook=${normalized.autoRebookOnExpire}`;
+      } catch (err) {
+        els.patternFeedback.textContent = `Failed to apply settings: ${err && err.message ? err.message : err}`;
+      }
     });
 
     els.region.addEventListener("change", () => {

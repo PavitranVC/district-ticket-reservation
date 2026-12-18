@@ -617,4 +617,127 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(secCtrl.runtimeState.status, "WATCHING");
     secCtrl.shutdown();
   });
+
+  it("immediately reschedules active poll timer on CONFIG_UPDATED while WATCHING when patternWatchEnabled or jitter changes", async () => {
+    const fixedNow = 1797300000000;
+    const initialCfg = {
+      ntfyTopic: "my-dune-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY,
+      patternWatchEnabled: true,
+      jitterMinSeconds: 45,
+      jitterMaxSeconds: 60
+    };
+    const env = createMockEnvironment({ watcherConfig: initialCfg });
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
+    });
+
+    await controller.init();
+    await controller.startWatcher(env.storageData.watcherConfig);
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 15));
+
+    assert.equal(controller.runtimeState.status, "WATCHING");
+    assert.equal(controller.runtimeState.pollCount, 1);
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[patternTimerId, patternTimer]] = Array.from(env.scheduledTimers.entries());
+    assert.ok(patternTimer.delayMs >= 300000 && patternTimer.delayMs <= 448000);
+
+    // 1. Mimic popup persistConfig() + CONFIG_UPDATED disabling Pattern Watch in favor of 10-15s jitter
+    const fastJitterCfg = Object.assign({}, env.storageData.watcherConfig, {
+      patternWatchEnabled: false,
+      jitterMinSeconds: 10,
+      jitterMaxSeconds: 15
+    });
+    await env.fakeBrowser.storage.local.set({ watcherConfig: fastJitterCfg });
+    const res1 = await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: fastJitterCfg
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(env.scheduledTimers.has(patternTimerId), false);
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[fastTimerId, fastTimer]] = Array.from(env.scheduledTimers.entries());
+    assert.notEqual(fastTimerId, patternTimerId);
+    assert.ok(fastTimer.delayMs >= 10000 && fastTimer.delayMs <= 43000);
+    assert.equal(controller.runtimeState.nextPollAt, fixedNow + fastTimer.delayMs);
+    assert.match(controller.runtimeState.statusText, /Updated cadence to Jitter \(10-15s\)/);
+
+    // 2. Updating jitterMinSeconds/jitterMaxSeconds via CONFIG_UPDATED while WATCHING immediately reschedules
+    const mediumJitterCfg = Object.assign({}, fastJitterCfg, {
+      jitterMinSeconds: 90,
+      jitterMaxSeconds: 120
+    });
+    const res2 = await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: mediumJitterCfg
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(env.scheduledTimers.has(fastTimerId), false);
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[mediumTimerId, mediumTimer]] = Array.from(env.scheduledTimers.entries());
+    assert.notEqual(mediumTimerId, fastTimerId);
+    assert.ok(mediumTimer.delayMs >= 90000 && mediumTimer.delayMs <= 148000);
+    assert.equal(controller.runtimeState.nextPollAt, fixedNow + mediumTimer.delayMs);
+    assert.match(controller.runtimeState.statusText, /Updated cadence to Jitter \(90-120s\)/);
+
+    // 3. Re-enabling patternWatchEnabled after storage update immediately restores 5-7m cadence
+    const rePatternCfg = Object.assign({}, mediumJitterCfg, {
+      patternWatchEnabled: true
+    });
+    await env.fakeBrowser.storage.local.set({ watcherConfig: rePatternCfg });
+    const res3 = await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: rePatternCfg
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(env.scheduledTimers.has(mediumTimerId), false);
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[rePatternTimerId, rePatternTimer]] = Array.from(env.scheduledTimers.entries());
+    assert.notEqual(rePatternTimerId, mediumTimerId);
+    assert.ok(rePatternTimer.delayMs >= 300000 && rePatternTimer.delayMs <= 448000);
+    assert.equal(controller.runtimeState.nextPollAt, fixedNow + rePatternTimer.delayMs);
+    assert.match(controller.runtimeState.statusText, /Updated cadence to Pattern Watch \(5-7m\)/);
+
+    // 4. Non-timing config update while WATCHING keeps the existing poll timer intact
+    const nonTimingCfg = Object.assign({}, rePatternCfg, {
+      seatHoldMinutes: 10
+    });
+    await env.fakeBrowser.storage.local.set({ watcherConfig: nonTimingCfg });
+    const res4 = await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: nonTimingCfg
+    });
+    assert.equal(res4.ok, true);
+    assert.equal(env.scheduledTimers.size, 1);
+    assert.equal(env.scheduledTimers.has(rePatternTimerId), true);
+
+    // 5. Switch back to 10-15s jitter, trigger the rescheduled timer, and verify next poll uses updated cadence
+    await env.fakeBrowser.storage.local.set({ watcherConfig: fastJitterCfg });
+    await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: fastJitterCfg
+    });
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[finalFastId, finalFastTimer]] = Array.from(env.scheduledTimers.entries());
+    assert.ok(finalFastTimer.delayMs >= 10000 && finalFastTimer.delayMs <= 43000);
+    env.scheduledTimers.delete(finalFastId);
+    finalFastTimer.fn();
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 15));
+
+    assert.equal(controller.runtimeState.status, "WATCHING");
+    assert.equal(controller.runtimeState.pollCount, 2);
+    assert.equal(env.scheduledTimers.size, 1);
+    const [[poll3TimerId, poll3Timer]] = Array.from(env.scheduledTimers.entries());
+    assert.notEqual(poll3TimerId, finalFastId);
+    assert.ok(poll3Timer.delayMs >= 10000 && poll3Timer.delayMs <= 43000);
+
+    controller.shutdown();
+  });
 });
