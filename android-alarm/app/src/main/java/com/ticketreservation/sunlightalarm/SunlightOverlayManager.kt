@@ -38,6 +38,10 @@ object SunlightOverlayManager {
         onFailureFallback: (() -> Unit)? = null
     ) {
         val appContext = context.applicationContext
+        if (!SunlightAlarmCoordinator.isAlertActive(alertId)) {
+            Log.d(TAG, "Skipped overlay show for inactive/dismissed alertId=$alertId")
+            return
+        }
         if (!Settings.canDrawOverlays(appContext)) {
             Log.w(TAG, "SYSTEM_ALERT_WINDOW permission not granted; triggering fallback")
             onFailureFallback?.invoke()
@@ -48,6 +52,10 @@ object SunlightOverlayManager {
         mainHandler.post {
             if (showGeneration.get() != myGen) {
                 Log.d(TAG, "Skipped stale overlay show request (gen=$myGen)")
+                return@post
+            }
+            if (!SunlightAlarmCoordinator.isAlertActive(alertId)) {
+                Log.d(TAG, "Skipped overlay show on main thread for inactive/dismissed alertId=$alertId")
                 return@post
             }
             if (SunlightAlarmCoordinator.isActivityShowing(alertId)) {

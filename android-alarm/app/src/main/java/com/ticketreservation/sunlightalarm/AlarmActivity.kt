@@ -9,7 +9,7 @@ import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 
-class AlarmActivity : AppCompatActivity() {
+class AlarmActivity : AppCompatActivity(), SunlightAlarmCoordinator.AlarmActivityHandle {
 
     companion object {
         private const val EXTRA_TITLE = "extra_title"
@@ -53,7 +53,7 @@ class AlarmActivity : AppCompatActivity() {
 
         controller = SunlightAlarmController(this, alarmRoot, activity = this) {
             if (!isFinishing && !isDestroyed) {
-                finish()
+                finishAndRemoveTask()
             }
         }
         applyIntentContent(intent)
@@ -65,6 +65,19 @@ class AlarmActivity : AppCompatActivity() {
         SunlightAlarmCoordinator.registerActivity(this)
         setIntent(intent)
         applyIntentContent(intent)
+    }
+
+    override val isActivityFinishingOrDestroyed: Boolean
+        get() = isFinishing || isDestroyed
+
+    override fun finishAlarmTask() {
+        if (!isFinishing && !isDestroyed) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    finishAndRemoveTask()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -122,6 +135,12 @@ class AlarmActivity : AppCompatActivity() {
             message = message,
             checkoutUrl = checkoutUrl
         )
+        if (session == null) {
+            if (!isFinishing && !isDestroyed) {
+                finishAndRemoveTask()
+            }
+            return
+        }
         boundAlertId = session.alertId
         controller.start(
             alertId = session.alertId,

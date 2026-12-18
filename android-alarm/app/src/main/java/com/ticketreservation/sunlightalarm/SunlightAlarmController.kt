@@ -98,7 +98,9 @@ class SunlightAlarmController(
     private fun openDistrictAndStop() {
         stopUi()
         SunlightAlarmCoordinator.openDistrictAndStop(context, checkoutUrl, activity)
-        onFinish()
+        if (activity == null) {
+            onFinish()
+        }
     }
 
     private fun dismiss() {

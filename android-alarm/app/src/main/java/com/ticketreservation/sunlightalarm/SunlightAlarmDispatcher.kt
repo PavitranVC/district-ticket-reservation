@@ -35,6 +35,7 @@ object SunlightAlarmDispatcher {
     private val nonceReplayCache = NonceReplayCache()
     private val seenBridgeEventKeys = LinkedHashMap<String, Long>()
     private val seenBridgeSignatures = LinkedHashMap<String, Long>()
+    private val pendingFallbackRunnables = LinkedHashMap<Long, Runnable>()
     private var seededFromPrefs = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -360,7 +361,10 @@ object SunlightAlarmDispatcher {
             return
         }
 
-        mainHandler.postDelayed({
+        val fallbackRunnable = Runnable {
+            synchronized(stateLock) {
+                pendingFallbackRunnables.remove(session.alertId)
+            }
             if (SunlightAlarmCoordinator.isAlertActive(session.alertId) &&
                 !SunlightAlarmCoordinator.isActivityShowing(session.alertId)
             ) {
@@ -379,7 +383,26 @@ object SunlightAlarmDispatcher {
                     startAlarmActivitySafe(appContext, alarmIntent)
                 }
             }
-        }, FSI_FALLBACK_DELAY_MS)
+        }
+        synchronized(stateLock) {
+            pendingFallbackRunnables[session.alertId] = fallbackRunnable
+        }
+        mainHandler.postDelayed(fallbackRunnable, FSI_FALLBACK_DELAY_MS)
+    }
+
+    fun cancelPendingFallback(alertId: Long) {
+        val toRemove = synchronized(stateLock) {
+            if (alertId > 0L) {
+                listOfNotNull(pendingFallbackRunnables.remove(alertId))
+            } else {
+                val all = pendingFallbackRunnables.values.toList()
+                pendingFallbackRunnables.clear()
+                all
+            }
+        }
+        for (runnable in toRemove) {
+            mainHandler.removeCallbacks(runnable)
+        }
     }
 
     private fun startAlarmActivitySafe(appContext: Context, alarmIntent: Intent) {

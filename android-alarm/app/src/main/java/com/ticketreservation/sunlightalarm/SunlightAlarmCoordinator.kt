@@ -33,38 +33,321 @@ object SunlightAlarmCoordinator {
 
     private const val TAG = "SunlightAlarmCoord"
     private const val WAKE_LOCK_TIMEOUT_MS = 30_000L
+    private const val MAX_DISMISSED_ALERT_IDS = 128
+
+    internal interface AlarmActivityHandle {
+        val isActivityFinishingOrDestroyed: Boolean
+        fun finishAlarmTask()
+    }
+
+    internal interface AlarmPlatformBackend {
+        fun acquireWakeLock(appContext: Context?)
+        fun releaseWakeLock()
+        fun startVibration(appContext: Context?, alertId: Long)
+        fun cancelVibration()
+        fun cancelNotification(appContext: Context?)
+        fun dismissOverlay()
+        fun cancelPendingFallback(alertId: Long)
+        fun finishActivity(activity: AlarmActivityHandle)
+        fun isKeyguardLocked(activity: AlarmActivityHandle): Boolean
+        fun requestDismissKeyguard(
+            activity: AlarmActivityHandle,
+            onSucceeded: () -> Unit,
+            onError: () -> Unit,
+            onCancelled: () -> Unit
+        )
+        fun launchDistrict(appContext: Context?, targetUrl: String?)
+    }
+
+    internal class AlarmSessionCore(
+        private val backend: AlarmPlatformBackend
+    ) {
+        private val lock = Any()
+        private val alertIdGen = AtomicLong(0L)
+        private val dismissedAlertIds = LinkedHashSet<Long>()
+
+        @Volatile
+        private var activeState: ActiveAlarmState? = null
+
+        @Volatile
+        private var activeActivity: AlarmActivityHandle? = null
+
+        fun currentState(): ActiveAlarmState? = activeState
+
+        fun isAlertDismissed(alertId: Long): Boolean {
+            if (alertId <= 0L) return false
+            return synchronized(lock) { dismissedAlertIds.contains(alertId) }
+        }
+
+        fun isAlertActive(alertId: Long): Boolean {
+            val state = synchronized(lock) {
+                if (alertId > 0L && dismissedAlertIds.contains(alertId)) {
+                    return false
+                }
+                activeState
+            } ?: return false
+            return alertId <= 0L || state.alertId == alertId
+        }
+
+        fun isActivityShowing(alertId: Long = 0L): Boolean {
+            val act = activeActivity ?: return false
+            if (act.isActivityFinishingOrDestroyed) return false
+            if (alertId > 0L) {
+                if (isAlertDismissed(alertId)) return false
+                val state = activeState
+                if (state != null && state.alertId != alertId) return false
+            }
+            return true
+        }
+
+        fun beginAlarmSession(
+            appContext: Context?,
+            title: String,
+            message: String,
+            checkoutUrl: String?,
+            wakeScreen: Boolean
+        ): ActiveAlarmState {
+            val alertId = alertIdGen.incrementAndGet()
+            val state = ActiveAlarmState(
+                alertId = alertId,
+                title = title.ifBlank { "SEAT LOCKED!" },
+                message = message.ifBlank {
+                    "District ticket alert triggered. Open District to complete payment!"
+                },
+                checkoutUrl = sanitizeCheckoutUrl(checkoutUrl),
+                startedAtMs = System.currentTimeMillis()
+            )
+            synchronized(lock) {
+                activeState = state
+            }
+            if (wakeScreen) {
+                backend.acquireWakeLock(appContext)
+            }
+            backend.startVibration(appContext, alertId)
+            return state
+        }
+
+        fun ensureSessionForActivity(
+            appContext: Context?,
+            incomingAlertId: Long,
+            title: String,
+            message: String,
+            checkoutUrl: String?
+        ): ActiveAlarmState? {
+            val existing = synchronized(lock) {
+                if (incomingAlertId > 0L && dismissedAlertIds.contains(incomingAlertId)) {
+                    return null
+                }
+                activeState
+            }
+            if (incomingAlertId > 0L && existing != null && existing.alertId == incomingAlertId) {
+                backend.startVibration(appContext, existing.alertId)
+                return existing
+            }
+            return beginAlarmSession(
+                appContext = appContext,
+                title = title,
+                message = message,
+                checkoutUrl = checkoutUrl,
+                wakeScreen = false
+            )
+        }
+
+        fun registerActivity(activity: AlarmActivityHandle) {
+            synchronized(lock) {
+                activeActivity = activity
+            }
+        }
+
+        fun unregisterActivity(
+            activity: AlarmActivityHandle,
+            boundAlertId: Long,
+            isFinishing: Boolean,
+            isChangingConfigurations: Boolean,
+            appContext: Context? = null
+        ) {
+            val shouldStop = synchronized(lock) {
+                if (activeActivity === activity) {
+                    activeActivity = null
+                }
+                isFinishing && !isChangingConfigurations && activeState?.alertId == boundAlertId
+            }
+            if (shouldStop) {
+                stopAlarm(appContext, boundAlertId)
+            }
+        }
+
+        fun stopAlarm(appContext: Context?, expectedAlertId: Long = 0L, finishRegisteredActivity: Boolean = true) {
+            val activityToFinish: AlarmActivityHandle?
+            val alertIdToDismiss: Long
+            synchronized(lock) {
+                val current = activeState
+                if (expectedAlertId > 0L && current != null && current.alertId != expectedAlertId) {
+                    return
+                }
+                alertIdToDismiss = if (expectedAlertId > 0L) expectedAlertId else current?.alertId ?: 0L
+                markDismissedLocked(alertIdToDismiss)
+                activeState = null
+                activityToFinish = activeActivity
+                activeActivity = null
+                backend.cancelVibration()
+                backend.releaseWakeLock()
+            }
+
+            backend.cancelPendingFallback(alertIdToDismiss)
+            backend.cancelNotification(appContext)
+            backend.dismissOverlay()
+
+            if (finishRegisteredActivity && activityToFinish != null) {
+                backend.finishActivity(activityToFinish)
+            }
+        }
+
+        fun openDistrictAndStop(
+            appContext: Context?,
+            checkoutUrl: String?,
+            activity: AlarmActivityHandle? = null
+        ) {
+            val targetUrl = sanitizeCheckoutUrl(checkoutUrl)
+            if (activity != null && backend.isKeyguardLocked(activity)) {
+                stopAlarm(appContext, finishRegisteredActivity = false)
+                backend.requestDismissKeyguard(
+                    activity = activity,
+                    onSucceeded = {
+                        backend.finishActivity(activity)
+                        backend.launchDistrict(appContext, targetUrl)
+                    },
+                    onError = {
+                        backend.finishActivity(activity)
+                        backend.launchDistrict(appContext, targetUrl)
+                    },
+                    onCancelled = {
+                        backend.finishActivity(activity)
+                    }
+                )
+                return
+            }
+
+            stopAlarm(appContext, finishRegisteredActivity = true)
+            backend.launchDistrict(appContext, targetUrl)
+        }
+
+        private fun markDismissedLocked(alertId: Long) {
+            if (alertId <= 0L) return
+            dismissedAlertIds.add(alertId)
+            while (dismissedAlertIds.size > MAX_DISMISSED_ALERT_IDS) {
+                val oldest = dismissedAlertIds.firstOrNull() ?: break
+                dismissedAlertIds.remove(oldest)
+            }
+        }
+    }
 
     private val lock = Any()
-    private val alertIdGen = AtomicLong(0L)
-
-    @Volatile
-    private var activeState: ActiveAlarmState? = null
 
     @Volatile
     private var vibratingAlertId: Long = 0L
 
-    @Volatile
-    private var activeActivity: AlarmActivity? = null
-
     private var activeWakeLock: PowerManager.WakeLock? = null
     private var activeVibrator: Vibrator? = null
 
-    fun currentState(): ActiveAlarmState? = activeState
-
-    fun isAlertActive(alertId: Long): Boolean {
-        val state = activeState ?: return false
-        return alertId <= 0L || state.alertId == alertId
-    }
-
-    fun isActivityShowing(alertId: Long = 0L): Boolean {
-        val act = activeActivity ?: return false
-        if (act.isFinishing || act.isDestroyed) return false
-        if (alertId > 0L) {
-            val state = activeState
-            if (state != null && state.alertId != alertId) return false
+    private val androidBackend = object : AlarmPlatformBackend {
+        override fun acquireWakeLock(appContext: Context?) {
+            if (appContext != null) {
+                this@SunlightAlarmCoordinator.acquireWakeLock(appContext)
+            }
         }
-        return true
+
+        override fun releaseWakeLock() {
+            synchronized(lock) {
+                releaseWakeLockLocked()
+            }
+        }
+
+        override fun startVibration(appContext: Context?, alertId: Long) {
+            if (appContext != null) {
+                startVibrationForAlert(appContext, alertId)
+            }
+        }
+
+        override fun cancelVibration() {
+            synchronized(lock) {
+                vibratingAlertId = 0L
+                cancelVibratorLocked()
+            }
+        }
+
+        override fun cancelNotification(appContext: Context?) {
+            if (appContext != null) {
+                cancelAlarmNotification(appContext)
+            }
+        }
+
+        override fun dismissOverlay() {
+            SunlightOverlayManager.dismissViewOnly()
+        }
+
+        override fun cancelPendingFallback(alertId: Long) {
+            SunlightAlarmDispatcher.cancelPendingFallback(alertId)
+        }
+
+        override fun finishActivity(activity: AlarmActivityHandle) {
+            activity.finishAlarmTask()
+        }
+
+        override fun isKeyguardLocked(activity: AlarmActivityHandle): Boolean {
+            val androidActivity = activity as? Activity ?: return false
+            val km = androidActivity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            return km?.isKeyguardLocked == true
+        }
+
+        override fun requestDismissKeyguard(
+            activity: AlarmActivityHandle,
+            onSucceeded: () -> Unit,
+            onError: () -> Unit,
+            onCancelled: () -> Unit
+        ) {
+            val androidActivity = activity as? Activity
+            val km = androidActivity?.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (androidActivity == null || km == null) {
+                onSucceeded()
+                return
+            }
+            km.requestDismissKeyguard(
+                androidActivity,
+                object : KeyguardManager.KeyguardDismissCallback() {
+                    override fun onDismissSucceeded() {
+                        onSucceeded()
+                    }
+
+                    override fun onDismissError() {
+                        Log.w(TAG, "Keyguard dismiss error; attempting District launch anyway")
+                        onError()
+                    }
+
+                    override fun onDismissCancelled() {
+                        Log.i(TAG, "User cancelled keyguard unlock before opening District")
+                        onCancelled()
+                    }
+                }
+            )
+        }
+
+        override fun launchDistrict(appContext: Context?, targetUrl: String?) {
+            if (appContext != null) {
+                launchDistrictIntent(appContext, targetUrl)
+            }
+        }
     }
+
+    private val core = AlarmSessionCore(androidBackend)
+
+    fun currentState(): ActiveAlarmState? = core.currentState()
+
+    fun isAlertDismissed(alertId: Long): Boolean = core.isAlertDismissed(alertId)
+
+    fun isAlertActive(alertId: Long): Boolean = core.isAlertActive(alertId)
+
+    fun isActivityShowing(alertId: Long = 0L): Boolean = core.isActivityShowing(alertId)
 
     fun beginAlarmSession(
         context: Context,
@@ -72,27 +355,13 @@ object SunlightAlarmCoordinator {
         message: String,
         checkoutUrl: String?,
         wakeScreen: Boolean
-    ): ActiveAlarmState {
-        val appContext = context.applicationContext
-        val alertId = alertIdGen.incrementAndGet()
-        val state = ActiveAlarmState(
-            alertId = alertId,
-            title = title.ifBlank { "SEAT LOCKED!" },
-            message = message.ifBlank {
-                "District ticket alert triggered. Open District to complete payment!"
-            },
-            checkoutUrl = sanitizeCheckoutUrl(checkoutUrl),
-            startedAtMs = System.currentTimeMillis()
-        )
-        synchronized(lock) {
-            activeState = state
-        }
-        if (wakeScreen) {
-            acquireWakeLock(appContext)
-        }
-        startVibrationForAlert(appContext, alertId)
-        return state
-    }
+    ): ActiveAlarmState = core.beginAlarmSession(
+        appContext = context.applicationContext,
+        title = title,
+        message = message,
+        checkoutUrl = checkoutUrl,
+        wakeScreen = wakeScreen
+    )
 
     fun ensureSessionForActivity(
         context: Context,
@@ -100,66 +369,35 @@ object SunlightAlarmCoordinator {
         title: String,
         message: String,
         checkoutUrl: String?
-    ): ActiveAlarmState {
-        val appContext = context.applicationContext
-        val existing = synchronized(lock) { activeState }
-        if (incomingAlertId > 0L && existing != null && existing.alertId == incomingAlertId) {
-            startVibrationForAlert(appContext, existing.alertId)
-            return existing
-        }
-        return beginAlarmSession(
-            context = appContext,
-            title = title,
-            message = message,
-            checkoutUrl = checkoutUrl,
-            wakeScreen = false
+    ): ActiveAlarmState? = core.ensureSessionForActivity(
+        appContext = context.applicationContext,
+        incomingAlertId = incomingAlertId,
+        title = title,
+        message = message,
+        checkoutUrl = checkoutUrl
+    )
+
+    fun registerActivity(activity: AlarmActivity) {
+        core.registerActivity(activity)
+    }
+
+    fun unregisterActivity(
+        activity: AlarmActivity,
+        boundAlertId: Long,
+        isFinishing: Boolean,
+        isChangingConfigurations: Boolean
+    ) {
+        core.unregisterActivity(
+            activity = activity,
+            boundAlertId = boundAlertId,
+            isFinishing = isFinishing,
+            isChangingConfigurations = isChangingConfigurations,
+            appContext = activity.applicationContext
         )
     }
 
-    fun registerActivity(activity: AlarmActivity) {
-        synchronized(lock) {
-            activeActivity = activity
-        }
-    }
-
-    fun unregisterActivity(activity: AlarmActivity, boundAlertId: Long, isFinishing: Boolean, isChangingConfigurations: Boolean) {
-        val shouldStop = synchronized(lock) {
-            if (activeActivity === activity) {
-                activeActivity = null
-            }
-            isFinishing && !isChangingConfigurations && activeState?.alertId == boundAlertId
-        }
-        if (shouldStop) {
-            stopAlarm(activity.applicationContext, boundAlertId)
-        }
-    }
-
     fun stopAlarm(context: Context, expectedAlertId: Long = 0L) {
-        val appContext = context.applicationContext
-        val activityToFinish: AlarmActivity?
-        synchronized(lock) {
-            val current = activeState
-            if (expectedAlertId > 0L && current != null && current.alertId != expectedAlertId) {
-                return
-            }
-            activeState = null
-            vibratingAlertId = 0L
-            activityToFinish = activeActivity
-            activeActivity = null
-            cancelVibratorLocked()
-            releaseWakeLockLocked()
-        }
-
-        cancelAlarmNotification(appContext)
-        SunlightOverlayManager.dismissViewOnly()
-
-        if (activityToFinish != null && !activityToFinish.isFinishing && !activityToFinish.isDestroyed) {
-            activityToFinish.runOnUiThread {
-                if (!activityToFinish.isFinishing && !activityToFinish.isDestroyed) {
-                    activityToFinish.finish()
-                }
-            }
-        }
+        core.stopAlarm(context.applicationContext, expectedAlertId)
     }
 
     fun releaseWakeLock() {
@@ -173,35 +411,7 @@ object SunlightAlarmCoordinator {
         checkoutUrl: String?,
         activity: Activity? = null
     ) {
-        val appContext = context.applicationContext
-        stopAlarm(appContext)
-
-        val targetUrl = sanitizeCheckoutUrl(checkoutUrl)
-        if (activity != null) {
-            val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            if (km != null && km.isKeyguardLocked) {
-                km.requestDismissKeyguard(
-                    activity,
-                    object : KeyguardManager.KeyguardDismissCallback() {
-                        override fun onDismissSucceeded() {
-                            launchDistrictIntent(appContext, targetUrl)
-                        }
-
-                        override fun onDismissError() {
-                            Log.w(TAG, "Keyguard dismiss error; attempting District launch anyway")
-                            launchDistrictIntent(appContext, targetUrl)
-                        }
-
-                        override fun onDismissCancelled() {
-                            Log.i(TAG, "User cancelled keyguard unlock before opening District")
-                        }
-                    }
-                )
-                return
-            }
-        }
-
-        launchDistrictIntent(appContext, targetUrl)
+        core.openDistrictAndStop(context.applicationContext, checkoutUrl, activity as? AlarmActivityHandle)
     }
 
     private fun launchDistrictIntent(appContext: Context, targetUrl: String?) {
