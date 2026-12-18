@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
 
 class AlarmActivity : AppCompatActivity() {
 
@@ -41,8 +43,15 @@ class AlarmActivity : AppCompatActivity() {
         SunlightAlarmCoordinator.registerActivity(this)
         configureLockscreenAndMaxBrightness()
         setContentView(R.layout.activity_alarm)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
 
-        controller = SunlightAlarmController(this, findViewById(R.id.alarmRoot), activity = this) {
+        val alarmRoot = findViewById<View>(R.id.alarmRoot)
+        WindowInsetsHelper.applySystemAndCutoutPadding(alarmRoot)
+
+        controller = SunlightAlarmController(this, alarmRoot, activity = this) {
             if (!isFinishing && !isDestroyed) {
                 finish()
             }
@@ -73,6 +82,7 @@ class AlarmActivity : AppCompatActivity() {
 
     @Suppress("DEPRECATION")
     private fun configureLockscreenAndMaxBrightness() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -89,6 +99,7 @@ class AlarmActivity : AppCompatActivity() {
 
         window.attributes = window.attributes.apply {
             screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            WindowInsetsHelper.applyDisplayCutoutMode(this)
         }
     }
 

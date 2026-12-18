@@ -82,7 +82,14 @@ object SunlightOverlayManager {
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
                     screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+                    WindowInsetsHelper.applyDisplayCutoutMode(this)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        fitInsetsTypes = 0
+                    }
                 }
+
+                val alarmRoot = view.findViewById<View>(R.id.alarmRoot) ?: view
+                WindowInsetsHelper.applySystemAndCutoutPadding(alarmRoot)
 
                 val ctrl = SunlightAlarmController(appContext, view, activity = null) {
                     dismissViewOnly()
