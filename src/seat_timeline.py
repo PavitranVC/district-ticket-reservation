@@ -3016,6 +3016,7 @@ async def run_palazzo_seat_sweep(
                         continue
 
                     wake_scanned = 0
+                    wake_changed = 0
                     wake_fetches = 0
                     try:
                         _, discovered_shows = await _collect_palazzo_show_links(page, cfg, movie_url)
@@ -3051,6 +3052,8 @@ async def run_palazzo_seat_sweep(
                             )
                             wake_scanned += 1
                             total_scanned += 1
+                            if not ingest.deduplicated:
+                                wake_changed += 1
                             logger.info(
                                 "[SEAT] %s | open=%d booked=%d blocked=%d deltas=%d waves=%s",
                                 show["show_key"],
@@ -3074,7 +3077,10 @@ async def run_palazzo_seat_sweep(
                                 )
                                 if sent:
                                     total_alerts += 1
-                            if phone_relay:
+                            if phone_relay and (
+                                not ingest.deduplicated
+                                or store.get_last_relay_time(show["show_key"]) is None
+                            ):
                                 relayed = await send_timeline_relay_if_eligible(
                                     store,
                                     cfg.notifications,
@@ -3094,7 +3100,7 @@ async def run_palazzo_seat_sweep(
                         )
                         consecutive_failures = 0
 
-                        if resolved_report and (wake_scanned > 0 or not Path(resolved_report).exists()):
+                        if resolved_report and (wake_changed > 0 or not Path(resolved_report).exists()):
                             generate_timeline_html(resolved_db, resolved_report, store=store)
 
                         if once:
@@ -3111,11 +3117,11 @@ async def run_palazzo_seat_sweep(
                                 status="OK",
                             )
                     except (asyncio.CancelledError, KeyboardInterrupt):
-                        if resolved_report and wake_scanned > 0:
+                        if resolved_report and wake_changed > 0:
                             generate_timeline_html(resolved_db, resolved_report, store=store)
                         raise
                     except _CaptchaBlockError as exc:
-                        if resolved_report and wake_scanned > 0:
+                        if resolved_report and wake_changed > 0:
                             generate_timeline_html(resolved_db, resolved_report, store=store)
                         consecutive_failures += 1
                         logger.warning("[SEAT] CAPTCHA / 403 / 429 block detected (never bypassed): %s", exc.reason)
@@ -3159,7 +3165,7 @@ async def run_palazzo_seat_sweep(
                         await asyncio.sleep(backoff_s)
                         continue
                     except Exception as exc:  # noqa: BLE001
-                        if resolved_report and wake_scanned > 0:
+                        if resolved_report and wake_changed > 0:
                             try:
                                 generate_timeline_html(resolved_db, resolved_report, store=store)
                             except Exception as rep_exc:  # noqa: BLE001

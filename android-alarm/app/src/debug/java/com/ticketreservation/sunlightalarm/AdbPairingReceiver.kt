@@ -43,6 +43,7 @@ class AdbPairingReceiver : BroadcastReceiver() {
         val resolvedKey: String
         val resolvedServer: String?
         val resolvedToken: String?
+        val isJsonPayload = rawPayload.startsWith("{")
 
         try {
             if (rawPayload.isNotEmpty()) {
@@ -61,26 +62,13 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 resolvedServer = rawServer.takeIf { it.isNotEmpty() }
                 resolvedToken = rawNtfyToken.takeIf { it.isNotEmpty() }
             }
-            if (resolvedServer != null) {
-                require(CryptoAuth.isStrictHttpsUrl(resolvedServer)) {
-                    "Pairing server URL must use strict https://: ${CryptoAuth.redactSecrets(resolvedServer)}"
-                }
-            }
-            if (resolvedToken != null) {
-                NtfyHttpHelper.normalizeBearerToken(resolvedToken)
-            }
-
-            val previousServer = AlarmPreferences.getNtfyServer(context)
-            val serverChanged = resolvedServer != null && !resolvedServer.equals(previousServer, ignoreCase = true)
-            AlarmPreferences.setAuthKey(context, resolvedKey)
-            if (resolvedToken != null) {
-                AlarmPreferences.setNtfyToken(context, resolvedToken)
-            } else if (serverChanged) {
-                AlarmPreferences.clearNtfyToken(context)
-            }
-            if (resolvedServer != null) {
-                AlarmPreferences.setNtfyServer(context, resolvedServer)
-            }
+            AlarmPreferences.applyPairingPayload(
+                context = context,
+                key = resolvedKey,
+                server = resolvedServer,
+                ntfyToken = resolvedToken,
+                isJsonPayload = isJsonPayload
+            )
         } catch (e: Exception) {
             resultCode = Activity.RESULT_CANCELED
             resultData = "ERROR:${CryptoAuth.redactSecrets(e.message ?: "Invalid pairing input")}"

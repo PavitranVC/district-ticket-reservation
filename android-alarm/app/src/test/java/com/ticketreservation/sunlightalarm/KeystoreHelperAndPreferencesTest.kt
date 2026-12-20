@@ -325,4 +325,129 @@ class KeystoreHelperAndPreferencesTest {
         assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
         assertEquals("", AlarmPreferences.getNtfyToken(sp, wrapper))
     }
+
+    @Test
+    fun applyPairingPayload_resetsServerAndTokenOnJsonAndPreservesOnBareKey() {
+        val wrapper = AesGcmSecretKeyWrapper.generateRandom()
+        val sp = InMemorySharedPreferences()
+        val keyA = TEST_MASTER_KEY
+        val keyB = "dtk_fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        val keyC = "dtk_1111111111111111222222222222222233333333333333334444444444444444"
+
+        // 1. JSON pairing to custom server + Bearer token
+        AlarmPreferences.applyPairingPayload(
+            sp = sp,
+            key = keyA,
+            server = "https://priv.example.org/",
+            ntfyToken = "tk_priv_old",
+            isJsonPayload = true,
+            wrapper = wrapper
+        )
+        assertEquals(keyA, AlarmPreferences.getAuthKey(sp, wrapper))
+        assertEquals("https://priv.example.org", AlarmPreferences.getNtfyServer(sp))
+        assertEquals("tk_priv_old", AlarmPreferences.getNtfyToken(sp, wrapper))
+
+        // 2. JSON re-pairing omitting server and ntfy_token must reset server to DEFAULT_SERVER and clear token
+        AlarmPreferences.applyPairingPayload(
+            sp = sp,
+            key = keyB,
+            server = null,
+            ntfyToken = null,
+            isJsonPayload = true,
+            wrapper = wrapper
+        )
+        assertEquals(keyB, AlarmPreferences.getAuthKey(sp, wrapper))
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, sp.getString(AlarmPreferences.KEY_NTFY_SERVER, null))
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, AlarmPreferences.getNtfyServer(sp))
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
+        assertEquals("", AlarmPreferences.getNtfyToken(sp, wrapper))
+
+        // 3. JSON re-pairing to the same custom server without token must still clear stale token
+        AlarmPreferences.setNtfyServer(sp, "https://priv.example.org")
+        AlarmPreferences.setNtfyToken(sp, "tk_stale_same_server", wrapper)
+        AlarmPreferences.applyPairingPayload(
+            sp = sp,
+            key = keyC,
+            server = "https://priv.example.org",
+            ntfyToken = null,
+            isJsonPayload = true,
+            wrapper = wrapper
+        )
+        assertEquals("https://priv.example.org", AlarmPreferences.getNtfyServer(sp))
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
+
+        // 4. Bare dtk_ key paste preserves existing custom server and Bearer token
+        AlarmPreferences.setNtfyToken(sp, "tk_keep_bare", wrapper)
+        AlarmPreferences.applyPairingPayload(
+            sp = sp,
+            key = keyA,
+            server = null,
+            ntfyToken = null,
+            isJsonPayload = false,
+            wrapper = wrapper
+        )
+        assertEquals(keyA, AlarmPreferences.getAuthKey(sp, wrapper))
+        assertEquals("https://priv.example.org", AlarmPreferences.getNtfyServer(sp))
+        assertEquals("tk_keep_bare", AlarmPreferences.getNtfyToken(sp, wrapper))
+
+        // 5. Bare key with explicit changed server and no token clears old server's token
+        AlarmPreferences.applyPairingPayload(
+            sp = sp,
+            key = keyB,
+            server = "https://other.example.org",
+            ntfyToken = null,
+            isJsonPayload = false,
+            wrapper = wrapper
+        )
+        assertEquals("https://other.example.org", AlarmPreferences.getNtfyServer(sp))
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
+
+        // 6. Invalid server/token and partial Keystore failure leave prior state untouched
+        AlarmPreferences.setNtfyToken(sp, "tk_atomic_keep", wrapper)
+        assertThrows(IllegalArgumentException::class.java) {
+            AlarmPreferences.applyPairingPayload(
+                sp = sp,
+                key = keyC,
+                server = "http://insecure.example.org",
+                ntfyToken = "tk_should_not_save",
+                isJsonPayload = true,
+                wrapper = wrapper
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AlarmPreferences.applyPairingPayload(
+                sp = sp,
+                key = keyC,
+                server = null,
+                ntfyToken = "tk_bad\nX-Injected: 1",
+                isJsonPayload = true,
+                wrapper = wrapper
+            )
+        }
+        var encryptCalls = 0
+        val failOnSecondEncryptWrapper = object : SecretKeyWrapper {
+            override fun encrypt(plaintext: String): String {
+                encryptCalls++
+                if (encryptCalls == 2) throw GeneralSecurityException("Simulated second wrap failure")
+                return wrapper.encrypt(plaintext)
+            }
+
+            override fun decrypt(ciphertext: String): String = wrapper.decrypt(ciphertext)
+            override fun isWrapped(value: String?): Boolean = wrapper.isWrapped(value)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            AlarmPreferences.applyPairingPayload(
+                sp = sp,
+                key = keyC,
+                server = "https://fail.example.org",
+                ntfyToken = "tk_fail_new",
+                isJsonPayload = true,
+                wrapper = failOnSecondEncryptWrapper,
+                allowPlaintextFallback = false
+            )
+        }
+        assertEquals(keyB, AlarmPreferences.getAuthKey(sp, wrapper))
+        assertEquals("https://other.example.org", AlarmPreferences.getNtfyServer(sp))
+        assertEquals("tk_atomic_keep", AlarmPreferences.getNtfyToken(sp, wrapper))
+    }
 }

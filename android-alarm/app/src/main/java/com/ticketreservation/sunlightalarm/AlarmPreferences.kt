@@ -316,6 +316,75 @@ object AlarmPreferences {
             .commit()
     }
 
+    fun applyPairingPayload(
+        context: Context,
+        key: String,
+        server: String?,
+        ntfyToken: String?,
+        isJsonPayload: Boolean
+    ) {
+        applyPairingPayload(
+            sp = prefs(context),
+            key = key,
+            server = server,
+            ntfyToken = ntfyToken,
+            isJsonPayload = isJsonPayload,
+            wrapper = KeystoreHelper.getWrapper(),
+            allowPlaintextFallback = false
+        )
+    }
+
+    internal fun applyPairingPayload(
+        sp: SharedPreferences,
+        key: String,
+        server: String?,
+        ntfyToken: String?,
+        isJsonPayload: Boolean,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper(),
+        allowPlaintextFallback: Boolean = !isAndroidRuntime()
+    ) {
+        val cleanServer = server?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        val cleanToken = ntfyToken?.trim()?.takeIf { it.isNotEmpty() }
+        val previousServer = getNtfyServer(sp)
+        val targetServer = if (isJsonPayload) cleanServer ?: DEFAULT_SERVER else cleanServer
+        val serverChanged = targetServer != null && !targetServer.equals(previousServer, ignoreCase = true)
+
+        if (cleanServer != null) {
+            require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
+                "Pairing server URL must use strict https://: ${CryptoAuth.redactSecrets(cleanServer)}"
+            }
+        }
+        val normalizedToken = cleanToken?.let { NtfyHttpHelper.normalizeBearerToken(it) }
+        val cleanedKey = CryptoAuth.normalizeAuthKey(key)
+
+        // Wrap all secrets before committing so invalid inputs or Keystore failures leave prior state intact.
+        val wrappedKey = if (cleanedKey.isEmpty()) {
+            null
+        } else {
+            wrapSecret(cleanedKey, wrapper, allowPlaintextFallback, "auth key")
+        }
+        val wrappedToken = if (normalizedToken.isNullOrEmpty()) {
+            null
+        } else {
+            wrapSecret(normalizedToken, wrapper, allowPlaintextFallback, "ntfy token")
+        }
+
+        val editor = sp.edit()
+        if (wrappedKey != null) {
+            editor.putString(KEY_AUTH_KEY, wrappedKey).remove(KEY_REMOTE_PIN)
+        } else {
+            editor.remove(KEY_AUTH_KEY).remove(KEY_REMOTE_PIN)
+        }
+        when {
+            wrappedToken != null -> editor.putString(KEY_NTFY_TOKEN, wrappedToken)
+            normalizedToken != null || isJsonPayload || serverChanged -> editor.remove(KEY_NTFY_TOKEN)
+        }
+        if (targetServer != null) {
+            editor.putString(KEY_NTFY_SERVER, targetServer)
+        }
+        editor.commit()
+    }
+
     fun getRemotePin(context: Context): String = getAuthKey(context)
 
     fun setRemotePin(context: Context, pin: String): String = setAuthKey(context, pin)

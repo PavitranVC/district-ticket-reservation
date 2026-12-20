@@ -1171,3 +1171,128 @@ class TestPhoneTimelineRelayAndAtomicReport:
             relay = build_timeline_relay_payload(store, sk, keyframe_id=r3.keyframe_id)
             assert unpack_calls["n"] == 4
             assert relay["booked_count"] == 2
+
+    def test_deduped_sweep_skips_html_regen_and_redundant_relay(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src import seat_timeline
+
+        db = tmp_path / "dedup_sweep.db"
+        report_file = tmp_path / "dedup_report.html"
+        report_file.write_text("<html>existing</html>", encoding="utf-8")
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        raw_seats = [
+            _make_seat("H1", "H", 1, state=STATE_OPEN),
+            _make_seat("F1", "F", 1, state=STATE_BOOKED),
+        ]
+        show_entry = {
+            "show_key": sk,
+            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+            "movie_name": "Dune 3",
+            "format_label": "IMAX 2D",
+            "show_date": "2026-12-20",
+            "show_time": "07:45 PM",
+            "seat_url": "https://www.district.in/seat-layout/palazzo-1",
+            "is_available": "1",
+        }
+
+        # Seed initial snapshot 5m ago (no relay sent yet).
+        with SeatTimelineStore(db) as store:
+            store.record_snapshot(
+                show_key=sk,
+                theatre_name=show_entry["theatre_name"],
+                movie_name=show_entry["movie_name"],
+                format_label=show_entry["format_label"],
+                show_date=show_entry["show_date"],
+                show_time=show_entry["show_time"],
+                raw_seats=raw_seats,
+                captured_at_ms=seat_timeline._now_ms() - 5 * 60_000,
+                seat_url=show_entry["seat_url"],
+            )
+
+        regen_calls = {"n": 0}
+        relay_calls = {"n": 0}
+
+        def spy_regen(*_a, **_kw):
+            regen_calls["n"] += 1
+            report_file.write_text("<html>regen</html>", encoding="utf-8")
+            return report_file
+
+        async def spy_relay(store, _cfg, ingest, **_kw) -> bool:
+            relay_calls["n"] += 1
+            store.mark_relay_sent(ingest.show_key, ingest.captured_at_ms)
+            return True
+
+        class FakePage:
+            url = "https://www.district.in/movies/dune-MV1"
+
+        class FakeCtx:
+            pages = [FakePage()]
+
+            async def close(self) -> None:
+                pass
+
+        class FakePW:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_a):
+                pass
+
+        async def fake_launch(*_a, **_kw):
+            return FakeCtx()
+
+        async def fake_primary(ctx, _cfg):
+            return ctx.pages[0]
+
+        async def fake_discover(*_a, **_kw):
+            return "https://www.district.in/movies/dune-MV1"
+
+        async def fake_collect(*_a, **_kw):
+            return "Dune 3", [show_entry]
+
+        async def fake_read_seats(*_a, **_kw):
+            return raw_seats, "bottom"
+
+        monkeypatch.setattr("src.seat_timeline.async_playwright", lambda: FakePW())
+        monkeypatch.setattr("src.seat_timeline._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.seat_timeline._get_primary_page", fake_primary)
+        monkeypatch.setattr("src.seat_timeline._discover_movie_url", fake_discover)
+        monkeypatch.setattr("src.seat_timeline._collect_palazzo_show_links", fake_collect)
+        monkeypatch.setattr("src.seat_timeline.filter_and_prioritize_palazzo_shows", lambda shows, *_a, **_kw: list(shows))
+        monkeypatch.setattr("src.seat_timeline._read_seat_map_readonly", fake_read_seats)
+        monkeypatch.setattr("src.seat_timeline.generate_timeline_html", spy_regen)
+        monkeypatch.setattr("src.seat_timeline.send_timeline_relay_if_eligible", spy_relay)
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+
+        # Sweep 1: deduped frame, existing report, NO prior relay -> initial relay sent, HTML regen skipped.
+        res1 = asyncio.run(
+            run_palazzo_seat_sweep(cfg, db_path=db, report_path=report_file, once=True, phone_relay=True)
+        )
+        assert res1.success is True
+        assert res1.shows_scanned == 1
+        assert res1.relays_sent == 1
+        assert relay_calls["n"] == 1
+        assert regen_calls["n"] == 0
+
+        # Sweep 2: deduped frame, existing report, relay already sent -> both relay and HTML regen skipped.
+        res2 = asyncio.run(
+            run_palazzo_seat_sweep(cfg, db_path=db, report_path=report_file, once=True, phone_relay=True)
+        )
+        assert res2.success is True
+        assert res2.shows_scanned == 1
+        assert res2.relays_sent == 0
+        assert relay_calls["n"] == 1
+        assert regen_calls["n"] == 0
+
+        # Sweep 3: deduped frame, report deleted -> HTML regenerated, redundant relay still suppressed.
+        report_file.unlink()
+        res3 = asyncio.run(
+            run_palazzo_seat_sweep(cfg, db_path=db, report_path=report_file, once=True, phone_relay=True)
+        )
+        assert res3.success is True
+        assert relay_calls["n"] == 1
+        assert regen_calls["n"] == 1

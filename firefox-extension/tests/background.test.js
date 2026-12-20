@@ -1491,4 +1491,123 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     controller.shutdown();
     assert.equal(shutdownSignal.aborted, true);
   });
+
+  it("aborts stalled fetch() SSE reader.read() on idle timeout, transitions to RECONNECTING, and reconnects with ?since=", async () => {
+    const fixedNow = 1797300000000;
+    const token = "tk_idleTestToken_42";
+    const cfg = {
+      ntfyTopic: "idle-topic",
+      ntfyServer: "https://ntfy.private.example",
+      ntfyToken: token,
+      remoteControlEnabled: true,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    const encoder = new TextEncoder();
+    const sseRequests = [];
+    const signals = [];
+    let cancelCalls = 0;
+    let attempt = 0;
+
+    const customFetch = async (url, opts) => {
+      attempt += 1;
+      sseRequests.push(url);
+      signals.push(opts && opts.signal);
+
+      if (attempt === 1) {
+        const chunks = [
+          ": keepalive\r\n\r\n",
+          "id: evt-idle-1\r\ndata: {\"event\":\"keepalive\"}\r\n\r\n"
+        ];
+        let idx = 0;
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            getReader() {
+              return {
+                read() {
+                  if (idx < chunks.length) {
+                    const chunk = chunks[idx++];
+                    // Emit chunks spaced inside idle timeout (2 * 28ms = 56ms > 50ms) to verify timer resets on each chunk
+                    return new Promise((resolve) => {
+                      globalThis.setTimeout(() => {
+                        resolve({ value: encoder.encode(chunk), done: false });
+                      }, 28);
+                    });
+                  }
+                  // Stall indefinitely (simulate silent mobile-hotspot TCP drop that ignores abort)
+                  return new Promise(() => {});
+                },
+                cancel() {
+                  cancelCalls += 1;
+                  return Promise.resolve();
+                },
+                releaseLock() {}
+              };
+            }
+          }
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            return {
+              read() {
+                return new Promise(() => {});
+              },
+              cancel() { return Promise.resolve(); },
+              releaseLock() {}
+            };
+          }
+        }
+      };
+    };
+
+    const reconnectTimers = [];
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: customFetch,
+      fetchSseIdleTimeoutMs: 50,
+      setTimeout: (fn, delayMs) => {
+        if (delayMs >= 1000) {
+          const id = { kind: "reconnect", fn, delayMs };
+          reconnectTimers.push(id);
+          return id;
+        }
+        return globalThis.setTimeout(fn, delayMs);
+      },
+      clearTimeout: (id) => {
+        if (id && id.kind === "reconnect") return;
+        globalThis.clearTimeout(id);
+      },
+      now: () => fixedNow
+    });
+
+    await controller.init();
+    // Wait long enough for two 28ms chunks (56ms total > 50ms timeout, proves reset!) plus 50ms idle stall
+    await new Promise((r) => globalThis.setTimeout(r, 180));
+
+    assert.equal(sseRequests.length, 1);
+    assert.equal(sseRequests[0], "https://ntfy.private.example/idle-topic-cmd/sse?since=30s");
+    assert.equal(signals[0].aborted, true);
+    assert.equal(cancelCalls, 1);
+    assert.equal(controller.remoteState.status, "RECONNECTING");
+    assert.match(String(controller.remoteState.lastError || ""), /idle timeout/i);
+    assert.equal(reconnectTimers.length, 1);
+
+    // Fire scheduled reconnect and verify ?since=evt-idle-1 is sent
+    reconnectTimers[0].fn();
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+    assert.equal(sseRequests.length, 2);
+    assert.equal(sseRequests[1], "https://ntfy.private.example/idle-topic-cmd/sse?since=evt-idle-1");
+    assert.equal(controller.remoteState.status, "LISTENING");
+
+    controller.shutdown();
+    assert.equal(signals[1].aborted, true);
+  });
 });

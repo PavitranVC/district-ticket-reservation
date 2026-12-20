@@ -1,6 +1,6 @@
 # AGENTS.md — Machine-First Project Index
 
-Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.8.0` (working tree)
+Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.8.1` (working tree)
 Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E2E crypto, no CAPTCHA bypass.**
 
 ## 1. Component Map (Read Only Target Module)
@@ -21,16 +21,16 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 
 ## 3. Verification Commands (Run After Any Edit)
 ```powershell
-# Python Beta Bot & Pattern Tracker (expected: 122 passed)
+# Python Beta Bot & Pattern Tracker (expected: 125 passed)
 .\.venv\Scripts\python.exe -m pytest -v
 
-# Firefox Extension (expected: 87 passed, 0 lint errors)
+# Firefox Extension (expected: 90 passed, 0 lint errors)
 Push-Location firefox-extension; npm test; npm run lint; npm run build; Pop-Location
 
 # WhatsApp Bridge (expected: 13 passed)
 Push-Location whatsapp-bridge; npm test; Pop-Location
 
-# Android App (expected: 88 passed, 0 lint errors)
+# Android App (expected: 89 passed, 0 lint errors)
 Push-Location android-alarm; .\gradlew.bat testDebugUnitTest assembleDebug lintDebug --no-daemon; Pop-Location
 ```
 

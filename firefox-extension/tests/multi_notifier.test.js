@@ -909,4 +909,246 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(popupJs, /ntfyToken/);
     assert.match(popupJs, /ntfy_token/);
   });
+
+  it("requests optional https://*/* host permission for custom ntfyServer and always emits server in pairing JSON", async () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../manifest.json"), "utf8"));
+    assert.ok(Array.isArray(manifest.optional_permissions));
+    assert.ok(manifest.optional_permissions.includes("https://*/*"));
+
+    const vm = require("node:vm");
+    const theatresCode = fs.readFileSync(path.join(__dirname, "../lib/theatres.js"), "utf8");
+    const matcherCode = fs.readFileSync(path.join(__dirname, "../lib/matcher.js"), "utf8");
+    const holdCode = fs.readFileSync(path.join(__dirname, "../lib/hold_hygiene.js"), "utf8");
+    const patternCode = fs.readFileSync(path.join(__dirname, "../lib/pattern_tracker.js"), "utf8");
+    const cryptoCode = fs.readFileSync(path.join(__dirname, "../lib/crypto_auth.js"), "utf8");
+    const popupCode = fs.readFileSync(path.join(__dirname, "../popup.js"), "utf8");
+
+    function createPopupHarness({ withPermissions = true, grantPermission = true, initialConfig = {} } = {}) {
+      const elements = new Map();
+      const storageData = { watcherConfig: theatres.normalizeConfig(initialConfig) };
+      const permRequests = [];
+      const runtimeMessages = [];
+      let lastRenderedQrJson = "";
+      let activeTimerIds = [];
+
+      function makeEl(id) {
+        const listeners = new Map();
+        const el = {
+          id,
+          value: "",
+          checked: false,
+          disabled: false,
+          textContent: "",
+          className: "",
+          style: {},
+          dataset: {},
+          children: [],
+          classList: {
+            add(...cls) {
+              const s = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+              cls.forEach((c) => s.add(c));
+              el.className = Array.from(s).join(" ");
+            },
+            remove(...cls) {
+              const s = new Set(String(el.className || "").split(/\s+/).filter(Boolean));
+              cls.forEach((c) => s.delete(c));
+              el.className = Array.from(s).join(" ");
+            },
+            contains(c) {
+              return String(el.className || "").split(/\s+/).includes(c);
+            }
+          },
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+          },
+          async dispatch(type, ev = {}) {
+            const list = listeners.get(type) || [];
+            let res;
+            for (const fn of list) res = await fn(ev);
+            return res;
+          },
+          appendChild(child) { this.children.push(child); return child; },
+          focus() {},
+          select() {},
+          setAttribute() {}
+        };
+        return el;
+      }
+
+      const document = {
+        activeElement: null,
+        body: makeEl("body"),
+        getElementById(id) {
+          if (!elements.has(id)) elements.set(id, makeEl(id));
+          return elements.get(id);
+        },
+        createElement(tag) { return makeEl(tag); },
+        execCommand() { return true; }
+      };
+
+      const browser = {
+        storage: {
+          local: {
+            async get(keys) {
+              if (typeof keys === "string") return { [keys]: storageData[keys] };
+              if (Array.isArray(keys)) {
+                const out = {};
+                for (const k of keys) out[k] = storageData[k];
+                return out;
+              }
+              return Object.assign({}, storageData);
+            },
+            async set(patch) {
+              Object.assign(storageData, patch);
+            }
+          },
+          onChanged: { addListener() {} }
+        },
+        runtime: {
+          async sendMessage(msg) {
+            runtimeMessages.push(msg);
+            if (msg && msg.type === "START_WATCHER") return { ok: true, config: msg.config };
+            return { ok: true };
+          }
+        }
+      };
+      if (withPermissions) {
+        browser.permissions = {
+          async request(req) {
+            permRequests.push(JSON.parse(JSON.stringify(req)));
+            return grantPermission;
+          }
+        };
+      }
+
+      const sandbox = {
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        crypto: globalThis.crypto,
+        btoa: globalThis.btoa,
+        atob: globalThis.atob,
+        console,
+        document,
+        window: { addEventListener() {} },
+        navigator: {
+          clipboard: {
+            async writeText(text) {
+              sandbox._copied = text;
+            }
+          }
+        },
+        browser,
+        setTimeout(fn, ms) {
+          const id = setTimeout(fn, ms);
+          activeTimerIds.push(id);
+          return id;
+        },
+        clearTimeout,
+        setInterval() { return 1; },
+        clearInterval() {},
+        DistrictQrCode: {
+          renderToCanvas(_canvas, text) { lastRenderedQrJson = text; },
+          clearCanvas() {}
+        }
+      };
+      sandbox.globalThis = sandbox;
+      vm.runInNewContext(theatresCode, sandbox);
+      vm.runInNewContext(matcherCode, sandbox);
+      vm.runInNewContext(holdCode, sandbox);
+      vm.runInNewContext(patternCode, sandbox);
+      vm.runInNewContext(cryptoCode, sandbox);
+      sandbox.DistrictMultiNotifier = multiNotifier;
+      vm.runInNewContext(popupCode, sandbox);
+
+      return {
+        elements,
+        permRequests,
+        runtimeMessages,
+        storageData,
+        getLastQrJson: () => lastRenderedQrJson,
+        cleanup() {
+          for (const id of activeTimerIds) clearTimeout(id);
+          activeTimerIds = [];
+        }
+      };
+    }
+
+    const baseCfg = {
+      movieNames: "Dune",
+      region: "Chennai",
+      selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+      targetDate: "27",
+      preferredTime: "1:05 PM",
+      ntfyTopic: "my-topic",
+      ntfyServer: "https://ntfy.sh",
+      authKey: "dtk_" + "12".repeat(32)
+    };
+
+    // 1. Default server https://ntfy.sh is ALWAYS emitted in QR pairing JSON and never triggers permission request
+    const defH = createPopupHarness({ withPermissions: true, grantPermission: true, initialConfig: baseCfg });
+    await new Promise((r) => setTimeout(r, 15));
+    await defH.elements.get("pairPhoneQrBtn").dispatch("click");
+    const defQr = JSON.parse(defH.getLastQrJson());
+    assert.equal(defQr.server, "https://ntfy.sh");
+    assert.equal(defH.permRequests.length, 0);
+
+    // 2. Saving custom strict https:// server requests exact origin/* permission
+    defH.elements.get("ntfyServer").value = "https://ntfy.private.example/subpath";
+    await defH.elements.get("ntfyServer").dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(defH.permRequests, [{ origins: ["https://ntfy.private.example/*"] }]);
+
+    // 3. Re-pairing with custom server emits custom server; insecure http:// does not request permission
+    await defH.elements.get("pairPhoneQrBtn").dispatch("click");
+    assert.equal(JSON.parse(defH.getLastQrJson()).server, "https://ntfy.private.example/subpath");
+    defH.elements.get("ntfyServer").value = "http://insecure.example";
+    await defH.elements.get("ntfyServer").dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(defH.permRequests.length, 1);
+    defH.cleanup();
+
+    // 4. Denied permission shows inline warn on save, import (not overwritten), and start
+    const denyH = createPopupHarness({ withPermissions: true, grantPermission: false, initialConfig: baseCfg });
+    await new Promise((r) => setTimeout(r, 15));
+    denyH.elements.get("ntfyServer").value = "https://denied.ntfy.example";
+    await denyH.elements.get("ntfyServer").dispatch("change");
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(denyH.permRequests, [{ origins: ["https://denied.ntfy.example/*"] }]);
+    assert.match(denyH.elements.get("pairingFeedbackText").className, /\bwarn\b/);
+    assert.match(denyH.elements.get("pairingFeedbackText").textContent, /denied/i);
+
+    denyH.elements.get("pairingFeedbackText").textContent = "";
+    denyH.elements.get("importKeyInput").value = JSON.stringify({
+      v: 2,
+      topic: "priv-topic",
+      key: "dtk_" + "ab".repeat(32),
+      server: "https://import.ntfy.example"
+    });
+    await denyH.elements.get("confirmImportKeyBtn").dispatch("click");
+    assert.deepEqual(denyH.permRequests[1], { origins: ["https://import.ntfy.example/*"] });
+    assert.match(denyH.elements.get("pairingFeedbackText").className, /\bwarn\b/);
+    assert.match(denyH.elements.get("pairingFeedbackText").textContent, /permission denied/i);
+
+    denyH.elements.get("pairingFeedbackText").textContent = "";
+    denyH.elements.get("ntfyServer").value = "https://start.ntfy.example";
+    await denyH.elements.get("startBtn").dispatch("click");
+    assert.deepEqual(denyH.permRequests[2], { origins: ["https://start.ntfy.example/*"] });
+    assert.match(denyH.elements.get("pairingFeedbackText").className, /\bwarn\b/);
+    assert.match(denyH.elements.get("pairingFeedbackText").textContent, /denied/i);
+    denyH.cleanup();
+
+    // 5. Missing browser.permissions API degrades gracefully without throwing
+    const noPermH = createPopupHarness({
+      withPermissions: false,
+      initialConfig: Object.assign({}, baseCfg, { ntfyServer: "https://noperm.ntfy.example" })
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await noPermH.elements.get("ntfyServer").dispatch("change");
+    await noPermH.elements.get("startBtn").dispatch("click");
+    assert.ok(noPermH.runtimeMessages.some((m) => m && m.type === "START_WATCHER"));
+    noPermH.cleanup();
+  });
 });

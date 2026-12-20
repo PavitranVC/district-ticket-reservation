@@ -915,3 +915,117 @@ class TestBookingLoopIntegrationMocks:
             "https://www.district.in/seat-layout/1",
             "https://www.district.in/seat-layout/2",
         ]
+
+    def test_javascript_showtime_anchor_clicked_and_locks_seat(self, monkeypatch, tmp_path: Path) -> None:
+        from src.matcher import MatchedShowtime, ShowtimeCandidate
+        from src.seat_scorer import SeatSelectionResult
+
+        cfg = load_config(mode="demo")
+        cfg.browser.profile_dir = str(tmp_path / "ff_js_href")
+        cfg.browser.headless = True
+        cfg.safety.save_screenshots = False
+
+        def _run_with_href(href: str, expected_lock: bool):
+            clicked: list[str] = []
+            seat = RawSeat("bot-seat-1", "H10", 100, 100, 30, 30, True, "H", "ELITE", "")
+            cand = ShowtimeCandidate("1:00 PM", "IMAX 2D", "PVR Palazzo", "1:00 PM", True, 0, href=href)
+
+            class JsHrefPage:
+                def __init__(self) -> None:
+                    self.url = cfg.target.direct_movie_url or "https://www.district.in/movies/dune-MV207332"
+
+                def set_default_navigation_timeout(self, _ms: int) -> None:
+                    pass
+
+                def set_default_timeout(self, _ms: int) -> None:
+                    pass
+
+                def locator(self, sel: str):
+                    page_ref = self
+
+                    class _Loc:
+                        def __init__(self) -> None:
+                            self.first = self
+
+                        async def scroll_into_view_if_needed(self) -> None:
+                            pass
+
+                        async def click(self) -> None:
+                            clicked.append(sel)
+                            if "data-bot-show-idx" in sel:
+                                page_ref.url = "https://www.district.in/seat-layout/js-0"
+
+                    return _Loc()
+
+                async def goto(self, url: str, **_kw):
+                    self.url = url
+                    return type("Resp", (), {"status": 200})()
+
+                async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                    pass
+
+                async def evaluate(self, script: str):
+                    if "edgesuite" in script:
+                        return None
+                    if "rate_limit" in script:
+                        return {"rate_limit": False, "empty_hydration": False}
+                    if "data-bot-date-idx" in script:
+                        return [{"dom_idx": 0, "text": "Sun 20 Dec", "href": "", "is_active": True}]
+                    if "document.querySelector('h1')" in script:
+                        return "Dune: Part Three"
+                    return ""
+
+            class FakeCtx:
+                def __init__(self) -> None:
+                    self.pages = [JsHrefPage()]
+
+                async def close(self) -> None:
+                    pass
+
+            class FakePW:
+                async def __aenter__(self):
+                    return object()
+
+                async def __aexit__(self, *_a):
+                    pass
+
+            async def fake_launch(*_a, **_kw):
+                return FakeCtx()
+
+            async def fake_shows(_p, _c):
+                return [MatchedShowtime(cand, 780, 0, True)]
+
+            async def fake_seats(_p, _c):
+                return SeatSelectionResult(
+                    ScoredSeat(seat, 1, "middle_center", 0.55, 0.5, 500.0), [], 10, 5, 0, 0, "bottom"
+                )
+
+            async def fake_proceed(page, _c):
+                page.url = "https://www.district.in/checkout/js-ok"
+                return True, "Seat locked at checkout/payment screen."
+
+            async def fake_extract_hold(_p):
+                return 474
+
+            async def fake_send(_p) -> bool:
+                return True
+
+            monkeypatch.setattr("src.district_bot.async_playwright", lambda: FakePW())
+            monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch)
+            monkeypatch.setattr("src.district_bot._find_matching_showtimes", fake_shows)
+            monkeypatch.setattr("src.district_bot._extract_and_score_seats", fake_seats)
+            monkeypatch.setattr("src.district_bot._proceed_to_checkout_stop", fake_proceed)
+            monkeypatch.setattr("src.district_bot.extract_checkout_hold_seconds", fake_extract_hold)
+            monkeypatch.setattr("src.district_bot.send_ntfy", fake_send)
+
+            res = asyncio.run(run_booking_loop(cfg, once=True, wait_on_lock=False))
+            assert res.success is expected_lock
+            return res, clicked
+
+        for pseudo_href in ("javascript:void(0)", "JAVASCRIPT:void(0)", "data:text/plain,noop", "VBScript:msgbox(1)"):
+            res, clicked = _run_with_href(pseudo_href, expected_lock=True)
+            assert res.seat_label == "H10"
+            assert '[data-bot-show-idx="0"]' in clicked
+
+        _res_evil, clicked_evil = _run_with_href("https://evil.example/seat-layout/0", expected_lock=False)
+        assert not any("data-bot-show-idx" in s for s in clicked_evil)

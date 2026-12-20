@@ -27,6 +27,9 @@
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
+  "optional_permissions": [
+    "https://*/*"
+  ],
   "browser_action": {
     "default_title": "District Ticket Watcher",
     "default_popup": "popup.html",

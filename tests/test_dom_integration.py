@@ -540,3 +540,53 @@ def test_join_text_react_siblings_and_hold_timer_proximity_parity() -> None:
                 await browser.close()
 
     asyncio.run(_run())
+
+
+def test_split_node_countdown_collapses_colons_without_altering_dates_or_times() -> None:
+    from src.district_bot import (
+        _EXTRACT_HOLD_CANDIDATES_JS,
+        extract_checkout_hold_seconds,
+        parse_hold_countdown_seconds,
+    )
+    from src.seat_scorer import _JOIN_TEXT_JS
+
+    async def _run() -> None:
+        async with async_playwright() as p:
+            browser = await p.firefox.launch(headless=True)
+            try:
+                page = await browser.new_page(viewport={"width": 1280, "height": 800})
+                await page.set_content(
+                    """
+                    <html><body>
+                      <div id="split-timer"><span>Time Left</span><span>07</span><span>:</span><span>54</span></div>
+                      <div id="split-hms"><span>12</span><span>:</span><span>34</span><span>:</span><span>56</span></div>
+                      <div id="showtime"><div>1:05 PM</div><span>IMAX 2D</span></div>
+                      <div id="date-pill"><div>Sun</div><div>27</div><div>Dec</div></div>
+                    </body></html>
+                    """
+                )
+
+                joined = await page.evaluate(
+                    f"""() => {{
+                        {_JOIN_TEXT_JS}
+                        return {{
+                            timer: joinText(document.getElementById('split-timer')),
+                            hms: joinText(document.getElementById('split-hms')),
+                            showtime: joinText(document.getElementById('showtime')),
+                            date: joinText(document.getElementById('date-pill')),
+                        }};
+                    }}"""
+                )
+                assert joined["timer"] == "Time Left 07:54"
+                assert joined["hms"] == "12:34:56"
+                assert joined["showtime"] == "1:05 PM IMAX 2D"
+                assert joined["date"] == "Sun 27 Dec"
+                assert parse_hold_countdown_seconds(f"Time Left {joined['hms']}") is None
+
+                hold_cands = await page.evaluate(_EXTRACT_HOLD_CANDIDATES_JS)
+                assert any(c == "Time Left 07:54" for c in hold_cands)
+                assert await extract_checkout_hold_seconds(page) == 474
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())

@@ -225,7 +225,9 @@
   }
 
   function joinText(el, maxChars = 0) {
-    return collectTextParts(el, { splitLines: false, maxChars }).join(" ");
+    return collectTextParts(el, { splitLines: false, maxChars })
+      .join(" ")
+      .replace(/(\d)\s*:\s*(?=\d)/g, "$1:");
   }
 
   function safeResolveUrl(rawHref) {

@@ -539,24 +539,21 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val previousServer = AlarmPreferences.getNtfyServer(this)
-        val serverChanged = parsed.server != null && !parsed.server.equals(previousServer, ignoreCase = true)
+        val isJsonPayload = rawText.trim().startsWith("{")
         try {
-            AlarmPreferences.setAuthKey(this, parsed.key)
-            if (parsed.ntfyToken != null) {
-                AlarmPreferences.setNtfyToken(this, parsed.ntfyToken)
-            } else if (serverChanged) {
-                AlarmPreferences.clearNtfyToken(this)
-            }
+            AlarmPreferences.applyPairingPayload(
+                context = this,
+                key = parsed.key,
+                server = parsed.server,
+                ntfyToken = parsed.ntfyToken,
+                isJsonPayload = isJsonPayload
+            )
         } catch (e: Exception) {
             val msg = CryptoAuth.redactSecrets(e.message ?: "Unable to store credentials securely in Android Keystore")
             remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
             remoteFeedbackText.text = "Pairing failed: $msg"
             Toast.makeText(this, "Pairing failed: $msg", Toast.LENGTH_LONG).show()
             return
-        }
-        if (parsed.server != null) {
-            AlarmPreferences.setNtfyServer(this, parsed.server)
         }
         if (!parsed.topic.isNullOrBlank()) {
             val sanitized = AlarmPreferences.setTopic(this, parsed.topic)

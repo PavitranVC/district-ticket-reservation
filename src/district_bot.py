@@ -1614,7 +1614,11 @@ async def run_booking_loop(
                                 )
 
                                 raw_href = (cand.href or "").strip()
-                                has_nav_href = bool(raw_href and not raw_href.startswith("#"))
+                                has_nav_href = bool(
+                                    raw_href
+                                    and not raw_href.startswith("#")
+                                    and not raw_href.lower().startswith(("javascript:", "data:", "vbscript:"))
+                                )
                                 if show_idx == 0:
                                     if has_nav_href and not is_district_https_url(urljoin(movie_url, raw_href)):
                                         logger.warning(

@@ -359,7 +359,7 @@ _JOIN_TEXT_JS = r"""
       }
     };
     walk(el);
-    return exceeded ? '' : parts.join(' ');
+    return exceeded ? '' : parts.join(' ').replace(/(\d)\s*:\s*(?=\d)/g, '$1:');
   };
 """
 

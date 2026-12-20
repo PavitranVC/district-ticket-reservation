@@ -181,6 +181,50 @@
     }
   }
 
+  async function ensureCustomNtfyPermission(server) {
+    const clean = String(server || "").trim().replace(/\/+$/, "");
+    if (!clean || clean === DEFAULT_CONFIG.ntfyServer || !isStrictHttpsUrl(clean)) {
+      return true;
+    }
+    if (
+      typeof browser === "undefined" ||
+      !browser ||
+      !browser.permissions ||
+      typeof browser.permissions.request !== "function"
+    ) {
+      return true;
+    }
+    let origin;
+    try {
+      origin = new URL(clean).origin;
+    } catch (_) {
+      return false;
+    }
+    try {
+      if (origin === new URL(DEFAULT_CONFIG.ntfyServer).origin) {
+        return true;
+      }
+    } catch (_) {
+      // Ignore fallback default origin parse error
+    }
+    const originPattern = `${origin}/*`;
+    try {
+      const granted = await browser.permissions.request({ origins: [originPattern] });
+      if (!granted) {
+        setPairingFeedback(
+          `Host permission denied for ${originPattern} — custom ntfy alerts and remote SSE may fail.`,
+          true
+        );
+        return false;
+      }
+      return true;
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err || "Permission request failed");
+      setPairingFeedback(`Could not request host permission for ${originPattern}: ${msg}`, true);
+      return false;
+    }
+  }
+
   async function renderKeyFingerprint(cfg) {
     if (!els.pairedKeyDisplay) return;
     const effectiveCfg = cfg || currentConfig;
@@ -681,11 +725,9 @@
     const pairingObj = {
       v: 2,
       topic: currentConfig.ntfyTopic,
-      key: activeKey
+      key: activeKey,
+      server: currentConfig.ntfyServer || DEFAULT_CONFIG.ntfyServer
     };
-    if (currentConfig.ntfyServer && currentConfig.ntfyServer !== DEFAULT_CONFIG.ntfyServer) {
-      pairingObj.server = currentConfig.ntfyServer;
-    }
     if (currentConfig.ntfyToken) {
       pairingObj.ntfy_token = currentConfig.ntfyToken;
     }
@@ -794,7 +836,9 @@
         els.ntfyTopic.value = cleanTopic;
       }
     }
+    let serverPermGranted = true;
     if (parsed.server) {
+      serverPermGranted = await ensureCustomNtfyPermission(parsed.server);
       currentConfig.ntfyServer = parsed.server;
       els.ntfyServer.value = parsed.server;
     }
@@ -812,7 +856,18 @@
     renderTopicLockUi(currentConfig, currentState);
     renderRemoteState(currentRemoteState, currentConfig);
     await renderKeyFingerprint(currentConfig);
-    setPairingFeedback(`Imported key ••••${currentConfig.authKey.slice(-4)} cleanly (stored masked).`);
+    if (serverPermGranted) {
+      setPairingFeedback(`Imported key ••••${currentConfig.authKey.slice(-4)} cleanly (stored masked).`);
+    } else {
+      let deniedOrigin = parsed.server;
+      try {
+        deniedOrigin = `${new URL(parsed.server).origin}/*`;
+      } catch (_) {}
+      setPairingFeedback(
+        `Imported key ••••${currentConfig.authKey.slice(-4)}, but host permission denied for ${deniedOrigin} — custom ntfy alerts and remote SSE may fail.`,
+        true
+      );
+    }
   }
 
   async function init() {
@@ -890,9 +945,17 @@
     for (const field of autoSaveFields) {
       field.addEventListener("input", () => { scheduleDebouncedPersist(); });
       field.addEventListener("change", () => {
+        const permPromise = field === els.ntfyServer
+          ? ensureCustomNtfyPermission(els.ntfyServer.value)
+          : null;
         persistConfig({
           syncTopicField: field === els.ntfyTopic
-        }).then(({ normalized }) => notifyBackgroundConfigUpdated(normalized));
+        }).then(async ({ normalized }) => {
+          if (permPromise) {
+            await permPromise;
+          }
+          await notifyBackgroundConfigUpdated(normalized);
+        });
       });
     }
 
@@ -1019,6 +1082,14 @@
     });
 
     els.startBtn.addEventListener("click", async () => {
+      const preRaw = readRawFormValues();
+      const preNorm = normalizeConfig(preRaw);
+      const preErr = validateConfig(preRaw, preNorm);
+      if (preErr) {
+        showInlineValidationError(preErr);
+        return;
+      }
+      await ensureCustomNtfyPermission(preNorm.ntfyServer);
       const { raw, normalized } = await persistConfig({ syncTopicField: true });
       const err = validateConfig(raw, normalized);
       if (err) {

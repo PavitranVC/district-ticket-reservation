@@ -1001,4 +1001,57 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
       ]
     );
   });
+
+  it("collapses split-node countdown digits around colons in joinText and extractCheckoutHoldSeconds", () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/checkout/order-split" });
+    const content = require("../content.js");
+
+    function makeNode(tag, children = []) {
+      const el = new FakeElement(tag, {}, "");
+      Object.defineProperty(el, "nodeType", { value: 1 });
+      el.childNodes = [];
+      for (const ch of children) {
+        if (typeof ch === "string") {
+          el.childNodes.push({ nodeType: 3, nodeValue: ch, textContent: ch });
+        } else {
+          ch.parentElement = el;
+          el.children.push(ch);
+          el.childNodes.push(ch);
+        }
+      }
+      Object.defineProperty(el, "textContent", {
+        get() {
+          return el.childNodes.map((n) => n.textContent || "").join("");
+        },
+        configurable: true
+      });
+      return el;
+    }
+
+    const splitTimer = makeNode("div", [
+      makeNode("span", ["07"]),
+      makeNode("span", [":"]),
+      makeNode("span", ["54"])
+    ]);
+    assert.equal(content.joinText(splitTimer), "07:54");
+
+    const splitChain = makeNode("div", [
+      makeNode("span", ["1"]),
+      makeNode("span", [":"]),
+      makeNode("span", ["2"]),
+      makeNode("span", [":"]),
+      makeNode("span", ["3"])
+    ]);
+    assert.equal(content.joinText(splitChain), "1:2:3");
+
+    const splitLabeled = makeNode("div", [
+      makeNode("span", ["Time Left"]),
+      makeNode("span", ["07"]),
+      makeNode("span", [":"]),
+      makeNode("span", ["54"])
+    ]);
+    splitLabeled.parentElement = body;
+    body.children.push(splitLabeled);
+    assert.equal(content.extractCheckoutHoldSeconds(), 474);
+  });
 });

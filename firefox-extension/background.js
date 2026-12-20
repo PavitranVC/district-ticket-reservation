@@ -50,6 +50,11 @@
     const nowFn = overrides.now || (() => Date.now());
 
     const FETCH_TIMEOUT_MS = 10000;
+    const parsedIdleTimeoutMs = Number(overrides.fetchSseIdleTimeoutMs);
+    const FETCH_SSE_IDLE_TIMEOUT_MS =
+      overrides.fetchSseIdleTimeoutMs !== undefined && Number.isFinite(parsedIdleTimeoutMs) && parsedIdleTimeoutMs > 0
+        ? parsedIdleTimeoutMs
+        : 90000;
     const REMOTE_DEBOUNCE_MS = 300;
     let isShutdown = false;
 
@@ -1935,6 +1940,78 @@
       remoteSseAbortController = abortController;
       const isStillCurrent = () => remoteSseAbortController === abortController && !isShutdown;
 
+      function readWithIdleTimeout(streamReader) {
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          let timerId = null;
+
+          function cleanup() {
+            if (timerId !== null) {
+              clearTimeoutFn(timerId);
+              timerId = null;
+            }
+            if (abortController.signal && typeof abortController.signal.removeEventListener === "function") {
+              abortController.signal.removeEventListener("abort", onAbort);
+            }
+          }
+
+          function onAbort() {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const abortErr = new Error("SSE read aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          }
+
+          timerId = setTimeoutFn(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            const timeoutErr = new Error(`SSE idle timeout after ${FETCH_SSE_IDLE_TIMEOUT_MS}ms`);
+            timeoutErr.name = "SseIdleTimeoutError";
+            reject(timeoutErr);
+          }, FETCH_SSE_IDLE_TIMEOUT_MS);
+          if (timerId && typeof timerId.unref === "function") {
+            timerId.unref();
+          }
+
+          if (abortController.signal && abortController.signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (abortController.signal && typeof abortController.signal.addEventListener === "function") {
+            abortController.signal.addEventListener("abort", onAbort, { once: true });
+          }
+
+          let readPromise;
+          try {
+            readPromise = Promise.resolve(streamReader.read());
+          } catch (syncErr) {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(syncErr);
+            }
+            return;
+          }
+          readPromise.then(
+            (res) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              resolve(res);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(err);
+            }
+          );
+        });
+      }
+
       (async () => {
         let reader = null;
         try {
@@ -1964,7 +2041,7 @@
           if (resp.body && typeof resp.body.getReader === "function") {
             reader = resp.body.getReader();
             while (isStillCurrent()) {
-              const { value, done } = await reader.read();
+              const { value, done } = await readWithIdleTimeout(reader);
               if (!isStillCurrent()) break;
               if (done) {
                 const tail = decoder.decode();
@@ -1989,6 +2066,9 @@
           }
         } catch (err) {
           if (!isStillCurrent() || (err && err.name === "AbortError")) return;
+          if (err && err.name === "SseIdleTimeoutError") {
+            try { abortController.abort(); } catch (_) {}
+          }
           const msg = redactSecretsSafe(err && err.message ? err.message : String(err || "SSE connection error"));
           scheduleRemoteReconnect(norm, cmdTopic, `${msg} — retrying in ${Math.round(remoteBackoffMs / 1000)}s`);
         } finally {
