@@ -83,6 +83,15 @@
 
     const MAX_FALLBACK_SHOWTIME_CANDIDATES = 3;
     const MAX_SSE_BUFFER_CHARS = 1024 * 1024;
+    const NATIVE_HOST_NAME = "com.ticketreservation.keysync";
+    const NATIVE_SYNC_DEBOUNCE_MS = 300;
+    const NATIVE_HOST_MISSING_REGEX = /no such native application|native messaging host not found|native application .*not found|not registered|not installed/i;
+
+    let nativeSyncDebounceTimerId = null;
+    let lastNativeSyncHash = "";
+    let nativeSyncInFlightHash = "";
+    let nativeSyncInFlightPromise = null;
+    let activeNativeSyncToken = 0;
 
     function isValidNtfyTokenSafe(raw) {
       if (theatresMod && typeof theatresMod.isValidNtfyToken === "function") {
@@ -126,6 +135,13 @@
       commandTopic: "",
       lastCommandAt: null,
       lastCommand: null,
+      lastError: null
+    };
+
+    const nativeSyncState = {
+      status: "OFF",
+      lastSyncedAt: null,
+      fingerprint: "",
       lastError: null
     };
 
@@ -202,6 +218,197 @@
       await browserApi.storage.local.set({
         remoteState: Object.assign({}, remoteState)
       });
+    }
+
+    async function syncNativeState(patch) {
+      Object.assign(nativeSyncState, patch || {});
+      if (!browserApi || !browserApi.storage || !browserApi.storage.local) return;
+      await browserApi.storage.local.set({
+        nativeSyncState: Object.assign({}, nativeSyncState)
+      });
+    }
+
+    function clearNativeSyncDebounceTimer() {
+      if (nativeSyncDebounceTimerId !== null) {
+        clearTimeoutFn(nativeSyncDebounceTimerId);
+        nativeSyncDebounceTimerId = null;
+      }
+    }
+
+    function hasNativeMessagingApi() {
+      return Boolean(browserApi && browserApi.runtime && typeof browserApi.runtime.sendNativeMessage === "function");
+    }
+
+    function isMasterKeyFormatSafe(rawKey) {
+      const clean = String(rawKey ?? "").trim();
+      if (cryptoAuth && typeof cryptoAuth.isMasterKeyFormat === "function") {
+        return cryptoAuth.isMasterKeyFormat(clean);
+      }
+      return /^dtk_[0-9a-f]{64}$/i.test(clean);
+    }
+
+    function redactNativeSyncError(value, key, ntfyToken) {
+      let msg = redactSecretsSafe(value).replace(/\bdtk_[0-9a-f]{64}\b/gi, "<REDACTED_KEY>");
+      if (key && msg.includes(key)) {
+        msg = msg.split(key).join("<REDACTED_KEY>");
+      }
+      if (ntfyToken && msg.includes(ntfyToken)) {
+        msg = msg.split(ntfyToken).join("<REDACTED_TOKEN>");
+      }
+      return msg;
+    }
+
+    async function syncCredentialsToNativeHost(cfg) {
+      if (isShutdown) {
+        return { ok: false, skipped: true, reason: "Controller shut down" };
+      }
+      clearNativeSyncDebounceTimer();
+      if (!hasNativeMessagingApi()) {
+        return { ok: false, skipped: true, reason: "Native messaging unavailable" };
+      }
+
+      const sourceCfg = cfg && typeof cfg === "object" ? cfg : runtimeState.activeConfig;
+      const rawKey = String((sourceCfg && (sourceCfg.authKey || sourceCfg.remotePin)) || "").trim();
+      const isMaster = isMasterKeyFormatSafe(rawKey);
+      const key = isMaster
+        ? (cryptoAuth && typeof cryptoAuth.normalizeAuthKey === "function"
+          ? cryptoAuth.normalizeAuthKey(rawKey)
+          : rawKey.toLowerCase())
+        : "";
+      const topic = sanitizeNtfyTopic(sourceCfg && sourceCfg.ntfyTopic);
+      const server = String((sourceCfg && sourceCfg.ntfyServer) || DEFAULT_CONFIG.ntfyServer)
+        .trim()
+        .replace(/\/+$/, "");
+      const ntfyToken = String((sourceCfg && sourceCfg.ntfyToken) || "").trim();
+
+      let skipReason = "";
+      if (!isMaster) {
+        skipReason = "authKey is not a dtk_ master key";
+      } else if (!topic) {
+        skipReason = "ntfyTopic is empty";
+      } else if (!isStrictHttpsUrl(server)) {
+        skipReason = "ntfyServer must use https://";
+      } else if (ntfyToken && !isValidNtfyTokenSafe(ntfyToken)) {
+        skipReason = "Invalid ntfyToken format";
+      } else if (!cryptoAuth || typeof cryptoAuth.sha256Hex !== "function") {
+        skipReason = "SHA-256 unavailable";
+      }
+
+      if (skipReason) {
+        if (nativeSyncState.status !== "OFF") {
+          activeNativeSyncToken += 1;
+          lastNativeSyncHash = "";
+          nativeSyncInFlightHash = "";
+          nativeSyncInFlightPromise = null;
+          await syncNativeState({
+            status: "OFF",
+            lastSyncedAt: null,
+            fingerprint: "",
+            lastError: null
+          });
+        }
+        return { ok: false, skipped: true, reason: skipReason };
+      }
+
+      const credHash = await cryptoAuth.sha256Hex(`${topic}|${key}|${server}|${ntfyToken}`);
+      if (isShutdown) {
+        return { ok: false, skipped: true, reason: "Controller shut down" };
+      }
+      if (lastNativeSyncHash === credHash && nativeSyncState.status === "SYNCED") {
+        return {
+          ok: true,
+          skipped: true,
+          deduplicated: true,
+          fingerprint: nativeSyncState.fingerprint
+        };
+      }
+      if (nativeSyncInFlightHash === credHash && nativeSyncInFlightPromise) {
+        return nativeSyncInFlightPromise;
+      }
+
+      const syncToken = ++activeNativeSyncToken;
+      nativeSyncInFlightHash = credHash;
+      const payload = {
+        action: "SYNC_CREDENTIALS",
+        v: 2,
+        topic,
+        key,
+        server
+      };
+      if (ntfyToken) {
+        payload.ntfy_token = ntfyToken;
+      }
+
+      const task = (async () => {
+        try {
+          const resp = await browserApi.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload);
+          if (syncToken !== activeNativeSyncToken || isShutdown) {
+            return { ok: false, skipped: true, stale: true };
+          }
+          if (resp && resp.ok === true) {
+            const rawFp = typeof resp.fingerprint === "string" ? resp.fingerprint.trim() : "";
+            const safeFp = rawFp && rawFp.length <= 32
+              ? redactNativeSyncError(rawFp, key, ntfyToken)
+              : `••••${key.slice(-4)}`;
+            const parsedTs = Number(resp.synced_at_ms);
+            const syncedAtMs = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : nowFn();
+            lastNativeSyncHash = credHash;
+            await syncNativeState({
+              status: "SYNCED",
+              lastSyncedAt: syncedAtMs,
+              fingerprint: safeFp,
+              lastError: null
+            });
+            return { ok: true, fingerprint: safeFp, synced_at_ms: syncedAtMs };
+          }
+
+          const rawErr = resp && resp.error
+            ? String(resp.error)
+            : "Native sync host returned an invalid response";
+          const safeErr = redactNativeSyncError(rawErr, key, ntfyToken);
+          lastNativeSyncHash = "";
+          await syncNativeState({
+            status: "ERROR",
+            lastSyncedAt: null,
+            fingerprint: "",
+            lastError: safeErr
+          });
+          return { ok: false, status: "ERROR", error: safeErr };
+        } catch (err) {
+          if (syncToken !== activeNativeSyncToken || isShutdown) {
+            return { ok: false, skipped: true, stale: true };
+          }
+          const rawErr = err && err.message ? err.message : String(err || "Native sync failed");
+          const safeErr = redactNativeSyncError(rawErr, key, ntfyToken);
+          const nextStatus = NATIVE_HOST_MISSING_REGEX.test(rawErr) ? "NOT_REGISTERED" : "ERROR";
+          lastNativeSyncHash = "";
+          await syncNativeState({
+            status: nextStatus,
+            lastSyncedAt: null,
+            fingerprint: "",
+            lastError: safeErr
+          });
+          return { ok: false, status: nextStatus, error: safeErr };
+        } finally {
+          if (syncToken === activeNativeSyncToken) {
+            nativeSyncInFlightHash = "";
+            nativeSyncInFlightPromise = null;
+          }
+        }
+      })();
+
+      nativeSyncInFlightPromise = task;
+      return task;
+    }
+
+    function scheduleNativeSync(cfg, { debounceMs = NATIVE_SYNC_DEBOUNCE_MS } = {}) {
+      if (isShutdown || !hasNativeMessagingApi()) return;
+      clearNativeSyncDebounceTimer();
+      nativeSyncDebounceTimerId = setTimeoutFn(() => {
+        nativeSyncDebounceTimerId = null;
+        if (isShutdown) return;
+        fireAlertTask(syncCredentialsToNativeHost(cfg));
+      }, debounceMs);
     }
 
     function clearPollTimer() {
@@ -1564,6 +1771,7 @@
         await browserApi.storage.local.set({ watcherConfig: cfg });
       }
       ensureRemoteListener(cfg);
+      fireAlertTask(syncCredentialsToNativeHost(cfg));
       const modeDesc = cfg.patternWatchEnabled ? "Pattern Watch 5-7m" : `Jitter ${cfg.jitterMinSeconds}-${cfg.jitterMaxSeconds}s`;
       const prefRowsDesc = Array.isArray(cfg.preferredRows) && cfg.preferredRows.length > 0
         ? cfg.preferredRows.join(",")
@@ -2230,8 +2438,9 @@
       }
 
       if (message.type === "CONFIG_UPDATED") {
+        const rawCfg = message.config || DEFAULT_CONFIG;
         const prev = scheduledPollCadence || normalizeConfig(runtimeState.activeConfig || DEFAULT_CONFIG);
-        const cfg = normalizeConfig(message.config || DEFAULT_CONFIG);
+        const cfg = normalizeConfig(rawCfg);
         runtimeState.activeConfig = cfg;
         ensureRemoteListener(cfg);
         const timingChanged =
@@ -2246,6 +2455,7 @@
             backoffLevel: runtimeState.consecutiveErrors
           });
         }
+        await syncCredentialsToNativeHost(rawCfg);
         return { ok: true };
       }
 
@@ -2345,6 +2555,7 @@
             const updatedCfg = normalizeConfig(changes.watcherConfig.newValue);
             runtimeState.activeConfig = updatedCfg;
             ensureRemoteListener(updatedCfg, { debounceMs: REMOTE_DEBOUNCE_MS });
+            scheduleNativeSync(changes.watcherConfig.newValue, { debounceMs: NATIVE_SYNC_DEBOUNCE_MS });
           }
         });
       }
@@ -2359,9 +2570,24 @@
       });
 
       if (browserApi.storage && browserApi.storage.local) {
-        const stored = await browserApi.storage.local.get(["watcherConfig", "seenNonces", "watcherLogs"]);
+        const stored = await browserApi.storage.local.get(["watcherConfig", "seenNonces", "watcherLogs", "nativeSyncState"]);
         cachedLogs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs.slice(-80) : [];
         logsLoaded = true;
+        if (hasNativeMessagingApi() && stored.nativeSyncState && typeof stored.nativeSyncState === "object") {
+          Object.assign(nativeSyncState, {
+            status: stored.nativeSyncState.status || "OFF",
+            lastSyncedAt: stored.nativeSyncState.lastSyncedAt || null,
+            fingerprint: stored.nativeSyncState.fingerprint || "",
+            lastError: stored.nativeSyncState.lastError || null
+          });
+        } else {
+          await syncNativeState({
+            status: "OFF",
+            lastSyncedAt: null,
+            fingerprint: "",
+            lastError: null
+          });
+        }
         if (remoteReplayCache && Array.isArray(stored.seenNonces)) {
           remoteReplayCache.seed(stored.seenNonces);
         }
@@ -2373,12 +2599,17 @@
           await browserApi.storage.local.set({ watcherConfig: initialCfg });
         }
         ensureRemoteListener(initialCfg);
+        await syncCredentialsToNativeHost(initialCfg);
       }
     }
 
     function shutdown() {
       isShutdown = true;
       clearPollTimer();
+      clearNativeSyncDebounceTimer();
+      activeNativeSyncToken += 1;
+      nativeSyncInFlightHash = "";
+      nativeSyncInFlightPromise = null;
       cancelActiveLoadWait();
       activeCycleToken += 1;
       runtimeState.pendingShowMeta = null;
@@ -2389,8 +2620,10 @@
     }
 
     return {
+      NATIVE_HOST_NAME,
       runtimeState,
       remoteState,
+      nativeSyncState,
       init,
       shutdown,
       startWatcher,
@@ -2398,6 +2631,7 @@
       scheduleNextPoll,
       recordPatternObservation,
       ensureRemoteListener,
+      syncCredentialsToNativeHost,
       handleRemoteSseMessage,
       handleRuntimeMessage,
       handleContentResult,

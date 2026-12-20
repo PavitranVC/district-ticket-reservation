@@ -190,9 +190,12 @@
       </section>
 
       <section class="card">
-        <div class="section-header-row">
+        <div class="section-header-row" style="flex-wrap:wrap;gap:4px;">
           <div class="section-title">ntfy.sh E2E Alert &amp; Phone Pairing</div>
-          <span id="remoteSseBadge" class="pill">OFF</span>
+          <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+            <span id="nativeSyncBadge" class="pill" title="PC native key-sync status">PC Sync: Off</span>
+            <span id="remoteSseBadge" class="pill">OFF</span>
+          </div>
         </div>
         <div class="grid-2">
           <div class="field">

@@ -7,7 +7,7 @@ const cryptoAuth = require("../lib/crypto_auth.js");
 const TEST_MASTER_KEY = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_MASTER_KEY = "dtk_" + "ff".repeat(32);
 
-function createMockEnvironment(initialStorage = {}) {
+function createMockEnvironment(initialStorage = {}, options = {}) {
   const storageData = Object.assign({}, initialStorage);
   const storageListeners = [];
   const messageListeners = [];
@@ -96,7 +96,8 @@ function createMockEnvironment(initialStorage = {}) {
       },
       getURL(p) {
         return `moz-extension://test/${p}`;
-      }
+      },
+      ...(typeof options.sendNativeMessage === "function" ? { sendNativeMessage: options.sendNativeMessage } : {})
     },
     notifications: {
       create(opts) {
@@ -1609,5 +1610,216 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
 
     controller.shutdown();
     assert.equal(signals[1].aborted, true);
+  });
+
+  it("syncs credentials via Native Messaging on init/rotation/start, deduplicates unchanged creds, handles NOT_REGISTERED, skips invalid configs, and redacts errors", async () => {
+    const fixedNow = 1797300000000;
+    const customToken = "customBearerVal_98765";
+    const nativeCalls = [];
+    let nativeHandler = async (host, msg) => ({
+      ok: true,
+      fingerprint: `••••${msg.key.slice(-4)}`,
+      synced_at_ms: fixedNow
+    });
+
+    const baseCfg = {
+      ntfyTopic: "sync-topic",
+      ntfyServer: "https://ntfy.private.example",
+      ntfyToken: customToken,
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment(
+      { watcherConfig: baseCfg },
+      {
+        sendNativeMessage: async (host, msg) => {
+          nativeCalls.push({ host, msg });
+          return nativeHandler(host, msg);
+        }
+      }
+    );
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
+    });
+
+    // 1. init() sends exact §3 SYNC_CREDENTIALS payload with ntfy_token
+    await controller.init();
+    assert.equal(controller.NATIVE_HOST_NAME, "com.ticketreservation.keysync");
+    assert.equal(nativeCalls.length, 1);
+    assert.equal(nativeCalls[0].host, "com.ticketreservation.keysync");
+    assert.deepEqual(nativeCalls[0].msg, {
+      action: "SYNC_CREDENTIALS",
+      v: 2,
+      topic: "sync-topic",
+      key: TEST_MASTER_KEY,
+      server: "https://ntfy.private.example",
+      ntfy_token: customToken
+    });
+    assert.equal(controller.nativeSyncState.status, "SYNCED");
+    assert.equal(env.storageData.nativeSyncState.status, "SYNCED");
+    assert.equal(env.storageData.nativeSyncState.fingerprint, `••••${TEST_MASTER_KEY.slice(-4)}`);
+    assert.equal(env.storageData.nativeSyncState.lastSyncedAt, fixedNow);
+    assert.equal(env.storageData.nativeSyncState.lastError, null);
+
+    // 2. Repeated saves/CONFIG_UPDATED with unchanged credentials are deduplicated via SHA-256
+    const dupRes = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, baseCfg, { movieNames: "Changed Title" })
+    );
+    assert.equal(dupRes.ok, true);
+    assert.equal(dupRes.deduplicated, true);
+    await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: Object.assign({}, baseCfg, { seatCount: 3 })
+    });
+    assert.equal(nativeCalls.length, 1);
+
+    // 3. Key rotation via CONFIG_UPDATED sends new key; clearing ntfyToken omits ntfy_token
+    const rotatedCfg = Object.assign({}, baseCfg, { authKey: OTHER_MASTER_KEY, ntfyToken: "" });
+    await controller.handleRuntimeMessage({ type: "CONFIG_UPDATED", config: rotatedCfg });
+    assert.equal(nativeCalls.length, 2);
+    assert.deepEqual(nativeCalls[1].msg, {
+      action: "SYNC_CREDENTIALS",
+      v: 2,
+      topic: "sync-topic",
+      key: OTHER_MASTER_KEY,
+      server: "https://ntfy.private.example"
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(nativeCalls[1].msg, "ntfy_token"), false);
+
+    // 4. Debounced storage.onChanged collapses rapid edits into a single 300ms timer with latest topic
+    await env.fakeBrowser.storage.local.set({
+      watcherConfig: Object.assign({}, rotatedCfg, { ntfyTopic: "topic-one" })
+    });
+    await env.fakeBrowser.storage.local.set({
+      watcherConfig: Object.assign({}, rotatedCfg, { ntfyTopic: "topic-two" })
+    });
+    assert.equal(nativeCalls.length, 2);
+    const debounceTimers = Array.from(env.scheduledTimers.values()).filter((t) => t.delayMs === 300);
+    assert.equal(debounceTimers.length, 1);
+    env.scheduledTimers.clear();
+    debounceTimers[0].fn();
+    await controller.flushPendingAlerts();
+    assert.equal(nativeCalls.length, 3);
+    assert.equal(nativeCalls[2].msg.topic, "topic-two");
+
+    // 5. Missing host sets NOT_REGISTERED cleanly without crashing or alerting
+    nativeHandler = async () => {
+      throw new Error("No such native application com.ticketreservation.keysync");
+    };
+    const missingRes = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, rotatedCfg, { ntfyTopic: "topic-missing" })
+    );
+    assert.equal(missingRes.ok, false);
+    assert.equal(missingRes.status, "NOT_REGISTERED");
+    assert.equal(controller.nativeSyncState.status, "NOT_REGISTERED");
+    assert.equal(env.storageData.nativeSyncState.status, "NOT_REGISTERED");
+    assert.equal(env.notifications.length, 0);
+
+    // 6. START_WATCHER retries sync and recovers to SYNCED once host is registered
+    nativeHandler = async (_host, msg) => ({
+      ok: true,
+      fingerprint: msg.key, // Intentionally echo raw key to verify client-side safety guard
+      synced_at_ms: fixedNow + 5000
+    });
+    const startRes = await controller.startWatcher(
+      Object.assign({}, rotatedCfg, { ntfyTopic: "topic-missing" })
+    );
+    assert.equal(startRes.ok, true);
+    await controller.flushPendingAlerts();
+    assert.equal(controller.nativeSyncState.status, "SYNCED");
+    assert.equal(controller.nativeSyncState.fingerprint, `••••${OTHER_MASTER_KEY.slice(-4)}`);
+    assert.equal(controller.nativeSyncState.fingerprint.includes(OTHER_MASTER_KEY), false);
+
+    // 7. Skips invalid configs (non-dtk_ key, empty topic, non-https server) and transitions state OFF
+    const legacyRes = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, baseCfg, { authKey: "123456", remotePin: "123456" })
+    );
+    assert.equal(legacyRes.skipped, true);
+    assert.equal(controller.nativeSyncState.status, "OFF");
+    const emptyTopicRes = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, baseCfg, { ntfyTopic: "   " })
+    );
+    assert.equal(emptyTopicRes.skipped, true);
+    const httpRes = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, baseCfg, { ntfyServer: "http://ntfy.private.example" })
+    );
+    assert.equal(httpRes.skipped, true);
+
+    // 8. Redacts raw key, Authorization Bearer, tk_, and custom ntfyToken on host errors & rejections
+    const callsBeforeErr = nativeCalls.length;
+    nativeHandler = async () => ({
+      ok: false,
+      error: `Auth failed key=${TEST_MASTER_KEY} Authorization: Bearer hdrSecret tk_rawTok_11 token=${customToken}`
+    });
+    const errResp = await controller.syncCredentialsToNativeHost(baseCfg);
+    assert.equal(nativeCalls.length, callsBeforeErr + 1);
+    assert.equal(errResp.ok, false);
+    assert.equal(controller.nativeSyncState.status, "ERROR");
+    for (const secret of [TEST_MASTER_KEY, "hdrSecret", "tk_rawTok_11", customToken]) {
+      assert.equal(errResp.error.includes(secret), false);
+      assert.equal(controller.nativeSyncState.lastError.includes(secret), false);
+    }
+
+    nativeHandler = async () => {
+      throw new Error(`IPC boom ${OTHER_MASTER_KEY} ${customToken}`);
+    };
+    const rejResp = await controller.syncCredentialsToNativeHost(
+      Object.assign({}, baseCfg, { authKey: OTHER_MASTER_KEY })
+    );
+    assert.equal(rejResp.ok, false);
+    assert.equal(rejResp.error.includes(OTHER_MASTER_KEY), false);
+    assert.equal(rejResp.error.includes(customToken), false);
+
+    // 9. Concurrent identical calls share one in-flight sendNativeMessage
+    let releaseDeferred;
+    nativeHandler = () => new Promise((resolve) => {
+      releaseDeferred = () => resolve({ ok: true, fingerprint: `••••${TEST_MASTER_KEY.slice(-4)}`, synced_at_ms: fixedNow + 9000 });
+    });
+    const countBeforeConcurrent = nativeCalls.length;
+    const p1 = controller.syncCredentialsToNativeHost(Object.assign({}, baseCfg, { ntfyTopic: "topic-concurrent" }));
+    const p2 = controller.syncCredentialsToNativeHost(Object.assign({}, baseCfg, { ntfyTopic: "topic-concurrent" }));
+    await new Promise((r) => globalThis.setTimeout(r, 10));
+    assert.equal(nativeCalls.length, countBeforeConcurrent + 1);
+    releaseDeferred();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+
+    // 10. Skips cleanly when sendNativeMessage API is unavailable
+    const noNativeEnv = createMockEnvironment({ watcherConfig: baseCfg });
+    const noNativeCtrl = createWatcherController({
+      browser: noNativeEnv.fakeBrowser,
+      EventSource: noNativeEnv.FakeEventSource,
+      fetch: noNativeEnv.fakeFetch,
+      setTimeout: noNativeEnv.fakeSetTimeout,
+      clearTimeout: noNativeEnv.fakeClearTimeout
+    });
+    await noNativeCtrl.init();
+    const skipApiRes = await noNativeCtrl.syncCredentialsToNativeHost(baseCfg);
+    assert.equal(skipApiRes.skipped, true);
+    assert.equal(noNativeCtrl.nativeSyncState.status, "OFF");
+    noNativeCtrl.shutdown();
+
+    // 11. shutdown() cancels pending native sync debounce timer and ignores late response
+    let releaseLate;
+    nativeHandler = () => new Promise((resolve) => {
+      releaseLate = () => resolve({ ok: true, fingerprint: "••••late", synced_at_ms: fixedNow + 99999 });
+    });
+    const latePromise = controller.syncCredentialsToNativeHost(Object.assign({}, baseCfg, { ntfyTopic: "topic-late" }));
+    await new Promise((r) => globalThis.setTimeout(r, 10));
+    await env.fakeBrowser.storage.local.set({
+      watcherConfig: Object.assign({}, baseCfg, { ntfyTopic: "topic-cancelled" })
+    });
+    controller.shutdown();
+    releaseLate();
+    const lateRes = await latePromise;
+    assert.equal(lateRes.stale, true);
+    assert.equal(controller.nativeSyncState.fingerprint, `••••${TEST_MASTER_KEY.slice(-4)}`);
   });
 });

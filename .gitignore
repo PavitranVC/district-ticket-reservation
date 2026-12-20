@@ -14,6 +14,7 @@ screenshots/
 # Local secrets / overrides
 .env
 config.local.json
+native_host/com.ticketreservation.keysync.json
 
 # Firefox extension build / deps
 firefox-extension/node_modules/

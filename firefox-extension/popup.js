@@ -78,6 +78,7 @@
     cancelImportKeyBtn: document.getElementById("cancelImportKeyBtn"),
     pairingFeedbackText: document.getElementById("pairingFeedbackText"),
     remoteCmdTopicText: document.getElementById("remoteCmdTopicText"),
+    nativeSyncBadge: document.getElementById("nativeSyncBadge"),
     remoteSseBadge: document.getElementById("remoteSseBadge"),
     backupChannelsDetails: document.getElementById("backupChannelsDetails"),
     backupActiveBadge: document.getElementById("backupActiveBadge"),
@@ -119,6 +120,7 @@
   let currentConfig = normalizeConfig(DEFAULT_CONFIG);
   let currentState = { status: "IDLE", statusText: "Ready — configure target and start watcher", nextPollAt: null };
   let currentRemoteState = { status: "OFF", commandTopic: "", lastError: null };
+  let currentNativeSyncState = { status: "OFF", lastSyncedAt: null, fingerprint: "", lastError: null };
   let latestRecommendations = null;
 
   let qrCountdownTimerId = null;
@@ -602,6 +604,28 @@
     }
   }
 
+  function renderNativeSyncState(nativeSyncState) {
+    currentNativeSyncState = nativeSyncState || { status: "OFF", lastSyncedAt: null, fingerprint: "", lastError: null };
+    if (!els.nativeSyncBadge) return;
+    const st = String(currentNativeSyncState.status || "OFF").toUpperCase();
+    if (st === "SYNCED") {
+      els.nativeSyncBadge.textContent = "PC Sync: Linked";
+      els.nativeSyncBadge.className = "pill pill-listening";
+      const fp = currentNativeSyncState.fingerprint ? ` (${currentNativeSyncState.fingerprint})` : "";
+      els.nativeSyncBadge.title = `PC native key sync active${fp}`;
+    } else if (st === "NOT_REGISTERED") {
+      els.nativeSyncBadge.textContent = "PC Sync: Setup";
+      els.nativeSyncBadge.className = "pill pill-reconnecting";
+      els.nativeSyncBadge.title = "Native messaging host not registered on this PC — run installer script to auto-sync credentials.";
+    } else {
+      els.nativeSyncBadge.textContent = "PC Sync: Off";
+      els.nativeSyncBadge.className = "pill";
+      els.nativeSyncBadge.title = currentNativeSyncState.lastError
+        ? `PC sync unavailable: ${currentNativeSyncState.lastError}`
+        : "PC native key sync inactive";
+    }
+  }
+
   function renderPatternInsights(insights, history, events, cfg) {
     const safeHistory = Array.isArray(history) ? history : [];
     const safeEvents = Array.isArray(events) ? events : [];
@@ -876,6 +900,7 @@
       "watcherState",
       "watcherLogs",
       "remoteState",
+      "nativeSyncState",
       "patternInsights",
       "patternHistory",
       "patternEvents"
@@ -888,6 +913,7 @@
     }
     renderState(stored.watcherState || { status: "IDLE", statusText: "Ready — configure target and start watcher" });
     renderRemoteState(stored.remoteState, currentConfig);
+    renderNativeSyncState(stored.nativeSyncState);
     renderPatternInsights(stored.patternInsights, stored.patternHistory, stored.patternEvents, currentConfig);
     renderLogs(stored.watcherLogs || []);
 
@@ -1187,6 +1213,7 @@
       }
       if (changes.watcherState) renderState(changes.watcherState.newValue);
       if (changes.remoteState) renderRemoteState(changes.remoteState.newValue, currentConfig);
+      if (changes.nativeSyncState) renderNativeSyncState(changes.nativeSyncState.newValue);
       if (changes.watcherLogs) renderLogs(changes.watcherLogs.newValue);
       if (changes.patternInsights || changes.patternHistory || changes.patternEvents) {
         const latestPattern = await browser.storage.local.get(["patternInsights", "patternHistory", "patternEvents"]);

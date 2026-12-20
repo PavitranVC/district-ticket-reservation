@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,10 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from src.crypto_auth import is_master_key_format, is_strict_https_url, normalize_auth_key
+from src.local_vault import apply_vault_to_notifications, load_vault_credentials
+
+
+logger = logging.getLogger("ticket_bot.config")
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -474,6 +479,15 @@ def load_config(
         notifications.strict_v2_only = raw_notifications["reject_legacy_v1"]
 
     resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
+
+    # Best-effort encrypted local vault load (precedence: CLI > Env > Vault > config.*.json)
+    try:
+        vault_creds = load_vault_credentials()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping unreadable local vault (%s).", type(exc).__name__)
+        vault_creds = None
+    if vault_creds:
+        apply_vault_to_notifications(notifications, vault_creds, clear_missing_token=False)
 
     # Optional environment overrides for secrets / topic
     env_topic = _first_nonempty_env("DISTRICT_NTFY_TOPIC", "NTFY_TOPIC")

@@ -32,7 +32,8 @@ from urllib.parse import urljoin
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
 from src.config import BotConfig, NotificationConfig, TargetConfig, is_district_https_url, sanitize_ntfy_topic
-from src.crypto_auth import canonical_json
+from src.crypto_auth import canonical_json, key_fingerprint
+from src.local_vault import apply_vault_to_notifications, get_vault_mtime_ns, load_vault_if_changed
 from src.district_bot import (
     BACKOFF_MAX_SECONDS,
     _EXTRACT_DATES_JS,
@@ -3309,10 +3310,29 @@ async def run_palazzo_seat_sweep(
                         status="ERROR",
                     )
 
+                vault_mtime_ns = get_vault_mtime_ns()
                 attempt = 0
                 while True:
                     attempt += 1
                     started_ms = _now_ms()
+                    try:
+                        vault_creds, new_vault_mtime_ns = load_vault_if_changed(vault_mtime_ns)
+                        if new_vault_mtime_ns != vault_mtime_ns:
+                            vault_mtime_ns = new_vault_mtime_ns
+                        if vault_creds is not None:
+                            apply_vault_to_notifications(
+                                cfg.notifications,
+                                vault_creds,
+                                clear_missing_token=True,
+                            )
+                            fp = key_fingerprint(cfg.notifications.effective_auth_key)
+                            logger.info(
+                                "[VAULT] Hot-reloaded encrypted credentials (topic=%s, key=%s).",
+                                cfg.notifications.ntfy_topic,
+                                fp["masked"],
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("[VAULT] Hot-reload skipped (%s); keeping active config.", type(exc).__name__)
                     # Prune in-memory rolling 1h fetch timestamps.
                     while fetch_times and started_ms - fetch_times[0] >= 3600_000:
                         fetch_times.popleft()

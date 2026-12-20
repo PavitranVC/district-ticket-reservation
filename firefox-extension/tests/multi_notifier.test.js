@@ -658,6 +658,7 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
   it("wires manifest permissions, background scripts, collapsible <details>, and masked password inputs", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../manifest.json"), "utf8"));
     for (const perm of [
+      "nativeMessaging",
       "https://api.telegram.org/*",
       "https://discord.com/*",
       "https://discordapp.com/*",
@@ -730,6 +731,11 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(html, /phone:apikey/);
     assert.match(js, /isStrictHttpsUrl/);
     assert.match(js, /isLoopbackBridgeUrl/);
+    assert.match(html, /id="nativeSyncBadge"/);
+    assert.match(js, /nativeSyncState/);
+    assert.match(js, /PC Sync: Linked/);
+    assert.match(js, /PC Sync: Setup/);
+    assert.match(js, /PC Sync: Off/);
   });
 
   it("rejects URL userinfo, backslashes, and Discord webhook path traversal", () => {
@@ -926,6 +932,7 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     function createPopupHarness({ withPermissions = true, grantPermission = true, initialConfig = {} } = {}) {
       const elements = new Map();
       const storageData = { watcherConfig: theatres.normalizeConfig(initialConfig) };
+      const storageListeners = [];
       const permRequests = [];
       const runtimeMessages = [];
       let lastRenderedQrJson = "";
@@ -1003,7 +1010,11 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
               Object.assign(storageData, patch);
             }
           },
-          onChanged: { addListener() {} }
+          onChanged: {
+            addListener(fn) {
+              storageListeners.push(fn);
+            }
+          }
         },
         runtime: {
           async sendMessage(msg) {
@@ -1068,6 +1079,9 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
         permRequests,
         runtimeMessages,
         storageData,
+        emitStorageChanged(changes, area = "local") {
+          for (const fn of storageListeners) fn(changes, area);
+        },
         getLastQrJson: () => lastRenderedQrJson,
         cleanup() {
           for (const id of activeTimerIds) clearTimeout(id);
@@ -1150,5 +1164,32 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     await noPermH.elements.get("startBtn").dispatch("click");
     assert.ok(noPermH.runtimeMessages.some((m) => m && m.type === "START_WATCHER"));
     noPermH.cleanup();
+
+    // 6. #nativeSyncBadge updates from storage.local & storage.onChanged for SYNCED / NOT_REGISTERED / ERROR / OFF
+    const syncH = createPopupHarness({ withPermissions: false, initialConfig: baseCfg });
+    await new Promise((r) => setTimeout(r, 15));
+    const badge = syncH.elements.get("nativeSyncBadge");
+    assert.equal(badge.textContent, "PC Sync: Off");
+    assert.equal(badge.className, "pill");
+
+    syncH.emitStorageChanged({
+      nativeSyncState: { newValue: { status: "SYNCED", fingerprint: "••••1212", lastSyncedAt: 1797300000000, lastError: null } }
+    });
+    assert.equal(badge.textContent, "PC Sync: Linked");
+    assert.equal(badge.className, "pill pill-listening");
+
+    syncH.emitStorageChanged({
+      nativeSyncState: { newValue: { status: "NOT_REGISTERED", fingerprint: "", lastSyncedAt: null, lastError: "No such native application" } }
+    });
+    assert.equal(badge.textContent, "PC Sync: Setup");
+    assert.equal(badge.className, "pill pill-reconnecting");
+
+    syncH.emitStorageChanged({
+      nativeSyncState: { newValue: { status: "ERROR", fingerprint: "", lastSyncedAt: null, lastError: "Redacted err" } }
+    });
+    assert.equal(badge.textContent, "PC Sync: Off");
+    assert.equal(badge.className, "pill");
+    assert.match(badge.title, /Redacted err/);
+    syncH.cleanup();
   });
 });
