@@ -999,12 +999,14 @@ class TestPhoneTimelineRelayAndAtomicReport:
                     return [{"theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "time_text": "07:45 PM", "format_text": "IMAX 2D", "href": ""}]
                 return []
 
-        # P1-7(c): warn on Palazzo button lacking href
+        # v2.8.2: button-only Palazzo showtime is retained with seat_url="" for click fallback
         cfg = load_config("config.prod.json", headless_override=True)
-        with caplog.at_level("WARNING", logger="ticket_bot.seat_timeline"):
-            _, links = asyncio.run(seat_timeline._collect_palazzo_show_links(EmptySweepPage(), cfg, "https://www.district.in/movies/dune-MV1"))
-        assert links == []
-        assert "lacking href" in caplog.text
+        _, links = asyncio.run(seat_timeline._collect_palazzo_show_links(EmptySweepPage(), cfg, "https://www.district.in/movies/dune-MV1"))
+        assert len(links) == 1
+        assert links[0]["seat_url"] == ""
+        assert links[0]["date_label"] == "20 Sun"
+        assert links[0]["date_href"] == "?fromdate=2026-12-20"
+        assert links[0]["dom_index"] == ""
 
         # Skip regen on wake_scanned==0 when file already exists
         class FakeCtx:
@@ -1296,3 +1298,341 @@ class TestPhoneTimelineRelayAndAtomicReport:
         assert res3.success is True
         assert relay_calls["n"] == 1
         assert regen_calls["n"] == 1
+
+
+class TestButtonOnlyClickFallback:
+    def test_collect_palazzo_show_links_keeps_button_only_and_rejects_untrusted_href(self) -> None:
+        from src import seat_timeline
+
+        class MixedPage:
+            url = "https://www.district.in/movies/dune-MV1"
+
+            async def goto(self, url: str, **_kw):
+                self.url = url
+                return type("Resp", (), {"status": 200})()
+
+            async def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                pass
+
+            async def evaluate(self, script: str):
+                if "edgesuite" in script:
+                    return None
+                if "rate_limit" in script:
+                    return {"rate_limit": False, "empty_hydration": False}
+                if "document.querySelector('h1')" in script:
+                    return "Dune 3"
+                if "data-bot-date-idx" in script:
+                    return [{"text": "20 Sun", "href": "?fromdate=2026-12-20", "is_active": True, "dom_idx": 0}]
+                if "data-bot-show-idx" in script:
+                    return [
+                        {
+                            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+                            "time_text": "07:45 PM",
+                            "format_text": "IMAX 2D",
+                            "href": "",
+                            "dom_index": 3,
+                            "is_available": True,
+                        },
+                        {
+                            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+                            "time_text": "08:30 PM",
+                            "format_text": "IMAX 2D",
+                            "href": "http://www.district.in/seat-layout/insecure",
+                            "dom_index": 4,
+                            "is_available": True,
+                        },
+                        {
+                            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+                            "time_text": "09:15 PM",
+                            "format_text": "IMAX 2D",
+                            "href": "https://evil.example/seat-layout/spoof",
+                            "dom_index": 5,
+                            "is_available": True,
+                        },
+                        {
+                            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+                            "time_text": "11:00 PM",
+                            "format_text": "IMAX 2D",
+                            "href": "/seat-layout/palazzo-ok-1",
+                            "dom_index": 6,
+                            "is_available": True,
+                        },
+                    ]
+                return []
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        title, links = asyncio.run(
+            seat_timeline._collect_palazzo_show_links(MixedPage(), cfg, "https://www.district.in/movies/dune-MV1")
+        )
+        assert title == "Dune 3"
+        assert [item["show_time"] for item in links] == ["07:45 PM", "11:00 PM"]
+        btn_only, with_href = links
+        assert btn_only["seat_url"] == ""
+        assert btn_only["date_label"] == "20 Sun"
+        assert btn_only["date_href"] == "?fromdate=2026-12-20"
+        assert btn_only["dom_index"] == "3"
+        assert with_href["seat_url"] == "https://www.district.in/seat-layout/palazzo-ok-1"
+        assert with_href["dom_index"] == "6"
+
+    def test_read_seat_map_by_click_readonly_clicks_showtime_handles_modal_and_returns_url(self) -> None:
+        from src import seat_timeline
+
+        expected_seats = [
+            _make_seat("H1", "H", 1, is_available=True),
+            _make_seat("F1", "F", 1, is_available=False),
+        ]
+
+        class FakeLocator:
+            def __init__(self, page: "ClickFlowPage", selector: str) -> None:
+                self._page = page
+                self._selector = selector
+                self.first = self
+
+            async def count(self) -> int:
+                if 'text-is("1")' in self._selector or "Select Seats" in self._selector:
+                    return 1 if self._page.modal_open else 0
+                return 1
+
+            async def click(self) -> None:
+                self._page.clicks.append(self._selector)
+                if self._selector == '[data-bot-date-idx="0"]':
+                    self._page.active_date_idx = 0
+                elif self._selector == '[data-bot-show-idx="2"]':
+                    self._page.modal_open = True
+                    self._page.url = "https://www.district.in/seat-layout/palazzo-btn-745"
+                elif 'text-is("1")' in self._selector:
+                    self._page.picked_seat_count = 1
+                elif "Select Seats" in self._selector:
+                    self._page.modal_open = False
+                    self._page.seats_ready = True
+
+        class ClickFlowPage:
+            def __init__(self, *, format_override: str = "IMAX 2D") -> None:
+                self.url = "https://www.district.in/movies/dune-MV1"
+                self.active_date_idx = 1
+                self.modal_open = False
+                self.picked_seat_count: int | None = None
+                self.seats_ready = False
+                self.clicks: list[str] = []
+                self.gotos: list[str] = []
+                self._format_override = format_override
+
+            async def goto(self, url: str, **_kw):
+                self.gotos.append(url)
+                self.url = url
+                return type("Resp", (), {"status": 200})()
+
+            async def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                if "available-seat" in _sel and not self.seats_ready:
+                    raise TimeoutError("seat grid not ready")
+
+            async def wait_for_function(self, _expr: str, timeout: int = 12000) -> None:
+                assert self.modal_open or self.seats_ready
+
+            def locator(self, selector: str) -> FakeLocator:
+                return FakeLocator(self, selector)
+
+            async def evaluate(self, script: str):
+                if "edgesuite" in script:
+                    return None
+                if "rate_limit" in script:
+                    return {"rate_limit": False, "empty_hydration": False}
+                if "data-bot-date-idx" in script:
+                    return [
+                        {"text": "20 Sun", "href": "?fromdate=2026-12-20", "is_active": self.active_date_idx == 0, "dom_idx": 0},
+                        {"text": "21 Mon", "href": "?fromdate=2026-12-21", "is_active": self.active_date_idx == 1, "dom_idx": 1},
+                    ]
+                if "data-bot-show-idx" in script:
+                    if self.active_date_idx != 0:
+                        return []
+                    return [
+                        {"theatre_name": "INOX Phoenix Market City", "time_text": "07:45 PM", "format_text": "IMAX 2D", "href": "", "dom_index": 0, "is_available": True},
+                        {"theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "time_text": "04:00 PM", "format_text": "IMAX 2D", "href": "", "dom_index": 1, "is_available": True},
+                        {"theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "time_text": "07:45 PM", "format_text": self._format_override, "href": "", "dom_index": 2, "is_available": True},
+                    ]
+                if "how many seats" in script:
+                    return self.modal_open
+                if "seats" in script:
+                    return {"seats": expected_seats, "screen": {"position": "bottom"}}
+                return None
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        show = {
+            "show_key": build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D"),
+            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+            "movie_name": "Dune 3",
+            "format_label": "IMAX 2D",
+            "show_date": "2026-12-20",
+            "show_time": "07:45 PM",
+            "seat_url": "",
+            "date_label": "20 Sun",
+            "date_href": "?fromdate=2026-12-20",
+            "dom_index": "99",  # intentionally stale to prove re-match via fresh _EXTRACT_SESSIONS_JS
+        }
+        page = ClickFlowPage()
+        raw_seats, screen_pos, resolved_url = asyncio.run(
+            seat_timeline._read_seat_map_by_click_readonly(
+                page, cfg, "https://www.district.in/movies/dune-MV1", show
+            )
+        )
+        assert raw_seats == expected_seats
+        assert screen_pos == "bottom"
+        assert resolved_url == "https://www.district.in/seat-layout/palazzo-btn-745"
+        assert page.picked_seat_count == 1
+        assert page.gotos == ["https://www.district.in/movies/dune-MV1"]
+        assert page.clicks[0] == '[data-bot-date-idx="0"]'
+        assert page.clicks[1] == '[data-bot-show-idx="2"]'
+        assert any('text-is("1")' in sel for sel in page.clicks)
+        assert any("Select Seats" in sel for sel in page.clicks)
+        assert not any("available-seat" in sel or "H1" in sel or "pay" in sel.lower() for sel in page.clicks)
+
+        # Fallback match on (is_palazzo_theatre, time_text) when format label differs.
+        page_fallback = ClickFlowPage(format_override="IMAX")
+        _, _, resolved_fallback = asyncio.run(
+            seat_timeline._read_seat_map_by_click_readonly(
+                page_fallback, cfg, "https://www.district.in/movies/dune-MV1", show
+            )
+        )
+        assert resolved_fallback == "https://www.district.in/seat-layout/palazzo-btn-745"
+        assert '[data-bot-show-idx="2"]' in page_fallback.clicks
+
+        # Rejects insecure movie_url.
+        with pytest.raises(ValueError):
+            asyncio.run(
+                seat_timeline._read_seat_map_by_click_readonly(
+                    page_fallback, cfg, "http://www.district.in/movies/dune-MV1", show
+                )
+            )
+
+    def test_sweep_ingests_button_only_show_caches_seat_url_and_reuses_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src.pattern_tracker import _CaptchaBlockError
+
+        db = tmp_path / "btn_sweep.db"
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        raw_seats = [
+            _make_seat("H1", "H", 1, state=STATE_OPEN),
+            _make_seat("F1", "F", 1, state=STATE_BOOKED),
+        ]
+        button_show = {
+            "show_key": sk,
+            "theatre_name": "PVR Palazzo, Nexus Vijaya Mall",
+            "movie_name": "Dune 3",
+            "format_label": "IMAX 2D",
+            "show_date": "2026-12-20",
+            "show_time": "07:45 PM",
+            "seat_url": "",
+            "date_label": "20 Sun",
+            "date_href": "?fromdate=2026-12-20",
+            "dom_index": "2",
+            "is_available": "1",
+        }
+        cached_url = "https://www.district.in/seat-layout/palazzo-cached-1"
+        refreshed_url = "https://www.district.in/seat-layout/palazzo-refreshed-2"
+
+        class FakePage:
+            url = "https://www.district.in/movies/dune-MV1"
+
+        class FakeCtx:
+            def __init__(self) -> None:
+                self.pages = [FakePage()]
+
+            async def close(self) -> None:
+                pass
+
+        class FakePW:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_a):
+                pass
+
+        async def fake_launch(*_a, **_kw):
+            return FakeCtx()
+
+        async def fake_primary(ctx, _cfg):
+            return ctx.pages[0]
+
+        async def fake_discover(*_a, **_kw):
+            return "https://www.district.in/movies/dune-MV1"
+
+        async def fake_collect(*_a, **_kw):
+            return "Dune 3", [dict(button_show)]
+
+        calls = {"direct": [], "click": 0}
+        behavior = {"direct_err": None, "click_err": None, "click_url": cached_url}
+
+        async def fake_direct(page, seat_url: str):
+            calls["direct"].append(seat_url)
+            if behavior["direct_err"] is not None:
+                raise behavior["direct_err"]
+            page.url = seat_url
+            return raw_seats, "bottom"
+
+        async def fake_click(_page, _cfg, _movie_url: str, _show):
+            calls["click"] += 1
+            if behavior["click_err"] is not None:
+                raise behavior["click_err"]
+            return raw_seats, "bottom", behavior["click_url"]
+
+        ntfy_sent = []
+
+        async def fake_ntfy(payload) -> bool:
+            ntfy_sent.append(payload)
+            return True
+
+        monkeypatch.setattr("src.seat_timeline.async_playwright", lambda: FakePW())
+        monkeypatch.setattr("src.seat_timeline._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.seat_timeline._get_primary_page", fake_primary)
+        monkeypatch.setattr("src.seat_timeline._discover_movie_url", fake_discover)
+        monkeypatch.setattr("src.seat_timeline._collect_palazzo_show_links", fake_collect)
+        monkeypatch.setattr("src.seat_timeline.filter_and_prioritize_palazzo_shows", lambda shows, *_a, **_kw: list(shows))
+        monkeypatch.setattr("src.seat_timeline._read_seat_map_readonly", fake_direct)
+        monkeypatch.setattr("src.seat_timeline._read_seat_map_by_click_readonly", fake_click)
+        monkeypatch.setattr("src.seat_timeline.send_ntfy", fake_ntfy)
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+
+        # Sweep 1: button-only slot uses click fallback and persists resolved /seat-layout/ URL.
+        res1 = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=True))
+        assert res1.success is True
+        assert res1.shows_scanned == 1
+        assert calls["direct"] == []
+        assert calls["click"] == 1
+        with SeatTimelineStore(db) as store:
+            assert store.get_show_meta(sk)["seat_url"] == cached_url
+
+        # Sweep 2: still href-less in DOM, reuses cached show_meta.seat_url via _read_seat_map_readonly.
+        res2 = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=True))
+        assert res2.success is True
+        assert res2.shows_scanned == 1
+        assert calls["direct"] == [cached_url]
+        assert calls["click"] == 1
+
+        # Sweep 3: stale cached URL fails without CAPTCHA -> falls back to click and refreshes seat_url.
+        behavior["direct_err"] = RuntimeError("Timed out waiting for seat layout DOM")
+        behavior["click_url"] = refreshed_url
+        res3 = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=True))
+        assert res3.success is True
+        assert res3.shows_scanned == 1
+        assert calls["direct"] == [cached_url, cached_url]
+        assert calls["click"] == 2
+        with SeatTimelineStore(db) as store:
+            assert store.get_show_meta(sk)["seat_url"] == refreshed_url
+
+        # Sweep 4: CAPTCHA during click fallback immediately pauses and alerts human.
+        behavior["click_err"] = _CaptchaBlockError("Cloudflare / Turnstile verification detected", "https://www.district.in/")
+        res4 = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=True))
+        assert res4.success is False
+        assert res4.status == "CAPTCHA_PAUSE"
+        assert len(ntfy_sent) == 1
+        assert "CAPTCHA" in ntfy_sent[0].headers["Title"]

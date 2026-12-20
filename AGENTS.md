@@ -1,6 +1,6 @@
 # AGENTS.md — Machine-First Project Index
 
-Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.8.1` (working tree)
+Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.8.2` (working tree)
 Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E2E crypto, no CAPTCHA bypass.**
 
 ## 1. Component Map (Read Only Target Module)
@@ -21,7 +21,7 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 
 ## 3. Verification Commands (Run After Any Edit)
 ```powershell
-# Python Beta Bot & Pattern Tracker (expected: 125 passed)
+# Python Beta Bot & Pattern Tracker (expected: 128 passed)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Firefox Extension (expected: 90 passed, 0 lint errors)

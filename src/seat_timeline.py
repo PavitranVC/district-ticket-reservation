@@ -2792,12 +2792,58 @@ def generate_timeline_html(
     return output
 
 
+_DATE_PILL_SELECTOR = (
+    'a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], '
+    '[class*="movieDateText" i], [data-date]'
+)
+_SEAT_LAYOUT_SELECTOR = (
+    'span.available[role="button"], span[id="available-seat"], '
+    '[aria-label*="seat" i], [class*="seatDiv" i] > span'
+)
+_SESSION_LIST_SELECTOR = (
+    'li[class*="movieSessions" i], [data-time-selection], [class*="cinemaSession" i]'
+)
+
+
+def _extract_resolved_seat_url(page_url: str | None) -> str:
+    candidate = _clean_space(page_url)
+    if candidate and is_district_https_url(candidate) and "/seat-layout/" in candidate.lower():
+        return candidate
+    return ""
+
+
+def _match_palazzo_session(
+    raw_sessions: Sequence[Mapping[str, Any]],
+    show: Mapping[str, Any],
+    target: TargetConfig,
+) -> Mapping[str, Any] | None:
+    """Locate the matching Palazzo session by (theatre, time, format), falling back to (theatre, time)."""
+    target_time = _format_time_24(str(show.get("show_time") or ""))
+    target_fmt = (_dedupe_format_label(str(show.get("format_label") or "")) or "IMAX 2D").upper()
+    exact_match: Mapping[str, Any] | None = None
+    time_match: Mapping[str, Any] | None = None
+    for sess in raw_sessions:
+        theatre_name = _clean_space(sess.get("theatre_name"))
+        if not is_palazzo_theatre(theatre_name, target):
+            continue
+        sess_time = _format_time_24(str(sess.get("time_text") or ""))
+        if sess_time != target_time:
+            continue
+        sess_fmt = (_dedupe_format_label(str(sess.get("format_text") or "")) or "IMAX 2D").upper()
+        if sess_fmt == target_fmt:
+            if exact_match is None:
+                exact_match = sess
+        elif time_match is None:
+            time_match = sess
+    return exact_match or time_match
+
+
 async def _collect_palazzo_show_links(
     page: Page,
     cfg: BotConfig,
     movie_url: str,
 ) -> tuple[str, list[dict[str, str]]]:
-    """Read-only discovery of all Palazzo showtime links across visible dates."""
+    """Read-only discovery of all Palazzo showtime slots (href and button-only) across visible dates."""
     if not is_district_https_url(movie_url):
         raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
 
@@ -2806,10 +2852,7 @@ async def _collect_palazzo_show_links(
     await _check_page_block_or_transient(page, resp.status if resp else None)
 
     try:
-        await page.wait_for_selector(
-            'a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [data-date]',
-            timeout=8000,
-        )
+        await page.wait_for_selector(_DATE_PILL_SELECTOR, timeout=8000)
     except PlaywrightTimeoutError:
         await _check_page_block_or_transient(page)
         return "", []
@@ -2826,11 +2869,13 @@ async def _collect_palazzo_show_links(
     for pill in date_pills:
         await _activate_date_pill(page, cfg, pill)
         raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
+        date_label = _clean_space(pill.get("text"))
+        date_href = _clean_space(pill.get("href"))
         iso_date = extract_iso_date_from_text_or_href(
-            str(pill.get("text") or ""),
-            str(pill.get("href") or ""),
+            date_label,
+            date_href,
             reference_date=ref_date,
-        ) or _clean_space(pill.get("text") or ref_date.isoformat())
+        ) or (date_label or ref_date.isoformat())
 
         for sess in raw_sessions:
             theatre_name = _clean_space(sess.get("theatre_name"))
@@ -2840,22 +2885,33 @@ async def _collect_palazzo_show_links(
             time_text = _clean_space(sess.get("time_text"))
             fmt_label = _dedupe_format_label(str(sess.get("format_text") or "")) or "IMAX 2D"
             href = _clean_space(sess.get("href"))
-            if not href:
-                logger.warning(
-                    "[SEAT] Skipping Palazzo showtime %r (%s %s) lacking href (button-only slot).",
+            seat_url = ""
+            if href:
+                anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{base}/"
+                candidate_url = urljoin(anchor_base, href)
+                if not is_district_https_url(candidate_url):
+                    logger.warning(
+                        "[SEAT] Skipping Palazzo showtime %r (%s %s) with untrusted/insecure href %r.",
+                        theatre_name,
+                        iso_date,
+                        time_text,
+                        href,
+                    )
+                    continue
+                seat_url = candidate_url
+            else:
+                logger.debug(
+                    "[SEAT] Keeping button-only Palazzo showtime %r (%s %s) for read-only click fallback.",
                     theatre_name,
                     iso_date,
                     time_text,
                 )
-                continue
-            anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{base}/"
-            seat_url = urljoin(anchor_base, href)
-            if not is_district_https_url(seat_url):
-                continue
             show_key = build_show_key(movie_title or cfg.target.movie_names[0], theatre_name, iso_date, time_text, fmt_label)
             if show_key in seen_keys:
                 continue
             seen_keys.add(show_key)
+            raw_dom_index = sess.get("dom_index")
+            dom_index = "" if raw_dom_index is None else _clean_space(raw_dom_index)
             discovered.append(
                 {
                     "show_key": show_key,
@@ -2865,6 +2921,9 @@ async def _collect_palazzo_show_links(
                     "show_date": iso_date,
                     "show_time": time_text,
                     "seat_url": seat_url,
+                    "date_label": date_label,
+                    "date_href": date_href,
+                    "dom_index": dom_index,
                     "is_available": "1" if sess.get("is_available", True) else "0",
                 }
             )
@@ -2882,19 +2941,137 @@ async def _read_seat_map_readonly(page: Page, seat_url: str) -> tuple[list[dict[
 
     await _handle_optional_seat_count_prompt(page, 1)
     try:
-        await page.wait_for_selector(
-            'span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span',
-            timeout=12000,
-        )
+        await page.wait_for_selector(_SEAT_LAYOUT_SELECTOR, timeout=12000)
     except PlaywrightTimeoutError:
         await _check_page_block_or_transient(page)
         raise RuntimeError(f"Timed out waiting for seat layout DOM at {seat_url}")
 
     snapshot: dict[str, Any] = await page.evaluate(SINGLE_PASS_SEAT_EXTRACT_JS)
-    raw_seats = list(snapshot.get("seats") or [])
-    screen = snapshot.get("screen") or {}
+    raw_seats = list((snapshot or {}).get("seats") or [])
+    screen = (snapshot or {}).get("screen") or {}
     screen_pos = str(screen.get("position") or "top")
     return raw_seats, screen_pos
+
+
+async def _read_seat_map_by_click_readonly(
+    page: Page,
+    cfg: BotConfig,
+    movie_url: str,
+    show: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], str, str]:
+    """Read-only click-to-seat-map fallback for button-only or stale-URL Palazzo showtimes.
+
+    Hard invariant: ONLY clicks the show's date pill, matched Palazzo showtime button
+    (``[data-bot-show-idx]``), and optional seat-count modal (with ``1``).
+    NEVER clicks any seat, Proceed, checkout, or payment button.
+    """
+    if not is_district_https_url(movie_url):
+        raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
+
+    resp = await page.goto(movie_url, wait_until="domcontentloaded")
+    await page.wait_for_timeout(1200)
+    await _check_page_block_or_transient(page, resp.status if resp else None)
+
+    try:
+        await page.wait_for_selector(_DATE_PILL_SELECTOR, timeout=8000)
+    except PlaywrightTimeoutError:
+        await _check_page_block_or_transient(page)
+        return [], "top", ""
+
+    date_label = _clean_space(show.get("date_label"))
+    date_href = _clean_space(show.get("date_href"))
+    show_date = _clean_space(show.get("show_date"))
+    target_pill: dict[str, Any] = {"text": date_label, "href": date_href}
+    if show_date or date_href or date_label:
+        ref_date = datetime.now(IST).date()
+        date_pills: list[dict[str, Any]] = await page.evaluate(_EXTRACT_DATES_JS)
+        matched_pill = (
+            next((p for p in date_pills if date_href and _clean_space(p.get("href")) == date_href), None)
+            or next((p for p in date_pills if date_label and _clean_space(p.get("text")) == date_label), None)
+            or next(
+                (
+                    p
+                    for p in date_pills
+                    if show_date
+                    and extract_iso_date_from_text_or_href(
+                        str(p.get("text") or ""),
+                        str(p.get("href") or ""),
+                        reference_date=ref_date,
+                    ) == show_date
+                ),
+                None,
+            )
+        )
+        if matched_pill is not None:
+            target_pill = dict(matched_pill)
+
+    if target_pill.get("text") or target_pill.get("href"):
+        await _activate_date_pill(page, cfg, target_pill)
+
+    raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
+    if not raw_sessions:
+        try:
+            await page.wait_for_selector(_SESSION_LIST_SELECTOR, timeout=3500)
+            raw_sessions = await page.evaluate(_EXTRACT_SESSIONS_JS)
+        except PlaywrightTimeoutError:
+            await _check_page_block_or_transient(page)
+
+    matched = _match_palazzo_session(raw_sessions, show, cfg.target)
+    if matched is None:
+        logger.warning(
+            "[SEAT] Could not relocate Palazzo showtime %s (%s %s) for click fallback.",
+            show.get("show_key"),
+            show_date,
+            show.get("show_time"),
+        )
+        return [], "top", ""
+
+    raw_idx = matched.get("dom_index")
+    dom_idx_str = "" if raw_idx is None else str(raw_idx).strip()
+    if isinstance(raw_idx, bool) or not re.fullmatch(r"\d+", dom_idx_str):
+        logger.warning(
+            "[SEAT] Matched Palazzo showtime %s lacks valid dom_index (%r).",
+            show.get("show_key"),
+            raw_idx,
+        )
+        return [], "top", ""
+
+    await page.locator(f'[data-bot-show-idx="{dom_idx_str}"]').first.click()
+    await page.wait_for_timeout(900)
+    await _check_page_block_or_transient(page)
+
+    if hasattr(page, "wait_for_function"):
+        try:
+            await page.wait_for_function(
+                """() => Boolean(
+                    document.querySelector('span.available[role="button"], span[id="available-seat"], [aria-label*="seat" i], [class*="seatDiv" i] > span') ||
+                    /how many seats|number of seats|select\\s+(?:no\\.?\\s*of\\s*)?seats/i.test(document.body?.innerText || '')
+                )""",
+                timeout=12000,
+            )
+        except PlaywrightTimeoutError:
+            await _check_page_block_or_transient(page)
+            raise RuntimeError(
+                f"Timed out waiting for seat layout or seat-count modal after clicking {show.get('show_key')}"
+            )
+
+    await _handle_optional_seat_count_prompt(page, 1)
+    try:
+        await page.wait_for_selector(_SEAT_LAYOUT_SELECTOR, timeout=12000)
+    except PlaywrightTimeoutError:
+        await _check_page_block_or_transient(page)
+        raise RuntimeError(
+            f"Timed out waiting for seat layout DOM after clicking {show.get('show_key')}"
+        )
+
+    snapshot: dict[str, Any] = await page.evaluate(SINGLE_PASS_SEAT_EXTRACT_JS)
+    raw_seats = list((snapshot or {}).get("seats") or [])
+    screen = (snapshot or {}).get("screen") or {}
+    screen_pos = str(screen.get("position") or "top")
+    if not raw_seats:
+        await _check_page_block_or_transient(page)
+    resolved_url = _extract_resolved_seat_url(getattr(page, "url", ""))
+    return raw_seats, screen_pos, resolved_url
 
 
 def filter_and_prioritize_palazzo_shows(
@@ -3029,11 +3206,74 @@ async def run_palazzo_seat_sweep(
                         for idx, show in enumerate(wake_targets):
                             if idx > 0:
                                 await asyncio.sleep(compute_triangular_jitter_seconds(6.0, 14.0, poll_count=attempt + idx))
-                            raw_seats, screen_pos = await _read_seat_map_readonly(page, show["seat_url"])
+                            raw_candidate = _clean_space(show.get("seat_url"))
+                            if not raw_candidate or not is_district_https_url(raw_candidate):
+                                meta = store.get_show_meta(show["show_key"])
+                                cached_url = _clean_space(meta.get("seat_url")) if meta else ""
+                                raw_candidate = cached_url if cached_url and is_district_https_url(cached_url) else ""
+                            candidate_url = raw_candidate
+
+                            raw_seats: list[dict[str, Any]] = []
+                            screen_pos = "top"
+                            resolved_seat_url = ""
                             now_ms = _now_ms()
-                            fetch_times.append(now_ms)
-                            wake_fetches += 1
-                            total_fetches += 1
+                            tried_direct = False
+
+                            if candidate_url:
+                                tried_direct = True
+                                try:
+                                    raw_seats, screen_pos = await _read_seat_map_readonly(page, candidate_url)
+                                    now_ms = _now_ms()
+                                    fetch_times.append(now_ms)
+                                    wake_fetches += 1
+                                    total_fetches += 1
+                                    if raw_seats:
+                                        resolved_seat_url = _extract_resolved_seat_url(getattr(page, "url", "")) or candidate_url
+                                except (_CaptchaBlockError, asyncio.CancelledError, KeyboardInterrupt):
+                                    raise
+                                except Exception as exc:  # noqa: BLE001
+                                    now_ms = _now_ms()
+                                    fetch_times.append(now_ms)
+                                    wake_fetches += 1
+                                    total_fetches += 1
+                                    logger.warning(
+                                        "[SEAT] Direct seat URL read failed for %s (%s); trying click fallback.",
+                                        show["show_key"],
+                                        exc,
+                                    )
+                                    raw_seats = []
+
+                            if not raw_seats:
+                                if tried_direct and wake_fetches >= remaining:
+                                    logger.warning(
+                                        "[SEAT] Hourly fetch budget reached before click fallback for %s; skipping.",
+                                        show["show_key"],
+                                    )
+                                    continue
+                                try:
+                                    raw_seats, screen_pos, click_resolved_url = await _read_seat_map_by_click_readonly(
+                                        page, cfg, movie_url, show
+                                    )
+                                    now_ms = _now_ms()
+                                    fetch_times.append(now_ms)
+                                    wake_fetches += 1
+                                    total_fetches += 1
+                                    if click_resolved_url:
+                                        resolved_seat_url = click_resolved_url
+                                except (_CaptchaBlockError, asyncio.CancelledError, KeyboardInterrupt):
+                                    raise
+                                except Exception as exc:  # noqa: BLE001
+                                    now_ms = _now_ms()
+                                    fetch_times.append(now_ms)
+                                    wake_fetches += 1
+                                    total_fetches += 1
+                                    logger.warning(
+                                        "[SEAT] Read-only click fallback failed for %s (%s); skipping snapshot.",
+                                        show["show_key"],
+                                        exc,
+                                    )
+                                    continue
+
                             if not raw_seats:
                                 logger.warning("[SEAT] Empty seat DOM for %s; skipping snapshot.", show["show_key"])
                                 continue
@@ -3046,7 +3286,7 @@ async def run_palazzo_seat_sweep(
                                 show_time=show["show_time"],
                                 raw_seats=raw_seats,
                                 captured_at_ms=now_ms,
-                                seat_url=show["seat_url"],
+                                seat_url=resolved_seat_url or None,
                                 excluded_tiers=cfg.seat_selection.excluded_tiers,
                                 screen_position=screen_pos,
                             )
@@ -3073,7 +3313,7 @@ async def run_palazzo_seat_sweep(
                                     show_date=show["show_date"],
                                     show_time=show["show_time"],
                                     format_label=show["format_label"],
-                                    seat_url=show["seat_url"],
+                                    seat_url=resolved_seat_url,
                                 )
                                 if sent:
                                     total_alerts += 1
