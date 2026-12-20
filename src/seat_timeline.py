@@ -1665,10 +1665,13 @@ class SeatTimelineStore:
             if status in {"EXPIRED", "PAST"}:
                 continue
             sk = show["show_key"]
-            last_ms = self.get_latest_keyframe_time(sk)
-            if last_ms is None:
+            last_kf_ms = self.get_latest_keyframe_time(sk)
+            if last_kf_ms is None:
                 next_due_in_ms = 0
                 break
+            last_seen_raw = show.get("last_seen_ms")
+            last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
+            last_ms = max(last_kf_ms, last_seen_ms)
             start_ms = _parse_show_start_ms(str(show.get("show_date") or ""), str(show.get("show_time") or ""))
             min_s, _max_s = compute_show_recheck_interval_seconds(start_ms, ref_ms, status=status)
             remaining_ms = max(0, (last_ms + int(min_s * 1000)) - ref_ms)
@@ -3217,11 +3220,14 @@ def filter_and_prioritize_palazzo_shows(
         if not is_palazzo_theatre(theatre_name, target):
             continue
         sk = str(show.get("show_key") or "")
-        last_ms = store.get_latest_keyframe_time(sk)
-        if last_ms is None:
+        last_kf_ms = store.get_latest_keyframe_time(sk)
+        if last_kf_ms is None:
             due.append((0, dict(show)))
             continue
         meta = store.get_show_meta(sk)
+        last_seen_raw = meta.get("last_seen_ms") if meta else None
+        last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
+        last_ms = max(last_kf_ms, last_seen_ms)
         raw_status = str(show.get("status") or "").strip().upper()
         if str(show.get("is_available") or "").strip() == "0":
             raw_status = "SOLD_OUT"

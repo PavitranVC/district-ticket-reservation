@@ -1785,3 +1785,38 @@ class TestResumeStatePauseGapsAndFormatting:
             ).fetchone()
             assert row is not None
             assert "Resumed after" in row["note"]
+
+    def test_deduped_unchanged_show_uses_last_seen_ms_to_prevent_starvation(self) -> None:
+        t0 = 1_797_700_000_000
+        sk_a = build_show_key("Dune 3", "PVR Palazzo", "2026-12-22", "13:05", "IMAX 2D")
+        sk_b = build_show_key("Dune 3", "PVR Palazzo", "2026-12-22", "16:30", "IMAX 2D")
+        seats = [_make_seat("H1", "H", 1, state=STATE_OPEN)]
+        show_a = {"show_key": sk_a, "theatre_name": "PVR Palazzo", "show_date": "2026-12-22", "show_time": "13:05"}
+        show_b = {"show_key": sk_b, "theatre_name": "PVR Palazzo", "show_date": "2026-12-22", "show_time": "16:30"}
+
+        with SeatTimelineStore(":memory:") as store:
+            store.record_snapshot(
+                show_key=sk_a, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-22", show_time="13:05",
+                raw_seats=seats, captured_at_ms=t0,
+            )
+            store.record_snapshot(
+                show_key=sk_b, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-22", show_time="16:30",
+                raw_seats=seats, captured_at_ms=t0 + 60_000,
+            )
+            # Re-sweep show A 2h later with UNCHANGED seats (deduplicated -> keyframe stays at t0, last_seen_ms advances to t0+2h).
+            dedup_ts = t0 + 2 * 3600_000
+            ing = store.record_snapshot(
+                show_key=sk_a, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-22", show_time="13:05",
+                raw_seats=seats, captured_at_ms=dedup_ts,
+            )
+            assert ing.deduplicated is True
+
+            # 5 minutes after dedup sweep: show A MUST NOT be due again, and show B MUST come first.
+            due = filter_and_prioritize_palazzo_shows([show_a, show_b], store, now_ms=dedup_ts + 5 * 60_000)
+            assert [s["show_key"] for s in due] == [sk_b]
+
+            rs = store.get_resume_state(now_ms=dedup_ts + 5 * 60_000)
+            assert rs["next_due_in_ms"] == 0  # show B is overdue right now
