@@ -173,6 +173,35 @@ describe("checkout hold state detection (BOOKED vs EXPIRED vs ACTIVE)", () => {
       }).state,
       "EXTERNAL_PAYMENT"
     );
+
+    // External payment gateways with strong confirmation keywords in URL must NOT falsely mark BOOKED
+    for (const extUrl of [
+      "https://api.razorpay.com/v1/confirmation/123",
+      "https://payments.example/booking-confirmed/123",
+      "https://gateway.example/ticket-booked/123"
+    ]) {
+      assert.equal(
+        holdHygiene.evaluateCheckoutHoldState({
+          url: extUrl,
+          bodyText: "Awaiting bank OTP",
+          nowMs: 1000,
+          holdDeadlineAtMs: 500000
+        }).state,
+        "EXTERNAL_PAYMENT",
+        `Expected EXTERNAL_PAYMENT for ${extUrl}`
+      );
+    }
+
+    // District /order-summary with empty bodyText (e.g. content script unreachable) must stay ACTIVE
+    assert.equal(
+      holdHygiene.evaluateCheckoutHoldState({
+        url: "https://www.district.in/checkout/order-summary",
+        bodyText: "   ",
+        nowMs: 1000,
+        holdDeadlineAtMs: 500000
+      }).state,
+      "ACTIVE"
+    );
   });
 });
 

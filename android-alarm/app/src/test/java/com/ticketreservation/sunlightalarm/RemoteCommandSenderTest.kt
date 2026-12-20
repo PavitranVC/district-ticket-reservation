@@ -277,4 +277,68 @@ class RemoteCommandSenderTest {
         assertFalse(invalidTopicRes.success)
         assertEquals("", invalidTopicRes.commandTopic)
     }
+
+    @Test
+    fun sendCommandAsync_executesCommandsStrictlyInFifoOrder() {
+        val executionLog = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val firstEntered = CountDownLatch(1)
+        val allowFirstFinish = CountDownLatch(1)
+        val allDone = CountDownLatch(2)
+        val authKey = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+        val (server1, _) = startSingleRequestServer(200, """{"id":"1"}""") {
+            executionLog.add("start-1")
+            firstEntered.countDown()
+            allowFirstFinish.await(3, TimeUnit.SECONDS)
+            executionLog.add("end-1")
+        }
+        val (server2, _) = startSingleRequestServer(200, """{"id":"2"}""") {
+            executionLog.add("start-2")
+            executionLog.add("end-2")
+        }
+
+        try {
+            RemoteCommandSender.sendCommandAsyncWithOpener(
+                server = "https://127.0.0.1:${server1.localPort}",
+                commandTopic = "fifo-topic-cmd",
+                cmd = "PAUSE",
+                pin = authKey,
+                connectionOpener = { httpsUrl ->
+                    URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
+                }
+            ) {
+                executionLog.add("cb-PAUSE")
+                allDone.countDown()
+            }
+            assertTrue("First command did not start in time", firstEntered.await(3, TimeUnit.SECONDS))
+
+            RemoteCommandSender.sendCommandAsyncWithOpener(
+                server = "https://127.0.0.1:${server2.localPort}",
+                commandTopic = "fifo-topic-cmd",
+                cmd = "RESUME",
+                pin = authKey,
+                connectionOpener = { httpsUrl ->
+                    URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
+                }
+            ) {
+                executionLog.add("cb-RESUME")
+                allDone.countDown()
+            }
+
+            // While command 1 is blocked, command 2 must NOT have started on the single-threaded executor.
+            Thread.sleep(150L)
+            assertFalse("Second command must wait for first command (FIFO)", executionLog.contains("start-2"))
+
+            allowFirstFinish.countDown()
+            assertTrue("Timed out waiting for FIFO commands", allDone.await(5, TimeUnit.SECONDS))
+            assertEquals(
+                listOf("start-1", "end-1", "cb-PAUSE", "start-2", "end-2", "cb-RESUME"),
+                executionLog.toList()
+            )
+        } finally {
+            allowFirstFinish.countDown()
+            server1.close()
+            server2.close()
+        }
+    }
 }

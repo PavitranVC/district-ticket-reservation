@@ -56,7 +56,11 @@ object SunlightAlarmCoordinator {
             onError: () -> Unit,
             onCancelled: () -> Unit
         )
-        fun launchDistrict(appContext: Context?, targetUrl: String?)
+        fun launchDistrict(
+            appContext: Context?,
+            targetUrl: String?,
+            activity: AlarmActivityHandle? = null
+        )
     }
 
     internal class AlarmSessionCore(
@@ -214,12 +218,13 @@ object SunlightAlarmCoordinator {
                 backend.requestDismissKeyguard(
                     activity = activity,
                     onSucceeded = {
+                        // Launch from the visible Activity BEFORE finishing it so Android 14/15 BAL permits it.
+                        backend.launchDistrict(appContext, targetUrl, activity)
                         backend.finishActivity(activity)
-                        backend.launchDistrict(appContext, targetUrl)
                     },
                     onError = {
+                        backend.launchDistrict(appContext, targetUrl, activity)
                         backend.finishActivity(activity)
-                        backend.launchDistrict(appContext, targetUrl)
                     },
                     onCancelled = {
                         backend.finishActivity(activity)
@@ -228,8 +233,11 @@ object SunlightAlarmCoordinator {
                 return
             }
 
-            stopAlarm(appContext, finishRegisteredActivity = true)
-            backend.launchDistrict(appContext, targetUrl)
+            stopAlarm(appContext, finishRegisteredActivity = (activity == null))
+            backend.launchDistrict(appContext, targetUrl, activity)
+            if (activity != null) {
+                backend.finishActivity(activity)
+            }
         }
 
         private fun markDismissedLocked(alertId: Long) {
@@ -332,10 +340,15 @@ object SunlightAlarmCoordinator {
             )
         }
 
-        override fun launchDistrict(appContext: Context?, targetUrl: String?) {
-            if (appContext != null) {
-                launchDistrictIntent(appContext, targetUrl)
-            }
+        override fun launchDistrict(
+            appContext: Context?,
+            targetUrl: String?,
+            activity: AlarmActivityHandle?
+        ) {
+            val androidActivity = (activity as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
+            val launchContext = androidActivity ?: appContext ?: return
+            val toastContext = appContext ?: launchContext.applicationContext
+            launchDistrictIntent(launchContext, toastContext, targetUrl)
         }
     }
 
@@ -414,12 +427,12 @@ object SunlightAlarmCoordinator {
         core.openDistrictAndStop(context.applicationContext, checkoutUrl, activity as? AlarmActivityHandle)
     }
 
-    private fun launchDistrictIntent(appContext: Context, targetUrl: String?) {
-        val intents = DistrictDeepLinkHelper.resolveLaunchIntents(appContext.packageManager, targetUrl)
+    private fun launchDistrictIntent(launchContext: Context, toastContext: Context, targetUrl: String?) {
+        val intents = DistrictDeepLinkHelper.resolveLaunchIntents(launchContext.packageManager, targetUrl)
         var lastError: Exception? = null
         for (intent in intents) {
             try {
-                appContext.startActivity(intent)
+                launchContext.startActivity(intent)
                 return
             } catch (e: Exception) {
                 lastError = e
@@ -434,7 +447,7 @@ object SunlightAlarmCoordinator {
         val displayUrl = targetUrl ?: DistrictDeepLinkHelper.DISTRICT_FALLBACK_URL
         Log.e(TAG, "Failed to open District app or browser for: $displayUrl", lastError)
         Toast.makeText(
-            appContext,
+            toastContext,
             "Unable to open District app or browser (${lastError?.javaClass?.simpleName ?: "UnknownError"})",
             Toast.LENGTH_LONG
         ).show()

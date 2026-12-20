@@ -606,4 +606,172 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0].format_text, "IMAX 2D");
   });
+
+  it("enforces strict C1 checkout URL/UI detection and avoids false positives on /movies/ or /seat-layout/", async () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/order-to-kill-MV1",
+      bodyText: "You can pay via UPI, debit or credit card"
+    });
+    const content = require("../content.js");
+
+    const proceedBtn = new FakeElement("button", {}, "Proceed");
+    body.appendChild(proceedBtn);
+
+    // /movies/order-to-kill-MV1 with UPI/card text must NOT falsely trigger checkout
+    const movieOutcome = await Promise.race([
+      content.proceedToCheckoutStop(),
+      new Promise((r) => setTimeout(() => r({ timedOutEarly: true }), 120))
+    ]);
+    assert.equal(Boolean(movieOutcome && movieOutcome.ok), false);
+
+    // /seat-layout/checkout-123 with "Pay ₹500" and NO hold timer must NOT falsely trigger checkout
+    globalThis.window.location.href = "https://www.district.in/seat-layout/checkout-123";
+    body.innerText = "Pay ₹500 via UPI or debit card";
+    const seatLayoutNoTimer = await Promise.race([
+      content.proceedToCheckoutStop(),
+      new Promise((r) => setTimeout(() => r({ timedOutEarly: true }), 120))
+    ]);
+    assert.equal(Boolean(seatLayoutNoTimer && seatLayoutNoTimer.ok), false);
+
+    // /seat-layout/123 WITH checkout UI + active hold timer DOES succeed
+    globalThis.window.location.href = "https://www.district.in/seat-layout/123";
+    body.innerText = "Order Summary — Time Left to complete 08:15 Pay ₹500";
+    const seatLayoutWithTimer = await content.proceedToCheckoutStop();
+    assert.equal(seatLayoutWithTimer.ok, true);
+
+    // Real checkout URL succeeds even without extra phrases
+    globalThis.window.location.href = "https://www.district.in/order-summary/ORD-123";
+    body.innerText = "Total ₹500";
+    const orderSummaryRes = await content.proceedToCheckoutStop();
+    assert.equal(orderSummaryRes.ok, true);
+  });
+
+  it("handles malformed hrefs safely in runPollStep without throwing", async () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/dune-MV1"
+    });
+    const content = require("../content.js");
+
+    const badDate = new FakeElement("a", { class: "cinemaDates", href: "http://[::bad-url]?fromdate=2026-12-27" }, "Sun 27 Dec");
+    badDate._clickHandlers.push(() => {
+      const placeholderRow = new FakeElement("li", { class: "movieSessions" }, "Other Cinema");
+      body.appendChild(placeholderRow);
+    });
+    body.appendChild(badDate);
+
+    const res = await content.runPollStep(
+      {
+        movieNames: "Dune",
+        region: "Chennai",
+        selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+        customTheatreKeywords: "",
+        showFormat: "IMAX 2D",
+        targetDate: "27",
+        targetMonthHint: "Dec",
+        preferredTime: "1:05 PM",
+        timeWindowMinutes: 15
+      },
+      "chennai"
+    );
+    assert.equal(res.status, "NOT_OPEN_YET");
+
+    // Also verify malformed showtime anchor href falls through cleanly instead of throwing
+    body.children.length = 0;
+    const activeDate = new FakeElement("a", { class: "cinemaDates active", href: "?fromdate=2026-12-27" }, "Sun 27 Dec");
+    const row = new FakeElement("li", { class: "movieSessions" }, "");
+    const title = new FakeElement("h3", {}, "PVR Palazzo, The Nexus Vijaya Mall");
+    const slot = new FakeElement("li", { class: "timeblock" }, "1:05 PM IMAX 2D");
+    const badLink = new FakeElement("a", { href: "http://[::invalid" }, "1:05 PM IMAX 2D");
+    slot._clickHandlers.push(() => {
+      body.innerText = "verify you are human";
+    });
+    slot.appendChild(badLink);
+    row.appendChild(title);
+    row.appendChild(slot);
+    body.appendChild(activeDate);
+    body.appendChild(row);
+
+    const showRes = await content.runPollStep(
+      {
+        movieNames: "Dune",
+        region: "Chennai",
+        selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+        customTheatreKeywords: "",
+        showFormat: "IMAX 2D",
+        targetDate: "27",
+        targetMonthHint: "Dec",
+        preferredTime: "1:05 PM",
+        timeWindowMinutes: 15
+      },
+      "chennai"
+    );
+    assert.equal(showRes.status, "CAPTCHA");
+  });
+
+  it("separates DOM reads from attribute writes in 442-seat extractSeatsSnapshot and coalesces MutationObserver bursts", async () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/seat-layout/palazzo-imax" });
+    const content = require("../content.js");
+    const ops = [];
+
+    const hdr = new FakeElement("div", {}, "ELITE ₹250");
+    hdr._rect = { left: 20, top: 60, width: 200, height: 24 };
+    body.appendChild(hdr);
+
+    // 442-seat fixture (17 rows x 26 cols)
+    for (let r = 0; r < 17; r++) {
+      const rowLetter = String.fromCharCode(65 + r);
+      for (let c = 1; c <= 26; c++) {
+        const sp = new FakeElement("span", {
+          id: "available-seat",
+          role: "button",
+          class: "available",
+          "aria-label": `available seat, class ELITE, row ${rowLetter}, column ${c}`
+        }, String(c));
+        sp._rect = { left: 40 + c * 32, top: 100 + r * 34, width: 28, height: 28 };
+        const origRect = sp.getBoundingClientRect.bind(sp);
+        sp.getBoundingClientRect = () => {
+          ops.push("read");
+          return origRect();
+        };
+        const origSet = sp.setAttribute.bind(sp);
+        sp.setAttribute = (k, v) => {
+          if (k === "data-ext-seat-id") ops.push("write");
+          return origSet(k, v);
+        };
+        body.appendChild(sp);
+      }
+    }
+
+    const snap = content.extractSeatsSnapshot();
+    assert.equal(snap.seats.length, 442);
+    const firstWriteIdx = ops.indexOf("write");
+    const lastReadIdx = ops.lastIndexOf("read");
+    assert.ok(firstWriteIdx > 0, "Expected batched attribute writes");
+    assert.ok(lastReadIdx < firstWriteIdx, `DOM read (${lastReadIdx}) occurred after write (${firstWriteIdx})`);
+
+    // Coalesce burst of 50 rapid MutationObserver notifications
+    let observerCb = null;
+    globalThis.MutationObserver = class FakeMO {
+      constructor(cb) { observerCb = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    try {
+      let calls = 0;
+      let done = false;
+      const p = content.waitFor(() => {
+        calls += 1;
+        return done ? "OK" : null;
+      }, 500, 50);
+      for (let i = 0; i < 50; i++) {
+        if (i === 49) done = true;
+        observerCb([]);
+      }
+      const res = await p;
+      assert.equal(res, "OK");
+      assert.ok(calls <= 3, `Expected coalesced checks (<=3), got ${calls}`);
+    } finally {
+      delete globalThis.MutationObserver;
+    }
+  });
 });

@@ -10,11 +10,11 @@ import random
 import re
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
-from src.config import BotConfig
+from src.config import BotConfig, is_district_https_url
 from src.matcher import (
     MatchedShowtime,
     ShowtimeCandidate,
@@ -29,6 +29,7 @@ from src.notifier import (
     build_captcha_payload,
     build_hold_expired_payload,
     build_seat_locked_payload,
+    build_status_payload,
     close_shared_http_client,
     send_all_notifications,
     send_ntfy,
@@ -188,11 +189,14 @@ def evaluate_checkout_hold_state(
         if dom_booked:
             return "BOOKED", f"Booking confirmation detected: {dom_booked.group(0)!r}"
 
-    if _CONFIRMED_URL_RE.search(clean_url):
+    if on_district and _CONFIRMED_URL_RE.search(clean_url):
         is_order_summary_only = bool(re.search(r"order-summary", clean_url, re.IGNORECASE)) and not bool(
             _STRONG_CONFIRMED_URL_RE.search(clean_url)
         )
-        if not (is_order_summary_only and _PREPAYMENT_CHECKOUT_UI_RE.search(text)):
+        if is_order_summary_only:
+            if text.strip() and not _PREPAYMENT_CHECKOUT_UI_RE.search(text):
+                return "BOOKED", f"Booking confirmation URL detected: {clean_url}"
+        else:
             return "BOOKED", f"Booking confirmation URL detected: {clean_url}"
 
     if not on_district:
@@ -285,13 +289,15 @@ _EXTRACT_HOLD_CANDIDATES_JS = r"""
     const r = el.getBoundingClientRect();
     return r.width > 4 && r.height > 4;
   };
+  const mmssQuickRe = /\d{1,2}:[0-5]\d/;
   const items = [];
   for (const el of document.querySelectorAll('div, span, p, time, strong, b, small, label, h1, h2, h3, h4')) {
+    const raw = el.textContent || '';
+    if (!raw.includes(':') || raw.length > 320) continue;
+    const txt = cleanSpace(raw);
+    if (!txt || txt.length > 200 || !mmssQuickRe.test(txt)) continue;
     if (!isVisible(el)) continue;
-    const txt = cleanSpace(el.innerText || el.textContent);
-    if (txt && txt.length <= 200) {
-      items.push(txt);
-    }
+    items.push(txt);
   }
   items.sort((a, b) => a.length - b.length);
   const bodyTxt = cleanSpace(document.body?.innerText || document.body?.textContent || '');
@@ -360,13 +366,19 @@ _CAPTCHA_DETECT_JS = r"""
 
 _EXTRACT_DATES_JS = r"""
 () => {
-  document.querySelectorAll('[data-bot-date-idx]').forEach(el => el.removeAttribute('data-bot-date-idx'));
-  const candidates = Array.from(
+  // PASS 1: Read geometry and metadata before any attribute writes.
+  const rawNodes = Array.from(
     document.querySelectorAll('a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [role="button"][data-date], [data-date]')
-  ).filter(el => {
+  );
+  const candidates = [];
+  for (const el of rawNodes) {
+    const rawTxt = (el.textContent || el.getAttribute('data-date') || '').trim();
+    if (!rawTxt) continue;
     const r = el.getBoundingClientRect();
-    return r.width >= 10 && r.height >= 10;
-  });
+    if (r.width >= 10 && r.height >= 10) {
+      candidates.push(el);
+    }
+  }
 
   const candidateSet = new Set(candidates);
   const outerNodes = candidates.filter(el => {
@@ -379,10 +391,11 @@ _EXTRACT_DATES_JS = r"""
   });
 
   const items = [];
+  const pendingTags = [];
   const seen = new Set();
   const currentUrl = window.location.href || '';
   outerNodes.forEach((el, idx) => {
-    const text = (el.innerText || el.textContent || el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
+    const text = (el.textContent || el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
     const href = el.getAttribute('href') || '';
     const cls = typeof el.className === 'string' ? el.className : '';
     const key = `${text}::${href}`;
@@ -400,7 +413,7 @@ _EXTRACT_DATES_JS = r"""
       el.getAttribute('aria-current') === 'true' ||
       el.getAttribute('data-active') === 'true';
 
-    el.setAttribute('data-bot-date-idx', String(idx));
+    pendingTags.push([el, String(idx)]);
     items.push({
       dom_idx: idx,
       text,
@@ -408,6 +421,12 @@ _EXTRACT_DATES_JS = r"""
       is_active: isActive,
     });
   });
+
+  // PASS 2: Batch all attribute writes after reads complete.
+  document.querySelectorAll('[data-bot-date-idx]').forEach(el => el.removeAttribute('data-bot-date-idx'));
+  for (const [el, val] of pendingTags) {
+    el.setAttribute('data-bot-date-idx', val);
+  }
   return items;
 }
 """
@@ -415,7 +434,6 @@ _EXTRACT_DATES_JS = r"""
 
 _EXTRACT_SESSIONS_JS = r"""
 () => {
-  document.querySelectorAll('[data-bot-show-idx]').forEach(el => el.removeAttribute('data-bot-show-idx'));
   const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const dedupeFormatTokens = (s) => {
     const cleaned = cleanSpace(s);
@@ -436,6 +454,7 @@ _EXTRACT_SESSIONS_JS = r"""
   const TIME_RE = /\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i;
   const TIME_GLOBAL_RE = /\b\d{1,2}:\d{2}\s*(?:AM|PM)\b/gi;
 
+  // PASS 1: Pure DOM / style reads (no attribute writes until Pass 2).
   const rowSelector = 'li[class*="movieSessions" i], [class*="cinemaSession" i], [class*="theatreSession" i], [data-cinema-id], [data-theatre-id]';
   let rows = Array.from(document.querySelectorAll(rowSelector));
   if (rows.length > 0) {
@@ -450,7 +469,7 @@ _EXTRACT_SESSIONS_JS = r"""
     });
   } else {
     const rawRows = Array.from(document.querySelectorAll('li, section, div')).filter(el => {
-      const txt = el.innerText || '';
+      const txt = el.textContent || '';
       if (txt.length <= 15 || txt.length >= 2200) return false;
       if (!TIME_RE.test(txt)) return false;
       const cinemaLinks = new Set(Array.from(el.querySelectorAll('a[href*="-CD"]')).map(a => a.getAttribute('href') || ''));
@@ -466,9 +485,11 @@ _EXTRACT_SESSIONS_JS = r"""
 
   let activeFormatPill = '';
   for (const el of document.querySelectorAll('[aria-selected="true"], [aria-pressed="true"], [class*="active" i], [class*="selected" i]')) {
+    const rawTxt = el.textContent || '';
+    if (!rawTxt || rawTxt.length > 80 || TIME_RE.test(rawTxt)) continue;
     if (el.closest(rowSelector)) continue;
-    const txt = cleanSpace(el.innerText);
-    if (!txt || txt.length > 40 || TIME_RE.test(txt)) continue;
+    const txt = cleanSpace(rawTxt);
+    if (!txt || txt.length > 40) continue;
     const m = txt.match(CORE_FORMAT_RE);
     if (m) {
       activeFormatPill = m[1].toUpperCase().replace(/\s+/g, ' ');
@@ -477,6 +498,7 @@ _EXTRACT_SESSIONS_JS = r"""
   }
 
   const candidates = [];
+  const pendingTags = [];
   let showIdx = 0;
   const seenBlocks = new WeakSet();
 
@@ -489,8 +511,9 @@ _EXTRACT_SESSIONS_JS = r"""
     ];
     for (const sel of nameSelectors) {
       for (const el of row.querySelectorAll(sel)) {
-        if (TIME_RE.test(el.innerText || '')) continue;
-        const txt = cleanSpace(el.innerText);
+        const rawElTxt = el.textContent || '';
+        if (TIME_RE.test(rawElTxt)) continue;
+        const txt = cleanSpace(rawElTxt);
         if (txt && !/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
           theatreName = txt;
           break;
@@ -500,20 +523,20 @@ _EXTRACT_SESSIONS_JS = r"""
     }
     if (!theatreName) {
       const imgAlt = cleanSpace(row.querySelector('img[alt]')?.getAttribute('alt'));
-      const lines = String(row.innerText || '').split(/\n+/).map(cleanSpace).filter(l => l && !TIME_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
+      const lines = String(row.innerText || row.textContent || '').split(/\n+/).map(cleanSpace).filter(l => l && !TIME_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
       theatreName = lines[0] || imgAlt || '';
     }
 
     let timeBlocks = Array.from(row.querySelectorAll('[data-time-selection], [class*="timeblock" i], [class*="showTime" i], [class*="sessionTime" i]'));
     if (timeBlocks.length === 0) {
       timeBlocks = Array.from(row.querySelectorAll('[role="button"], button, a')).filter(el => {
-        const txt = cleanSpace(el.innerText);
+        const txt = cleanSpace(el.textContent);
         const matches = txt.match(TIME_GLOBAL_RE) || [];
         return matches.length === 1 && /^\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt);
       });
     }
     const singleTimeBlocks = timeBlocks.filter(el => {
-      const matches = cleanSpace(el.innerText).match(TIME_GLOBAL_RE) || [];
+      const matches = cleanSpace(el.textContent).match(TIME_GLOBAL_RE) || [];
       return matches.length === 1;
     });
     const blockSet = new Set(singleTimeBlocks);
@@ -530,7 +553,7 @@ _EXTRACT_SESSIONS_JS = r"""
       if (seenBlocks.has(block)) continue;
       seenBlocks.add(block);
 
-      const rawText = cleanSpace(block.innerText);
+      const rawText = cleanSpace(block.textContent);
       const timeMatch = rawText.match(TIME_RE);
       if (!timeMatch) continue;
 
@@ -546,10 +569,15 @@ _EXTRACT_SESSIONS_JS = r"""
           let localHeader = '';
           if (!directAttr) {
             const headers = Array.from(row.querySelectorAll('[class*="format" i], [class*="dimension" i], [class*="screenType" i], h4, h5, span, div, p'))
-              .filter(el => !el.contains(block) && !TIME_RE.test(el.innerText || '') && cleanSpace(el.innerText).length > 0 && cleanSpace(el.innerText).length <= 32 && CORE_FORMAT_RE.test(cleanSpace(el.innerText)));
+              .filter(el => {
+                const ht = el.textContent || '';
+                if (!ht || ht.length > 64 || TIME_RE.test(ht) || el.contains(block)) return false;
+                const cht = cleanSpace(ht);
+                return cht.length > 0 && cht.length <= 32 && CORE_FORMAT_RE.test(cht);
+              });
             for (const hdr of headers) {
               if (hdr.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) {
-                localHeader = cleanSpace(hdr.innerText);
+                localHeader = cleanSpace(hdr.textContent);
               }
             }
           }
@@ -568,7 +596,7 @@ _EXTRACT_SESSIONS_JS = r"""
         style.cursor === 'not-allowed';
 
       const anchor = block.tagName.toLowerCase() === 'a' ? block : block.querySelector('a[href]');
-      block.setAttribute('data-bot-show-idx', String(showIdx));
+      pendingTags.push([block, String(showIdx)]);
       candidates.push({
         dom_index: showIdx,
         theatre_name: theatreName,
@@ -580,6 +608,12 @@ _EXTRACT_SESSIONS_JS = r"""
       });
       showIdx++;
     }
+  }
+
+  // PASS 2: Batch all attribute writes after reads complete.
+  document.querySelectorAll('[data-bot-show-idx]').forEach(el => el.removeAttribute('data-bot-show-idx'));
+  for (const [el, val] of pendingTags) {
+    el.setAttribute('data-bot-show-idx', val);
   }
   return candidates;
 }
@@ -964,7 +998,10 @@ async def run_login_flow(cfg: BotConfig) -> bool:
         context = await _launch_firefox_context(p, cfg, headless_override=False)
         try:
             page = await _get_primary_page(context, cfg)
-            await page.goto(f"{cfg.browser.base_url.rstrip('/')}/movies/", wait_until="domcontentloaded")
+            movies_url = f"{cfg.browser.base_url.rstrip('/')}/movies/"
+            if not is_district_https_url(movies_url):
+                raise ValueError(f"Refusing non-District or insecure URL: {movies_url!r}")
+            await page.goto(movies_url, wait_until="domcontentloaded")
             await page.wait_for_timeout(1500)
             await _handle_captcha_if_present(page, cfg)
 
@@ -1002,7 +1039,10 @@ async def run_login_flow(cfg: BotConfig) -> bool:
         verify_context = await _launch_firefox_context(p, cfg, headless_override=True)
         try:
             verify_page = await _get_primary_page(verify_context, cfg)
-            resp = await verify_page.goto(f"{cfg.browser.base_url.rstrip('/')}/movies/", wait_until="domcontentloaded")
+            verify_movies_url = f"{cfg.browser.base_url.rstrip('/')}/movies/"
+            if not is_district_https_url(verify_movies_url):
+                raise ValueError(f"Refusing non-District or insecure URL: {verify_movies_url!r}")
+            resp = await verify_page.goto(verify_movies_url, wait_until="domcontentloaded")
             await verify_page.wait_for_timeout(2000)
             verify_block = await detect_captcha_or_block(verify_page)
             if verify_block or (resp and resp.status in (403, 429)):
@@ -1031,6 +1071,8 @@ async def _discover_movie_url(page: Page, cfg: BotConfig, *, ignore_direct_url: 
         return cfg.target.direct_movie_url
 
     movies_home = f"{cfg.browser.base_url.rstrip('/')}/movies/"
+    if not is_district_https_url(movies_home):
+        raise ValueError(f"Refusing non-District or insecure movies URL: {movies_home!r}")
     resp = await page.goto(movies_home, wait_until="domcontentloaded")
     await _wait_for_dom_event(
         page,
@@ -1046,16 +1088,22 @@ async def _discover_movie_url(page: Page, cfg: BotConfig, *, ignore_direct_url: 
             href: a.getAttribute('href') || ''
         }))"""
     )
+    anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{cfg.browser.base_url.rstrip('/')}/"
     for item in links:
         href = item["href"]
         if "-MV" not in href:
             continue
         if match_movie_title(item["text"], cfg.target) or match_movie_title(href.replace("-", " "), cfg.target):
-            full = href if href.startswith("http") else f"{cfg.browser.base_url.rstrip('/')}{href}"
+            full = urljoin(anchor_base, href)
+            if not is_district_https_url(full):
+                logger.warning("Skipping non-District or insecure discovered movie URL: %s", full)
+                continue
             if f"-in-{city_slug}-" not in full and "-movie-tickets-MV" in full:
                 full = full.replace("-movie-tickets-MV", f"-movie-tickets-in-{city_slug}-MV")
             elif f"-in-{city_slug}-" not in full and "-movie-tickets-in-" in full:
                 full = re.sub(r"-movie-tickets-in-[^/]+-MV", f"-movie-tickets-in-{city_slug}-MV", full)
+            if not is_district_https_url(full):
+                continue
             logger.info("Discovered movie URL: %s", full)
             return full
     return None
@@ -1091,7 +1139,11 @@ async def _ensure_target_date_selected(page: Page, cfg: BotConfig) -> tuple[bool
     if not matched["is_active"]:
         href = matched.get("href") or ""
         if href and "fromdate=" in href and href not in page.url:
-            target_url = href if href.startswith("http") else f"{cfg.browser.base_url.rstrip('/')}{href}"
+            anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{cfg.browser.base_url.rstrip('/')}/"
+            target_url = urljoin(anchor_base, href)
+            if not is_district_https_url(target_url):
+                logger.warning("Refusing non-District or insecure date URL: %r", target_url)
+                return False, ""
             logger.info("Switching immediately to target date %r -> %s", matched["text"], target_url)
             await page.goto(target_url, wait_until="domcontentloaded")
         else:
@@ -1307,8 +1359,52 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
     if not cfg.safety.stop_at_checkout:
         raise RuntimeError("Safety invariant violated: stop_at_checkout must be True.")
 
-    proceed_loc = page.locator('button:has-text("Proceed"), button:has-text("Book"), button:has-text("Continue")').first
-    await proceed_loc.wait_for(state="visible", timeout=5000)
+    find_safe_proceed_body = r"""
+        const payRejectRe = /pay|upi|card|wallet|netbanking|confirm\s+payment|place\s+order|₹/i;
+        const proceedAllowRe = /\b(proceed|book|continue)\b/i;
+        const isVisibleEnabled = (el) => {
+            if (!el) return false;
+            if (el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('data-disabled') === 'true') {
+                return false;
+            }
+            const style = window.getComputedStyle(el);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+                return false;
+            }
+            const r = el.getBoundingClientRect();
+            return r.width > 4 && r.height > 4;
+        };
+        const target = Array.from(document.querySelectorAll('button, [role="button"]')).find(el => {
+            const txt = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+            if (!txt || !proceedAllowRe.test(txt) || payRejectRe.test(txt)) return false;
+            const ancestorBtn = el.parentElement ? el.parentElement.closest('button, [role="button"]') : null;
+            if (ancestorBtn) {
+                const aTxt = (ancestorBtn.innerText || ancestorBtn.textContent || ancestorBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                if (payRejectRe.test(aTxt)) return false;
+            }
+            return isVisibleEnabled(el);
+        });
+        document.querySelectorAll('[data-bot-proceed]').forEach(el => el.removeAttribute('data-bot-proceed'));
+        if (target) {
+            target.setAttribute('data-bot-proceed', '1');
+            return (target.innerText || target.textContent || target.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        }
+        return null;
+    """
+    if hasattr(page, "wait_for_function"):
+        safe_proceed_text = await _wait_for_dom_event(
+            page,
+            find_safe_proceed_body,
+            timeout_ms=5000,
+            poll_ms=50,
+        )
+    else:
+        safe_proceed_text = await page.evaluate(f"() => {{ {find_safe_proceed_body} }}")
+
+    if not safe_proceed_text:
+        return False, "No safe non-payment Proceed/Book/Continue button found (payment buttons are never clicked)."
+
+    proceed_loc = page.locator('[data-bot-proceed="1"]').first
     await proceed_loc.click()
 
     deadline = time.monotonic() + 12.0
@@ -1320,14 +1416,17 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                 const text = (document.body?.innerText || '').toLowerCase();
                 const hasLoginModal = /log\\s*in\\s*or\\s*sign\\s*up|send otp via/i.test(text);
                 const errMatch = text.match(/(cannot leave a single|single\\s*(?:vacant\\s*)?seat|seats?\\s*(?:are\\s*)?no longer available|already\\s*booked)/i);
-                const isCheckoutUrl = /checkout|payment|order|summary|review/i.test(url);
-                const hasCheckoutUi = /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining/i.test(text);
+                const isCheckoutUrl = /(?:^|\\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\\/|$|\\?)/i.test(url) && !/\\/(?:seat-layout|movies)\\//i.test(url);
+                const onSeatLayout = /\\/seat-layout\\//i.test(url);
+                const hasHoldTimer = /time\\s+left\\s+to\\s+complete/i.test(text) || (/\\b\\d{1,2}:[0-5]\\d\\b/.test(text) && /time\\s+left|expires?\\s+in|minutes?\\s+remaining|hold/i.test(text));
+                const hasCheckoutUi = /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete)/i.test(text) && (!onSeatLayout || hasHoldTimer);
+                const payRejectRe = /pay|upi|card|wallet|netbanking|confirm\\s+payment|place\\s+order|₹/i;
                 const acceptOrSkip = Array.from(document.querySelectorAll('button')).find(b => {
                     if (b.getAttribute('data-bot-clicked') === '1') return false;
                     const r = b.getBoundingClientRect();
                     if (r.width <= 4 || r.height <= 4) return false;
                     const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                    if (/pay|upi|card|wallet|netbanking|confirm payment|place order/.test(t)) return false;
+                    if (payRejectRe.test(t)) return false;
                     return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
                 });
                 if (acceptOrSkip) {
@@ -1351,7 +1450,7 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
             return True, "Seat locked at checkout/payment screen."
         if state["hasSafeNext"]:
             btn_text = state["safeNextText"]
-            if not re.search(r"pay|upi|card|wallet|netbanking", btn_text, re.IGNORECASE):
+            if not re.search(r"pay|upi|card|wallet|netbanking|confirm\s+payment|place\s+order|₹", btn_text, re.IGNORECASE):
                 logger.info("Advancing past intermediate modal button: %r", btn_text)
                 btn = page.locator('[data-bot-safe-next="1"]').first
                 await btn.evaluate("el => { el.setAttribute('data-bot-clicked', '1'); el.removeAttribute('data-bot-safe-next'); }")
@@ -1362,7 +1461,7 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                         """const url = window.location.href || '';
                         const text = (document.body?.innerText || '').toLowerCase();
                         return url !== arg.url ||
-                            /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining|log\\s*in\\s*or\\s*sign\\s*up/i.test(text);""",
+                            /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up)/i.test(text);""",
                         arg={"url": state["url"]},
                         timeout_ms=250,
                         poll_ms=50,
@@ -1378,7 +1477,7 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
                 """const url = window.location.href || '';
                 const text = (document.body?.innerText || '').toLowerCase();
                 return url !== arg.url ||
-                    /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining|log\\s*in\\s*or\\s*sign\\s*up|cannot leave a single|no longer available/i.test(text);""",
+                    /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up|cannot leave a single|no longer available)/i.test(text);""",
                 arg={"url": state["url"]},
                 timeout_ms=250,
                 poll_ms=50,
@@ -1429,19 +1528,23 @@ async def run_booking_loop(
                         if not soft_ok:
                             use_soft_refresh = False
                     if not use_soft_refresh:
+                        if not is_district_https_url(movie_url):
+                            raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
                         logger.info("[%s] Poll attempt #%d -> %s", cfg.mode.upper(), attempt, movie_url)
                         resp = await page.goto(movie_url, wait_until="domcontentloaded")
                         if resp and resp.status == 404 and cfg.target.direct_movie_url:
                             logger.warning("Direct movie URL returned 404; attempting dynamic discovery...")
                             discovered_url = await _discover_movie_url(page, cfg, ignore_direct_url=True)
                             if discovered_url and discovered_url != movie_url:
+                                if not is_district_https_url(discovered_url):
+                                    raise ValueError(f"Refusing non-District or insecure discovered movie URL: {discovered_url!r}")
                                 movie_url = discovered_url
                                 resp = await page.goto(movie_url, wait_until="domcontentloaded")
 
                     # Strict CAPTCHA / Turnstile / EdgeSuite check: never bypass — pause & alert immediately
-                    await _handle_captcha_if_present(page, cfg)
-
                     http_status = resp.status if resp else None
+                    await _handle_captcha_if_present(page, cfg, http_status=http_status)
+
                     if http_status in (403, 429) or (http_status is not None and http_status >= 500):
                         raise _TransientPollError(f"HTTP {http_status} response from District")
 
@@ -1718,13 +1821,39 @@ async def run_booking_loop(
                                         dry_run=False,
                                     )
 
-                                _dispatch_notifications_payload = build_captcha_payload(
-                                    cfg.notifications,
-                                    reason=checkout_note,
-                                    page_url=checkout_url,
-                                    mode=cfg.mode,
-                                )
-                                await _dispatch_notifications(cfg, _dispatch_notifications_payload)
+                                note_lower = checkout_note.lower()
+                                is_login_required = "otp login" in note_lower
+                                is_seat_taken = "seat selection rejected" in note_lower
+                                if is_seat_taken and not once and (max_attempts is None or attempt < max_attempts):
+                                    consecutive_errors = 0
+                                    last_poll_movie_non_match = False
+                                    last_was_soft_refresh = False
+                                    retry_sleep = compute_rebook_cooldown_seconds()
+                                    logger.warning(
+                                        "Seat unavailable/rejected at Proceed; retrying next cycle in %.1fs (%s)",
+                                        retry_sleep,
+                                        checkout_note,
+                                    )
+                                    await asyncio.sleep(retry_sleep)
+                                    continue
+                                if is_login_required:
+                                    login_payload = build_status_payload(
+                                        cfg.notifications,
+                                        title=f"LOGIN REQUIRED ({cfg.mode.upper()})",
+                                        message=f"{checkout_note}\nPage: {checkout_url}",
+                                        priority="urgent",
+                                        tags="warning,key,lock",
+                                    )
+                                    await _dispatch_notifications(cfg, login_payload)
+                                elif not is_seat_taken:
+                                    issue_payload = build_status_payload(
+                                        cfg.notifications,
+                                        title=f"Checkout Issue ({cfg.mode.upper()})",
+                                        message=f"{checkout_note}\nPage: {checkout_url}",
+                                        priority="high",
+                                        tags="warning,ticket",
+                                    )
+                                    await _dispatch_notifications(cfg, issue_payload)
                                 return BookingLockResult(
                                     success=False,
                                     reason=checkout_note,

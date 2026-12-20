@@ -82,4 +82,43 @@ class ActiveStreamSlotTest {
         assertNull(slot.reader)
         assertNull(slot.network)
     }
+
+    @Test
+    fun concurrentGenerationTransitions_neverCorruptLatestWorkerSlot() {
+        val streamConnected = AtomicBoolean(false)
+        val connectAttempt = AtomicLong(0L)
+        val lastForceDisconnect = AtomicLong(0L)
+        val lastActivity = AtomicLong(0L)
+        val slot = NtfyListenerService.ActiveStreamSlot<Any, Any, Any>(
+            streamConnected = streamConnected,
+            connectAttemptStartedElapsedMs = connectAttempt,
+            lastForceDisconnectElapsedMs = lastForceDisconnect,
+            lastStreamActivityElapsedMs = lastActivity
+        )
+
+        val gens = mutableListOf<Long>()
+        val conns = mutableListOf<Any>()
+        repeat(20) { i ->
+            slot.stopAndDrain()
+            val g = slot.startNextGeneration(1_000L + i)
+            val c = Any()
+            assertTrue(slot.tryRegisterConnection(g, c, Any()))
+            gens.add(g)
+            conns.add(c)
+        }
+
+        // Only the final generation remains active and able to register a reader
+        val finalGen = gens.last()
+        val finalConn = conns.last()
+        for (i in 0 until gens.lastIndex) {
+            assertFalse(slot.isCurrentWorker(gens[i]))
+            assertFalse(slot.tryRegisterReader(gens[i], Any(), 9_999L))
+        }
+        assertTrue(slot.isCurrentWorker(finalGen))
+        val finalReader = Any()
+        assertTrue(slot.tryRegisterReader(finalGen, finalReader, 2_000L))
+        assertSame(finalConn, slot.connection)
+        assertSame(finalReader, slot.reader)
+        assertTrue(streamConnected.get())
+    }
 }

@@ -443,3 +443,38 @@ class TestSignedNotifierPayloads:
         )
         assert verify_envelope(bound, TEST_MASTER_KEY, now_ms=now, require_context_binding=True).valid is True
         assert verify_envelope(bound, TEST_MASTER_KEY, now_ms=now, max_clock_skew_ms=-1).valid is False
+
+    def test_pairing_server_strict_https_and_subkey_lru_cache(self) -> None:
+        from src import crypto_auth
+
+        for bad_server in (
+            "http://ntfy.sh",
+            "https://user@ntfy.sh",
+            "https://ntfy.sh:0",
+            "https://ntfy.sh:99999",
+            "https://ntfy.sh\\@evil.com",
+            "https://ntfy.sh/ bad",
+        ):
+            with pytest.raises(ValueError, match="https://"):
+                parse_pairing_payload(
+                    json.dumps({"v": 2, "topic": "abc", "key": TEST_MASTER_KEY, "server": bad_server})
+                )
+
+        clear_key_cache()
+        assert len(crypto_auth._SUBKEY_V2_CACHE) == 0
+        b1 = crypto_auth._derive_subkeys_v2_bundle(TEST_MASTER_KEY)
+        b2 = crypto_auth._derive_subkeys_v2_bundle(TEST_MASTER_KEY)
+        assert b1[0] == b2[0] and b1[1] == b2[1] and b1[2] is b2[2]
+        assert len(crypto_auth._SUBKEY_V2_CACHE) == 1
+
+        # Bounded LRU capacity of 16 entries
+        for i in range(20):
+            k = f"dtk_{i:064x}"
+            crypto_auth._derive_subkeys_v2_bundle(k)
+        assert len(crypto_auth._SUBKEY_V2_CACHE) == 16
+
+        # Golden vector still passes and cache clears cleanly
+        verified_v2 = verify_envelope(GOLDEN_V2_ENV, TEST_MASTER_KEY, now_ms=1_797_300_000_000)
+        assert verified_v2.valid is True
+        clear_key_cache()
+        assert len(crypto_auth._SUBKEY_V2_CACHE) == 0

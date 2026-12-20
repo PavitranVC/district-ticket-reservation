@@ -1,14 +1,14 @@
 # AGENTS.md — Machine-First Project Index
 
-Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.6.5` (working tree)
+Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.7.0` (working tree)
 Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E2E crypto, no CAPTCHA bypass.**
 
 ## 1. Component Map (Read Only Target Module)
 | Component | Path | Runtime | Detailed Context |
 | :--- | :--- | :--- | :--- |
 | Firefox Extension (Primary) | `firefox-extension/` | Firefox 128+ MV2 | `.agent/EXTENSION_SCORER.md` |
-| Android Sunlight Alarm | `android-alarm/` | Android 8–15 (`targetSdk=35`, Moto G54 5G) | `.agent/ANDROID_MOTO_G54.md` |
-| Python Beta Bot & Tracker | `src/`, `main.py`, `track_pattern.py`, `pair_phone.py` | Python 3.12 `.venv` + Playwright Firefox | `.agent/ARCHITECTURE.md` |
+| Android Sunlight Alarm | `android-alarm/` (`SeatTimelineStore.kt`, `SeatTrendsActivity.kt`) | Android 8–15 (`targetSdk=35`, Moto G54 5G) | `.agent/ANDROID_MOTO_G54.md` |
+| Python Beta Bot & Tracker | `src/` (`seat_timeline.py`), `main.py`, `track_pattern.py`, `pair_phone.py` | Python 3.12 `.venv` + Playwright Firefox | `.agent/ARCHITECTURE.md` |
 | Local WhatsApp Bridge | `whatsapp-bridge/` | Node.js + `@whiskeysockets/baileys` (`127.0.0.1:8787`) | `.agent/ARCHITECTURE.md` |
 | Cross-Platform Crypto/Pairing | `CryptoAuth.kt`, `crypto_auth.js`, `crypto_auth.py` | Zero-dep / `cryptography` | `.agent/CRYPTO_PAIRING.md` |
 
@@ -27,7 +27,7 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 # Firefox Extension (expected: 74 passed, 0 lint errors)
 Push-Location firefox-extension; npm test; npm run lint; npm run build; Pop-Location
 
-# WhatsApp Bridge (expected: 7 passed)
+# WhatsApp Bridge (expected: 11 passed)
 Push-Location whatsapp-bridge; npm test; Pop-Location
 
 # Android App (expected: 69 passed, 0 lint errors)

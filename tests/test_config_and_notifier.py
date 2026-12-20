@@ -1150,3 +1150,94 @@ class TestBackupNotificationChannels:
                 )
                 is None
             ), f"Expected Discord webhook reject: {bad_webhook}"
+
+    def test_secret_redaction_bridge_ok_false_strict_urls_and_pool_reuse(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from src.notifier import get_shared_http_client
+
+        # P1-6: validate_config enforces C6 strict HTTPS on base_url, direct_movie_url, direct_cinema_url
+        for attr in ("base_url", "direct_movie_url", "direct_cinema_url"):
+            for bad_url in (
+                "http://www.district.in/movies/x",
+                "https://user@www.district.in/movies/x",
+                "https://www.district.in:0/movies/x",
+                "https://www.district.in\\@evil.com/x",
+            ):
+                c = load_config(mode="prod")
+                if attr == "base_url":
+                    c.browser.base_url = bad_url
+                else:
+                    setattr(c.target, attr, bad_url)
+                with pytest.raises(ValueError, match="https://"):
+                    validate_config(c)
+
+        # P0-4: Telegram / CallMeBot error logs redact secrets; whatsapp_bridge {ok:false} fails
+        reset_shared_http_client()
+        timeout_seen: list[object] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            timeout_seen.append(request.extensions.get("timeout"))
+            u = str(request.url)
+            if "api.telegram.org" in u:
+                return httpx.Response(401, text="Unauthorized")
+            if "callmebot.com" in u:
+                return httpx.Response(500, text="Server error")
+            if "127.0.0.1:8787" in u:
+                return httpx.Response(200, json={"ok": False, "error": "bad token=BRIDGE_SECRET_99"})
+            return httpx.Response(200, json={"ok": True})
+
+        transport = httpx.MockTransport(handler)
+        orig_client = httpx.AsyncClient
+
+        def fake_client(*args, **kwargs):
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", fake_client)
+
+        tg_req = HttpNotificationRequest(
+            channel="telegram",
+            method="POST",
+            url="https://api.telegram.org/bot999888:SECRET_TG_TOK/sendMessage",
+            json_body={"chat_id": "1", "text": "hi"},
+        )
+        wa_req = HttpNotificationRequest(
+            channel="whatsapp",
+            method="GET",
+            url="https://api.callmebot.com/whatsapp.php",
+            params={"phone": "+919876543210", "apikey": "SECRET_CMB_KEY", "text": "hi"},
+        )
+        br_req = HttpNotificationRequest(
+            channel="whatsapp_bridge",
+            method="POST",
+            url="http://127.0.0.1:8787/send",
+            json_body={"recipients": ["+919876543210"], "message": "hi"},
+        )
+
+        async def _run() -> tuple[bool, bool, bool, bool]:
+            c1 = get_shared_http_client(timeout_seconds=3.0)
+            c2 = get_shared_http_client(timeout_seconds=25.0)
+            r1 = await send_http_request(tg_req, timeout_seconds=3.0)
+            r2 = await send_http_request(wa_req, timeout_seconds=7.0)
+            r3 = await send_http_request(br_req, timeout_seconds=5.0)
+            await close_shared_http_client()
+            return (c1 is c2), r1, r2, r3
+
+        with caplog.at_level("ERROR", logger="ticket_bot.notifier"):
+            same_client, ok_tg, ok_wa, ok_br = asyncio.run(_run())
+
+        assert same_client is True
+        assert ok_tg is False
+        assert ok_wa is False
+        assert ok_br is False
+        log_text = caplog.text
+        assert "SECRET_TG_TOK" not in log_text
+        assert "/bot<REDACTED>/" in log_text
+        assert "SECRET_CMB_KEY" not in log_text
+        assert "apikey=<REDACTED>" in log_text
+        assert "BRIDGE_SECRET_99" not in log_text
+        assert "token=<REDACTED>" in log_text
+        assert timeout_seen[0]["read"] == 3.0
+        assert timeout_seen[1]["read"] == 7.0
+        assert timeout_seen[2]["read"] == 5.0

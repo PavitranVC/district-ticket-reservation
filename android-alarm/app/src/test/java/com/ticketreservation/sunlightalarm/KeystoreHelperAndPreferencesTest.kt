@@ -199,6 +199,10 @@ class KeystoreHelperAndPreferencesTest {
             "",
             AlarmPreferences.getAuthKey(sp, wrapper)
         )
+        assertTrue(
+            "hasStoredAuthKey must stay true when wrapped key fails to unwrap",
+            AlarmPreferences.hasStoredAuthKey(sp)
+        )
 
         val brokenWrapper = object : SecretKeyWrapper {
             override fun encrypt(plaintext: String): String {
@@ -215,6 +219,27 @@ class KeystoreHelperAndPreferencesTest {
         val saved = AlarmPreferences.setAuthKey(fallbackSp, TEST_MASTER_KEY, brokenWrapper)
         assertEquals(TEST_MASTER_KEY, saved)
         assertEquals(TEST_MASTER_KEY, AlarmPreferences.getAuthKey(fallbackSp, brokenWrapper))
+
+        val strictSp = InMemorySharedPreferences()
+        assertThrows(IllegalStateException::class.java) {
+            AlarmPreferences.setAuthKey(
+                strictSp,
+                TEST_MASTER_KEY,
+                brokenWrapper,
+                allowPlaintextFallback = false
+            )
+        }
+        assertNull("Strict mode must never write plaintext auth_key on Keystore failure", strictSp.getString(AlarmPreferences.KEY_AUTH_KEY, null))
+        assertFalse(AlarmPreferences.hasStoredAuthKey(strictSp))
+    }
+
+    @Test
+    fun adbPairingReceiver_enforcesShellOrRootUidOnApi34Plus() {
+        assertTrue(AdbPairingReceiver.isAuthorizedSenderUid(33, 10123))
+        assertTrue(AdbPairingReceiver.isAuthorizedSenderUid(34, android.os.Process.SHELL_UID))
+        assertTrue(AdbPairingReceiver.isAuthorizedSenderUid(35, android.os.Process.ROOT_UID))
+        assertFalse(AdbPairingReceiver.isAuthorizedSenderUid(34, 10123))
+        assertFalse(AdbPairingReceiver.isAuthorizedSenderUid(35, -1))
     }
 
     @Test

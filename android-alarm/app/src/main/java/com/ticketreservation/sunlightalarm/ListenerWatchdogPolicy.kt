@@ -19,6 +19,8 @@ object ListenerWatchdogPolicy {
     const val MAX_FAST_RETRY_ATTEMPTS = 5
     const val MAX_BACKOFF_DELAY_MS = WATCHDOG_ALARM_INTERVAL_MS
     const val SSE_READ_TIMEOUT_MS = 55_000
+    const val SSE_CATCHUP_MAX_CLOCK_SKEW_MS = 12 * 60_000L
+    const val RECONNECT_GAP_POLL_THRESHOLD_MS = 120_000L
     const val POLL_LOOKBACK_WINDOW = "15m"
     const val POLL_MAX_CLOCK_SKEW_MS = 16 * 60_000L
     const val TASK_REMOVED_ALARM_DELAY_MS = 2_000L
@@ -124,6 +126,18 @@ object ListenerWatchdogPolicy {
         if (!streamConnected || streamStale) return true
         if (keepaliveAgeMs != null && keepaliveAgeMs >= stalePollThresholdMs) return true
         return false
+    }
+
+    fun shouldRunRecoveryPollOnReconnect(
+        startupRecoveryPollDone: Boolean,
+        keepaliveAgeMs: Long?,
+        startupPollThresholdMs: Long = 25_000L,
+        reconnectGapThresholdMs: Long = RECONNECT_GAP_POLL_THRESHOLD_MS
+    ): Boolean {
+        if (!startupRecoveryPollDone) {
+            return keepaliveAgeMs == null || keepaliveAgeMs >= startupPollThresholdMs
+        }
+        return keepaliveAgeMs != null && keepaliveAgeMs > reconnectGapThresholdMs
     }
 
     fun formatBlockedStatusDetail(

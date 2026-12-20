@@ -9,6 +9,10 @@ const qrcodeTerminal = require("qrcode-terminal");
 const BRIDGE_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 const MAX_BODY_BYTES = 64 * 1024;
+const ALLOWED_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const DEFAULT_SEND_TIMEOUT_MS = 15000;
+const HTTP_HEADERS_TIMEOUT_MS = 5000;
+const HTTP_REQUEST_TIMEOUT_MS = 10000;
 const PHONE_RE = /^\+?\d{7,18}$/;
 const S_WHATSAPP_JID_RE = /^(\d{7,18})@s\.whatsapp\.net$/i;
 
@@ -104,20 +108,36 @@ function resolveOrCreateBridgeToken({
   }
 
   const resolvedPath = path.resolve(tokenFilePath);
-  if (fs.existsSync(resolvedPath)) {
+  try {
     const existing = fs.readFileSync(resolvedPath, "utf8").trim();
     if (existing) {
       return { token: existing, source: "file", filePath: resolvedPath, isNewlyGenerated: false };
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
     }
   }
 
   const generated = crypto.randomBytes(32).toString("hex");
   fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  fs.writeFileSync(resolvedPath, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
-  return { token: generated, source: "generated", filePath: resolvedPath, isNewlyGenerated: true };
+  try {
+    fs.writeFileSync(resolvedPath, `${generated}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    return { token: generated, source: "generated", filePath: resolvedPath, isNewlyGenerated: true };
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      const existing = fs.readFileSync(resolvedPath, "utf8").trim();
+      if (existing) {
+        return { token: existing, source: "file", filePath: resolvedPath, isNewlyGenerated: false };
+      }
+      throw new Error(`Bridge token file already exists but is empty: ${resolvedPath}`);
+    }
+    throw err;
+  }
 }
 
 function sendJson(res, statusCode, payload) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
@@ -197,6 +217,9 @@ function createBridgeApp(options = {}) {
   const logError = options.logError || ((msg) => console.error(msg));
   const setTimeoutFn = options.setTimeout || setTimeout;
   const clearTimeoutFn = options.clearTimeout || clearTimeout;
+  const sendTimeoutMs = Number(options.sendTimeoutMs) > 0
+    ? Number(options.sendTimeoutMs)
+    : DEFAULT_SEND_TIMEOUT_MS;
 
   const state = {
     connected: false,
@@ -222,7 +245,40 @@ function createBridgeApp(options = {}) {
     }
   }
 
+  function sendMessageWithTimeout(sock, jid, content) {
+    let timerId = null;
+    const sendPromise = new Promise((resolve, reject) => {
+      try {
+        Promise.resolve(sock.sendMessage(jid, content)).then(resolve, reject);
+      } catch (err) {
+        reject(err);
+      }
+    });
+    const timeoutPromise = new Promise((_, reject) => {
+      timerId = setTimeoutFn(() => {
+        const err = new Error(`WhatsApp sendMessage timed out after ${sendTimeoutMs}ms`);
+        err.code = "ETIMEDOUT";
+        reject(err);
+      }, sendTimeoutMs);
+      if (timerId && typeof timerId.unref === "function") {
+        timerId.unref();
+      }
+    });
+    return Promise.race([sendPromise, timeoutPromise]).finally(() => {
+      if (timerId !== null) {
+        clearTimeoutFn(timerId);
+        timerId = null;
+      }
+    });
+  }
+
   async function handleHttpRequest(req, res) {
+    const hostHeader = req.headers?.host;
+    if (typeof hostHeader !== "string" || !ALLOWED_HOST_RE.test(hostHeader)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden: invalid Host header" });
+      return;
+    }
+
     const method = String(req.method || "GET").toUpperCase();
     const pathname = String(req.url || "/").split("?")[0];
 
@@ -276,7 +332,8 @@ function createBridgeApp(options = {}) {
         return;
       }
 
-      if (!activeSock || !state.connected) {
+      const sock = activeSock;
+      if (!sock || !state.connected) {
         sendJson(res, 503, {
           ok: false,
           error: "WhatsApp WebSocket is not connected yet; scan QR under Linked Devices",
@@ -288,8 +345,16 @@ function createBridgeApp(options = {}) {
       const sent = [];
       const failed = [];
       for (const target of jids) {
+        if (!activeSock || activeSock !== sock || !state.connected || state.stopped) {
+          failed.push({
+            recipient: target.recipient,
+            jid: target.jid,
+            error: "WhatsApp WebSocket disconnected during send"
+          });
+          continue;
+        }
         try {
-          const result = await activeSock.sendMessage(target.jid, { text: message });
+          const result = await sendMessageWithTimeout(sock, target.jid, { text: message });
           sent.push({
             recipient: target.recipient,
             jid: target.jid,
@@ -326,6 +391,8 @@ function createBridgeApp(options = {}) {
       }
     });
   });
+  httpServer.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+  httpServer.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
 
   async function connectWhatsApp() {
     if (state.stopped) return null;
@@ -366,6 +433,10 @@ function createBridgeApp(options = {}) {
         logger: SILENT_LOGGER,
         ...(version ? { version } : {})
       });
+      if (state.stopped) {
+        await cleanupSocket(sock, true);
+        return null;
+      }
       activeSock = sock;
 
       const onConnectionUpdate = (update) => {
@@ -511,6 +582,15 @@ function createBridgeApp(options = {}) {
     clearReconnectTimer();
     state.connected = false;
     state.connection = "close";
+    if (activeSock) {
+      const sockToClose = activeSock;
+      activeSock = null;
+      await cleanupSocket(sockToClose, true);
+    }
+    const pendingConnect = connectInFlight;
+    if (pendingConnect) {
+      await pendingConnect.catch(() => {});
+    }
     if (activeSock) {
       const sockToClose = activeSock;
       activeSock = null;

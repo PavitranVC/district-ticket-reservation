@@ -49,18 +49,37 @@
     const clearTimeoutFn = overrides.clearTimeout || clearTimeout;
     const nowFn = overrides.now || (() => Date.now());
 
+    const FETCH_TIMEOUT_MS = 10000;
+    const REMOTE_DEBOUNCE_MS = 300;
+    let isShutdown = false;
+
     let pollTimerId = null;
     let scheduledPollCadence = null;
     let activeCycleToken = 0;
 
     let remoteEventSource = null;
     let remoteReconnectTimerId = null;
+    let remoteDebounceTimerId = null;
     let remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
     let activeRemoteKey = "";
+    let activeRemoteTopic = "";
+    let lastRemoteEventId = "";
+    let remoteCmdQueue = Promise.resolve();
     const seenRemoteIds = new Set();
     const remoteReplayCache = cryptoAuth ? cryptoAuth.createNonceReplayCache({ maxSize: 256 }) : null;
     const pendingAlertTasks = new Set();
     let logQueue = Promise.resolve();
+    let cachedLogs = [];
+    let logsLoaded = false;
+
+    function redactSecretsSafe(value) {
+      if (multiNotifier && typeof multiNotifier.redactSecrets === "function") {
+        return multiNotifier.redactSecrets(value);
+      }
+      return String(value ?? "")
+        .replace(/\/bot[^/\s?#]+/gi, "/bot<REDACTED>")
+        .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>");
+    }
 
     const runtimeState = {
       status: "IDLE",
@@ -97,18 +116,22 @@
 
     function appendLog(message, level = "info") {
       if (!browserApi || !browserApi.storage || !browserApi.storage.local) return Promise.resolve();
+      const safeMessage = redactSecretsSafe(message);
       const task = logQueue
         .then(async () => {
-          const stored = await browserApi.storage.local.get("watcherLogs");
-          const logs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs : [];
-          logs.push({ time: formatTimeStamp(), level, message });
-          if (logs.length > 80) {
-            logs.splice(0, logs.length - 80);
+          if (!logsLoaded) {
+            const stored = await browserApi.storage.local.get("watcherLogs");
+            cachedLogs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs.slice(-80) : [];
+            logsLoaded = true;
           }
-          await browserApi.storage.local.set({ watcherLogs: logs });
+          cachedLogs.push({ time: formatTimeStamp(), level, message: safeMessage });
+          if (cachedLogs.length > 80) {
+            cachedLogs.splice(0, cachedLogs.length - 80);
+          }
+          await browserApi.storage.local.set({ watcherLogs: cachedLogs.slice() });
         })
         .catch((err) => {
-          console.warn("[DistrictWatcher] appendLog failed:", err);
+          console.warn("[DistrictWatcher] appendLog failed:", redactSecretsSafe(err && err.message ? err.message : err));
         });
       logQueue = task;
       return task;
@@ -127,6 +150,7 @@
     }
 
     async function flushPendingAlerts() {
+      await remoteCmdQueue;
       while (pendingAlertTasks.size > 0) {
         await Promise.allSettled(Array.from(pendingAlertTasks));
       }
@@ -171,8 +195,16 @@
       }
     }
 
+    function clearRemoteDebounceTimer() {
+      if (remoteDebounceTimerId !== null) {
+        clearTimeoutFn(remoteDebounceTimerId);
+        remoteDebounceTimerId = null;
+      }
+    }
+
     function closeRemoteEventSource() {
       clearRemoteReconnectTimer();
+      clearRemoteDebounceTimer();
       if (remoteEventSource) {
         try {
           remoteEventSource.onopen = null;
@@ -244,13 +276,37 @@
       }
 
       const url = `${server}/${encodeURIComponent(topic)}`;
-      const resp = await fetchFn(url, {
+      const fetchOpts = {
         method: "POST",
         headers,
         body: wireBody
-      });
-      if (!resp.ok) {
-        throw new Error(`ntfy HTTP ${resp.status}`);
+      };
+      let controller = null;
+      let timeoutId = null;
+      if (typeof AbortController === "function") {
+        controller = new AbortController();
+        timeoutId = setTimeoutFn(() => {
+          try { controller.abort(); } catch (_) {}
+        }, FETCH_TIMEOUT_MS);
+        if (timeoutId && typeof timeoutId.unref === "function") {
+          timeoutId.unref();
+        }
+        fetchOpts.signal = controller.signal;
+      }
+      try {
+        const resp = await fetchFn(url, fetchOpts);
+        if (!resp || !resp.ok) {
+          throw new Error(`ntfy HTTP ${resp ? resp.status : "unknown"}`);
+        }
+      } catch (err) {
+        const rawMsg = err && err.name === "AbortError"
+          ? `ntfy request timed out after ${FETCH_TIMEOUT_MS}ms`
+          : (err && err.message ? err.message : String(err || "ntfy request failed"));
+        throw new Error(redactSecretsSafe(rawMsg));
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeoutFn(timeoutId);
+        }
       }
       return url;
     }
@@ -421,13 +477,133 @@
       return { snapshot, newEvents, insights };
     }
 
-    async function ensureWatcherTab(targetUrl) {
+    function urlsMatch(actual, expected) {
+      const a = String(actual || "").split("#")[0].trim();
+      const b = String(expected || "").split("#")[0].trim();
+      return Boolean(a && b && a === b);
+    }
+
+    function createTabLoadWaiter(tabId, timeoutMs = 25000, { targetUrl = null, oldUrl = null, requireTransition = false } = {}) {
+      let settled = false;
+      let sawLoading = false;
+      let sawTargetUrl = false;
+      let timer = null;
+      let resolveFn = null;
+      let rejectFn = null;
+
+      function cleanup() {
+        if (timer !== null) {
+          clearTimeoutFn(timer);
+          timer = null;
+        }
+        browserApi.tabs.onUpdated.removeListener(onUpdated);
+        browserApi.tabs.onRemoved.removeListener(onRemoved);
+      }
+
+      function settleResolve() {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveFn();
+      }
+
+      function settleReject(err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectFn(err);
+      }
+
+      function onUpdated(updatedTabId, changeInfo, tabInfo) {
+        if (updatedTabId !== tabId || settled) return;
+        if (changeInfo && changeInfo.status === "loading") {
+          sawLoading = true;
+        }
+        if (targetUrl) {
+          const nextUrl = (changeInfo && changeInfo.url) || (tabInfo && tabInfo.url) || "";
+          if (nextUrl && urlsMatch(nextUrl, targetUrl) && (!oldUrl || !urlsMatch(oldUrl, targetUrl) || sawLoading)) {
+            sawTargetUrl = true;
+          }
+        }
+        if (changeInfo && changeInfo.status === "complete") {
+          if (!requireTransition || sawLoading || sawTargetUrl) {
+            settleResolve();
+          }
+        }
+      }
+
+      function onRemoved(removedTabId) {
+        if (removedTabId !== tabId || settled) return;
+        runtimeState.tabId = null;
+        settleReject(new Error("District watcher tab was closed."));
+      }
+
+      const promise = new Promise((resolve, reject) => {
+        resolveFn = resolve;
+        rejectFn = reject;
+
+        timer = setTimeoutFn(() => {
+          settleReject(new Error("Timed out waiting for District tab to finish loading."));
+        }, timeoutMs);
+
+        browserApi.tabs.onUpdated.addListener(onUpdated);
+        browserApi.tabs.onRemoved.addListener(onRemoved);
+
+        if (!requireTransition) {
+          browserApi.tabs.get(tabId).then((tab) => {
+            if (!settled && tab && tab.status === "complete" && (!targetUrl || sawLoading || urlsMatch(tab.url, targetUrl))) {
+              settleResolve();
+            }
+          }).catch((err) => {
+            settleReject(err);
+          });
+        }
+      });
+
+      return {
+        promise,
+        cancel() {
+          if (settled) return;
+          settled = true;
+          cleanup();
+        }
+      };
+    }
+
+    async function navigateTabAndWait(tabId, targetUrl, timeoutMs = 25000, oldUrl = null) {
+      const waiter = createTabLoadWaiter(tabId, timeoutMs, {
+        targetUrl,
+        oldUrl,
+        requireTransition: true
+      });
+      waiter.promise.catch(() => {});
+      try {
+        await browserApi.tabs.update(tabId, { url: targetUrl });
+      } catch (err) {
+        waiter.cancel();
+        throw err;
+      }
+      await waiter.promise;
+    }
+
+    async function ensureWatcherTab(targetUrl, timeoutMs = 25000) {
       if (runtimeState.tabId !== null) {
         try {
           const existing = await browserApi.tabs.get(runtimeState.tabId);
           if (existing && existing.id !== undefined) {
-            await browserApi.tabs.update(existing.id, { url: targetUrl });
-            return existing.id;
+            const waiter = createTabLoadWaiter(existing.id, timeoutMs, {
+              targetUrl,
+              oldUrl: existing.url || null,
+              requireTransition: true
+            });
+            waiter.promise.catch(() => {});
+            try {
+              await browserApi.tabs.update(existing.id, { url: targetUrl });
+            } catch (updateErr) {
+              waiter.cancel();
+              throw updateErr;
+            }
+            return { tabId: existing.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
           }
         } catch (err) {
           console.debug("[DistrictWatcher] Previously tracked tab no longer exists:", err);
@@ -440,8 +616,19 @@
         if (existingDistrictTabs && existingDistrictTabs.length > 0) {
           const tab = existingDistrictTabs[0];
           runtimeState.tabId = tab.id;
-          await browserApi.tabs.update(tab.id, { url: targetUrl });
-          return tab.id;
+          const waiter = createTabLoadWaiter(tab.id, timeoutMs, {
+            targetUrl,
+            oldUrl: tab.url || null,
+            requireTransition: true
+          });
+          waiter.promise.catch(() => {});
+          try {
+            await browserApi.tabs.update(tab.id, { url: targetUrl });
+          } catch (updateErr) {
+            waiter.cancel();
+            throw updateErr;
+          }
+          return { tabId: tab.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
         }
       } catch (err) {
         console.warn("[DistrictWatcher] Tab query failed; creating new tab:", err);
@@ -449,61 +636,12 @@
 
       const created = await browserApi.tabs.create({ url: targetUrl, active: true });
       runtimeState.tabId = created.id;
-      return created.id;
+      const waiter = createTabLoadWaiter(created.id, timeoutMs, { targetUrl, requireTransition: false });
+      return { tabId: created.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
     }
 
-    function waitForTabComplete(tabId, timeoutMs = 25000) {
-      return new Promise((resolve, reject) => {
-        let settled = false;
-
-        function cleanup() {
-          clearTimeoutFn(timer);
-          browserApi.tabs.onUpdated.removeListener(onUpdated);
-          browserApi.tabs.onRemoved.removeListener(onRemoved);
-        }
-
-        const timer = setTimeoutFn(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(new Error("Timed out waiting for District tab to finish loading."));
-        }, timeoutMs);
-
-        function onUpdated(updatedTabId, changeInfo) {
-          if (updatedTabId !== tabId) return;
-          if (changeInfo.status === "complete") {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            resolve();
-          }
-        }
-
-        function onRemoved(removedTabId) {
-          if (removedTabId !== tabId || settled) return;
-          settled = true;
-          cleanup();
-          runtimeState.tabId = null;
-          reject(new Error("District watcher tab was closed."));
-        }
-
-        browserApi.tabs.onUpdated.addListener(onUpdated);
-        browserApi.tabs.onRemoved.addListener(onRemoved);
-
-        browserApi.tabs.get(tabId).then((tab) => {
-          if (!settled && tab && tab.status === "complete") {
-            settled = true;
-            cleanup();
-            resolve();
-          }
-        }).catch((err) => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            reject(err);
-          }
-        });
-      });
+    function waitForTabComplete(tabId, timeoutMs = 25000, options = {}) {
+      return createTabLoadWaiter(tabId, timeoutMs, options).promise;
     }
 
     async function sendTabMessageWithRetry(tabId, payload, maxAttempts = 12, shouldAbort = null) {
@@ -920,8 +1058,7 @@
           return { done: false, note: "Blocked untrusted navigation URL" };
         }
         await appendLog(`${res.detail || "Navigating"} -> ${res.url}`, "info");
-        await browserApi.tabs.update(tabId, { url: res.url });
-        await waitForTabComplete(tabId, 25000);
+        await navigateTabAndWait(tabId, res.url, 25000);
         if (cycleToken !== activeCycleToken) return { done: true };
         const nextRes = await sendTabMessageWithRetry(
           tabId,
@@ -944,9 +1081,10 @@
             await appendLog(`Blocked seat-map navigation to untrusted URL: ${res.url}`, "warn");
             return { done: false, note: "Blocked untrusted seat-map URL" };
           }
-          await browserApi.tabs.update(tabId, { url: res.url });
+          await navigateTabAndWait(tabId, res.url, 20000);
+        } else {
+          await waitForTabComplete(tabId, 20000);
         }
-        await waitForTabComplete(tabId, 20000);
         if (cycleToken !== activeCycleToken) return { done: true };
         const seatRes = await sendTabMessageWithRetry(
           tabId,
@@ -1108,9 +1246,13 @@
         nextPollAt: null
       });
 
-      tabId = await ensureWatcherTab(url);
-      if (cycleToken !== activeCycleToken) return { done: true };
-      await waitForTabComplete(tabId, 25000);
+      const nav = await ensureWatcherTab(url, 25000);
+      tabId = nav.tabId;
+      if (cycleToken !== activeCycleToken) {
+        if (nav.cancelWait) nav.cancelWait();
+        return { done: true };
+      }
+      await nav.loadPromise;
       if (cycleToken !== activeCycleToken) return { done: true };
 
       try {
@@ -1363,6 +1505,7 @@
       }
 
       if (parsed.id) {
+        lastRemoteEventId = parsed.id;
         if (seenRemoteIds.has(parsed.id)) {
           return { ok: false, duplicate: true };
         }
@@ -1462,6 +1605,7 @@
     }
 
     function connectRemoteSse(norm, cmdTopic) {
+      if (isShutdown) return;
       closeRemoteEventSource();
       if (!isStrictHttpsUrl(norm.ntfyServer)) {
         syncRemoteState({
@@ -1471,7 +1615,8 @@
         });
         return;
       }
-      const url = `${norm.ntfyServer}/${encodeURIComponent(cmdTopic)}/sse`;
+      const sinceParam = encodeURIComponent(lastRemoteEventId || "30s");
+      const url = `${norm.ntfyServer}/${encodeURIComponent(cmdTopic)}/sse?since=${sinceParam}`;
       syncRemoteState({
         status: "CONNECTING",
         commandTopic: cmdTopic,
@@ -1494,11 +1639,24 @@
 
         es.onmessage = (event) => {
           if (remoteEventSource !== es) return;
-          handleRemoteSseMessage(event && event.data);
+          if (event && typeof event.lastEventId === "string" && event.lastEventId.trim()) {
+            lastRemoteEventId = event.lastEventId.trim();
+          }
+          const rawData = event && event.data;
+          remoteCmdQueue = remoteCmdQueue
+            .then(() => {
+              if (remoteEventSource !== es || isShutdown) return undefined;
+              return handleRemoteSseMessage(rawData);
+            })
+            .catch((err) => {
+              const msg = redactSecretsSafe(err && err.message ? err.message : String(err || "Remote command error"));
+              console.warn("[DistrictWatcher] Remote SSE command error:", msg);
+              return appendLog(`Remote SSE command error: ${msg}`, "error");
+            });
         };
 
         es.onerror = () => {
-          if (remoteEventSource !== es) return;
+          if (remoteEventSource !== es || isShutdown) return;
           closeRemoteEventSource();
           const currentCfg = normalizeConfig(runtimeState.activeConfig || norm);
           const stillCmdTopic = holdHygiene.getCommandTopic(currentCfg.ntfyTopic);
@@ -1516,6 +1674,8 @@
           });
           clearRemoteReconnectTimer();
           remoteReconnectTimerId = setTimeoutFn(() => {
+            remoteReconnectTimerId = null;
+            if (isShutdown) return;
             const latestCfg = normalizeConfig(runtimeState.activeConfig || currentCfg);
             const latestTopic = holdHygiene.getCommandTopic(latestCfg.ntfyTopic);
             const latestKey = latestCfg.authKey || latestCfg.remotePin;
@@ -1525,7 +1685,7 @@
           }, delayMs);
         };
       } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
+        const msg = redactSecretsSafe(err && err.message ? err.message : String(err));
         syncRemoteState({
           status: "ERROR",
           commandTopic: cmdTopic,
@@ -1534,7 +1694,8 @@
       }
     }
 
-    function ensureRemoteListener(config) {
+    function ensureRemoteListener(config, { debounceMs = 0 } = {}) {
+      if (isShutdown) return;
       const norm = normalizeConfig(config || runtimeState.activeConfig || DEFAULT_CONFIG);
       const cmdTopic = holdHygiene.getCommandTopic(norm.ntfyTopic);
       const activeKey = norm.authKey || norm.remotePin;
@@ -1548,6 +1709,8 @@
 
       if (!canListen) {
         activeRemoteKey = "";
+        activeRemoteTopic = "";
+        lastRemoteEventId = "";
         closeRemoteEventSource();
         syncRemoteState({
           status: norm.remoteControlEnabled && activeKey && cmdTopic && !isStrictHttpsUrl(norm.ntfyServer) ? "ERROR" : "OFF",
@@ -1560,10 +1723,34 @@
       }
 
       const nextKey = `${norm.ntfyServer}|${cmdTopic}|${activeKey}`;
-      if (remoteEventSource && activeRemoteKey === nextKey && remoteEventSource.readyState !== 2) {
+      if (
+        activeRemoteKey === nextKey &&
+        (remoteReconnectTimerId !== null || (remoteEventSource && remoteEventSource.readyState !== 2))
+      ) {
+        clearRemoteDebounceTimer();
         return;
       }
 
+      clearRemoteDebounceTimer();
+      if (debounceMs > 0) {
+        remoteDebounceTimerId = setTimeoutFn(() => {
+          remoteDebounceTimerId = null;
+          if (isShutdown) return;
+          if (activeRemoteTopic !== cmdTopic) {
+            lastRemoteEventId = "";
+            activeRemoteTopic = cmdTopic;
+          }
+          activeRemoteKey = nextKey;
+          remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
+          connectRemoteSse(norm, cmdTopic);
+        }, debounceMs);
+        return;
+      }
+
+      if (activeRemoteTopic !== cmdTopic) {
+        lastRemoteEventId = "";
+        activeRemoteTopic = cmdTopic;
+      }
       activeRemoteKey = nextKey;
       remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
       connectRemoteSse(norm, cmdTopic);
@@ -1680,6 +1867,7 @@
     }
 
     async function init() {
+      isShutdown = false;
       if (!browserApi || !browserApi.runtime) return;
 
       browserApi.runtime.onMessage.addListener((message) => {
@@ -1690,10 +1878,16 @@
       if (browserApi.storage && browserApi.storage.onChanged) {
         browserApi.storage.onChanged.addListener((changes, area) => {
           if (area !== "local") return;
+          if (changes.watcherLogs) {
+            cachedLogs = Array.isArray(changes.watcherLogs.newValue)
+              ? changes.watcherLogs.newValue.slice(-80)
+              : [];
+            logsLoaded = true;
+          }
           if (changes.watcherConfig && changes.watcherConfig.newValue) {
             const updatedCfg = normalizeConfig(changes.watcherConfig.newValue);
             runtimeState.activeConfig = updatedCfg;
-            ensureRemoteListener(updatedCfg);
+            ensureRemoteListener(updatedCfg, { debounceMs: REMOTE_DEBOUNCE_MS });
           }
         });
       }
@@ -1708,7 +1902,9 @@
       });
 
       if (browserApi.storage && browserApi.storage.local) {
-        const stored = await browserApi.storage.local.get(["watcherConfig", "seenNonces"]);
+        const stored = await browserApi.storage.local.get(["watcherConfig", "seenNonces", "watcherLogs"]);
+        cachedLogs = Array.isArray(stored.watcherLogs) ? stored.watcherLogs.slice(-80) : [];
+        logsLoaded = true;
         if (remoteReplayCache && Array.isArray(stored.seenNonces)) {
           remoteReplayCache.seed(stored.seenNonces);
         }
@@ -1724,9 +1920,11 @@
     }
 
     function shutdown() {
+      isShutdown = true;
       clearPollTimer();
       activeCycleToken += 1;
       activeRemoteKey = "";
+      activeRemoteTopic = "";
       closeRemoteEventSource();
     }
 

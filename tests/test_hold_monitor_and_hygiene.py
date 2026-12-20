@@ -169,6 +169,31 @@ class TestCheckoutHoldStateDetection:
         )
         assert ext_expired == "EXPIRED"
 
+        # C2: External confirmation / order-summary and empty District order-summary never false-BOOKED
+        bank_state, _ = evaluate_checkout_hold_state(
+            url="https://acs.bank.in/3ds/confirmation",
+            body_text="Authentication successful",
+            now_monotonic=10.0,
+            hold_deadline_monotonic=500.0,
+        )
+        assert bank_state == "EXTERNAL_PAYMENT"
+
+        gw_state, _ = evaluate_checkout_hold_state(
+            url="https://pay.gw.in/order-summary",
+            body_text="",
+            now_monotonic=10.0,
+            hold_deadline_monotonic=500.0,
+        )
+        assert gw_state == "EXTERNAL_PAYMENT"
+
+        empty_district_summary, _ = evaluate_checkout_hold_state(
+            url="https://www.district.in/order-summary",
+            body_text="   ",
+            now_monotonic=10.0,
+            hold_deadline_monotonic=500.0,
+        )
+        assert empty_district_summary == "ACTIVE"
+
 
 class TestTriangularJitterAndBackoff:
     def test_triangular_jitter_bounds_and_human_pause(self) -> None:
@@ -254,9 +279,9 @@ class TestBookingLoopIntegrationMocks:
                 self.goto_calls += 1
                 self.url = url
                 events.append(f"goto:{self.goto_calls}")
-                # Cycle 1: 429 rate-limit; Cycle 2 & 3: healthy movie page
+                # Cycle 1: 503 transient server error (triggers backoff); Cycle 2 & 3: healthy movie page
                 if self.goto_calls == 1:
-                    return type("Resp", (), {"status": 429})()
+                    return type("Resp", (), {"status": 503})()
                 return type("Resp", (), {"status": 200})()
 
             async def evaluate(self, script: str):
@@ -569,3 +594,150 @@ class TestBookingLoopIntegrationMocks:
         assert "Hold expired" in res.reason
         assert len(ntfy_calls) == 1
         assert "SEAT LOCKED" in ntfy_calls[0]
+
+    def test_http_403_429_triggers_captcha_alert_and_checkout_failure_distinction(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        from src.matcher import MatchedShowtime, ShowtimeCandidate
+        from src.seat_scorer import SeatSelectionResult
+
+        cfg = load_config(mode="demo")
+        cfg.browser.profile_dir = str(tmp_path / "ff4")
+        cfg.browser.headless = True
+        cfg.safety.save_screenshots = False
+
+        class BlockPage:
+            url = cfg.target.direct_movie_url or "https://www.district.in/movies/dune-MV207332"
+
+            def set_default_navigation_timeout(self, _ms: int) -> None:
+                pass
+
+            def set_default_timeout(self, _ms: int) -> None:
+                pass
+
+            async def goto(self, url: str, **_kw):
+                self.url = url
+                return type("Resp", (), {"status": 429})()
+
+            async def evaluate(self, _script: str):
+                return None
+
+        class BlockContext:
+            pages = [BlockPage()]
+
+            async def close(self) -> None:
+                pass
+
+        class FakePW:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_a):
+                pass
+
+        alerts: list[str] = []
+
+        async def fake_send(payload) -> bool:
+            alerts.append(payload.headers["Title"])
+            return True
+
+        async def fake_launch(*_a, **_kw):
+            return BlockContext()
+
+        monkeypatch.setattr("src.district_bot.async_playwright", lambda: FakePW())
+        monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.district_bot.send_ntfy", fake_send)
+
+        with pytest.raises(RuntimeError, match="HTTP 429"):
+            asyncio.run(run_booking_loop(cfg, once=True))
+        assert any("CAPTCHA" in t for t in alerts)
+
+        # OTP login failure sends LOGIN REQUIRED (not CAPTCHA); seat-taken retries next cycle when not once
+        class ProceedFailPage(BlockPage):
+            def __init__(self) -> None:
+                self.url = cfg.target.direct_movie_url or "https://www.district.in/movies/dune-MV207332"
+
+            def locator(self, _sel: str):
+                loc = type("Loc", (), {})()
+                loc.first = loc
+                async def _noop():
+                    pass
+                loc.scroll_into_view_if_needed = _noop
+                loc.click = _noop
+                return loc
+
+            async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                pass
+
+            async def evaluate(self, script: str):
+                if "edgesuite" in script:
+                    return None
+                if "rate_limit" in script:
+                    return {"rate_limit": False, "empty_hydration": False}
+                if "data-bot-date-idx" in script:
+                    return [{"dom_idx": 0, "text": "Sun 20 Dec", "href": "", "is_active": True}]
+                if "document.querySelector('h1')" in script:
+                    return "Dune: Part Three"
+                return ""
+
+            async def goto(self, url: str, **_kw):
+                self.url = url
+                return type("Resp", (), {"status": 200})()
+
+        class ProceedFailContext:
+            pages = [ProceedFailPage()]
+
+            async def close(self) -> None:
+                pass
+
+        async def fake_launch_pf(*_a, **_kw):
+            return ProceedFailContext()
+
+        async def fake_shows(_p, _c):
+            return [
+                MatchedShowtime(
+                    ShowtimeCandidate("11:00 PM", "IMAX 2D", "PVR Palazzo", "11:00 PM", True, 0),
+                    1380,
+                    0,
+                    True,
+                )
+            ]
+
+        async def fake_seats(_p, _c):
+            seat = RawSeat("bot-seat-1", "H10", 100, 100, 30, 30, True, "H", "ELITE", "")
+            return SeatSelectionResult(
+                ScoredSeat(seat, 1, "middle_center", 0.55, 0.5, 500.0), [], 10, 5, 0, 0, "bottom"
+            )
+
+        monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch_pf)
+        monkeypatch.setattr("src.district_bot._find_matching_showtimes", fake_shows)
+        monkeypatch.setattr("src.district_bot._extract_and_score_seats", fake_seats)
+
+        async def fake_sleep(_s: float) -> None:
+            pass
+
+        monkeypatch.setattr("src.district_bot.asyncio.sleep", fake_sleep)
+
+        # Case A: OTP login requested
+        alerts.clear()
+        async def fake_proceed_otp(_p, _c):
+            return False, "District requested OTP login at Proceed (run --login to refresh ./ff_profile)."
+        monkeypatch.setattr("src.district_bot._proceed_to_checkout_stop", fake_proceed_otp)
+        otp_res = asyncio.run(run_booking_loop(cfg, once=True))
+        assert otp_res.success is False
+        assert alerts == ["LOGIN REQUIRED (DEMO)"]
+
+        # Case B: Seat taken retries on next cycle when not once (no CAPTCHA alert!)
+        alerts.clear()
+        proceed_calls = {"n": 0}
+        async def fake_proceed_taken(page, _c):
+            proceed_calls["n"] += 1
+            if proceed_calls["n"] == 1:
+                return False, "Seat selection rejected by District: seat no longer available"
+            page.url = "https://www.district.in/checkout/ok"
+            return True, "Seat locked at checkout/payment screen."
+        monkeypatch.setattr("src.district_bot._proceed_to_checkout_stop", fake_proceed_taken)
+        retry_res = asyncio.run(run_booking_loop(cfg, once=False, wait_on_lock=False))
+        assert retry_res.success is True
+        assert proceed_calls["n"] == 2
+        assert all("CAPTCHA" not in t for t in alerts)

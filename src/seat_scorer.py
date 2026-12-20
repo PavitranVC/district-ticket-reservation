@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import math
 import re
 
 from src.config import SeatSelectionConfig, normalize_preferred_rows
@@ -79,34 +81,33 @@ class SeatSelectionResult:
     screen_position: str
 
 
-def _build_excluded_pattern(excluded_tiers: list[str]) -> re.Pattern[str] | None:
-    tokens: list[str] = []
-    for raw in excluded_tiers:
-        cleaned = raw.strip().lower()
-        if not cleaned:
-            continue
-        escaped = re.escape(cleaned)
-        if cleaned == "recliner":
-            tokens.append(r"recliners?")
-        else:
-            tokens.append(escaped)
-    if not tokens:
+@lru_cache(maxsize=32)
+def _compile_excluded_pattern(tiers_key: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not tiers_key:
         return None
+    tokens = [r"recliners?" if cleaned == "recliner" else re.escape(cleaned) for cleaned in tiers_key]
     return re.compile(r"\b(?:" + "|".join(tokens) + r")\b", re.IGNORECASE)
 
 
-def is_excluded_seat(seat: RawSeat, excluded_tiers: list[str]) -> bool:
-    """Return True if seat belongs to an excluded tier such as Box, VIP, or Recliner."""
-    pattern = _build_excluded_pattern(excluded_tiers)
+def _build_excluded_pattern(excluded_tiers: list[str]) -> re.Pattern[str] | None:
+    tiers_key = tuple(raw.strip().lower() for raw in excluded_tiers if raw and raw.strip())
+    return _compile_excluded_pattern(tiers_key)
+
+
+def _matches_excluded_pattern(seat: RawSeat, pattern: re.Pattern[str] | None) -> bool:
     if pattern is None:
         return False
-
     # Inspect human-facing tier/row/seat labels and semantic attributes,
     # deliberately avoiding arbitrary CSS layout classes like 'flexbox' or 'seat-box'.
     text_fields = " ".join(
         part for part in (seat.tier_label, seat.row_label, seat.label, seat.semantic_attrs) if part
     )
     return bool(pattern.search(text_fields))
+
+
+def is_excluded_seat(seat: RawSeat, excluded_tiers: list[str]) -> bool:
+    """Return True if seat belongs to an excluded tier such as Box, VIP, or Recliner."""
+    return _matches_excluded_pattern(seat, _build_excluded_pattern(excluded_tiers))
 
 
 def _extract_row_label(seat: RawSeat) -> str:
@@ -159,33 +160,75 @@ def select_best_seat(
             screen_position="top",
         )
 
-    screen_pos = infer_screen_position(seats, screen)
     preferred_rows = normalize_preferred_rows(cfg.preferred_rows)
     preferred_index_map = {row: idx for idx, row in enumerate(preferred_rows)}
+    excluded_pattern = _build_excluded_pattern(cfg.excluded_tiers)
 
-    non_excluded_all = [s for s in seats if not is_excluded_seat(s, cfg.excluded_tiers)]
-    geometry_pool = non_excluded_all if non_excluded_all else seats
+    ne_min_x = ne_min_y = math.inf
+    ne_max_x = ne_max_y = -math.inf
+    all_min_x = all_min_y = math.inf
+    all_max_x = all_max_y = -math.inf
+    has_non_excluded = False
+    available_seats_seen = 0
+    excluded_tier_count = 0
+    candidates_to_score: list[RawSeat] = []
 
-    min_cx = min(s.center_x for s in geometry_pool)
-    max_cx = max(s.center_x for s in geometry_pool)
-    min_cy = min(s.center_y for s in geometry_pool)
-    max_cy = max(s.center_y for s in geometry_pool)
+    for seat in seats:
+        cx = seat.center_x
+        cy = seat.center_y
+        if cx < all_min_x:
+            all_min_x = cx
+        if cx > all_max_x:
+            all_max_x = cx
+        if cy < all_min_y:
+            all_min_y = cy
+        if cy > all_max_y:
+            all_max_y = cy
+
+        is_ex = _matches_excluded_pattern(seat, excluded_pattern)
+        if not is_ex:
+            has_non_excluded = True
+            if cx < ne_min_x:
+                ne_min_x = cx
+            if cx > ne_max_x:
+                ne_max_x = cx
+            if cy < ne_min_y:
+                ne_min_y = cy
+            if cy > ne_max_y:
+                ne_max_y = cy
+
+        if seat.is_available:
+            available_seats_seen += 1
+            if is_ex:
+                excluded_tier_count += 1
+            else:
+                candidates_to_score.append(seat)
+
+    screen_pos = "top"
+    if screen is not None and screen.position in {"top", "bottom"}:
+        mid_cy = (all_min_y + all_max_y) / 2.0
+        if screen.center_y > mid_cy:
+            screen_pos = "bottom"
+        elif screen.center_y < mid_cy:
+            screen_pos = "top"
+        else:
+            screen_pos = screen.position
+
+    if has_non_excluded:
+        min_cx, max_cx, min_cy, max_cy = ne_min_x, ne_max_x, ne_min_y, ne_max_y
+    else:
+        min_cx, max_cx, min_cy, max_cy = all_min_x, all_max_x, all_min_y, all_max_y
 
     span_x = max_cx - min_cx
     span_y = max_cy - min_cy
 
-    available_seats = [s for s in seats if s.is_available]
-    excluded_tier_count = 0
     excluded_wall_count = 0
     ranked: list[ScoredSeat] = []
 
     wall_min = cfg.outer_wall_exclude_ratio
     wall_max = 1.0 - cfg.outer_wall_exclude_ratio
 
-    for seat in available_seats:
-        if is_excluded_seat(seat, cfg.excluded_tiers):
-            excluded_tier_count += 1
-            continue
+    for seat in candidates_to_score:
 
         col_ratio = 0.5 if span_x < 1.0 else (seat.center_x - min_cx) / span_x
         col_ratio = max(0.0, min(1.0, col_ratio))
@@ -272,7 +315,7 @@ def select_best_seat(
         winner=winner,
         ranked_candidates=ranked,
         total_seats_seen=total_seats,
-        available_seats_seen=len(available_seats),
+        available_seats_seen=available_seats_seen,
         excluded_tier_count=excluded_tier_count,
         excluded_wall_count=excluded_wall_count,
         screen_position=screen_pos,
@@ -282,40 +325,51 @@ def select_best_seat(
 # Executed inside a single fast page.evaluate() pass on District seat-map DOMs.
 SINGLE_PASS_SEAT_EXTRACT_JS = r"""
 () => {
-  // Clean up any prior bot attributes from earlier checks
-  document.querySelectorAll('[data-bot-seat-id]').forEach(el => el.removeAttribute('data-bot-seat-id'));
+  const scrollX = window.scrollX || 0;
+  const scrollY = window.scrollY || 0;
+  const geomCache = new Map();
 
-  const isVisible = (el) => {
-    if (!el) return false;
+  const readGeom = (el) => {
+    if (!el) return null;
+    if (geomCache.has(el)) return geomCache.get(el);
     const style = window.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
-      return false;
+      geomCache.set(el, null);
+      return null;
     }
     const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4;
+    const entry = { style, r, visible: r.width > 4 && r.height > 4 };
+    geomCache.set(el, entry);
+    return entry;
   };
 
+  const isVisible = (el) => {
+    const g = readGeom(el);
+    return Boolean(g && g.visible);
+  };
+
+  // PASS 1: Pure DOM / style / geometry reads (zero attribute writes before reads finish).
   // 1. Detect SCREEN indicator geometry (top vs bottom — District PVR Palazzo places "SCREEN THIS WAY" at bottom)
   let screen = null;
   const screenKeywords = /screen\s*(this\s*way|here)?/i;
-  const screenCandidates = Array.from(document.querySelectorAll('div, span, p, text, svg, header, footer'))
-    .filter(el => {
-      if (!isVisible(el)) return false;
-      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!txt || txt.length > 45) return false;
-      return screenKeywords.test(txt) || /all\s*eyes\s*this\s*way/i.test(txt);
-    });
+  const allEyesRegex = /all\s*eyes\s*this\s*way/i;
+  const screenCandidates = [];
+  for (const el of document.querySelectorAll('div, span, p, text, svg, header, footer')) {
+    const rawTxt = el.textContent || '';
+    if (!rawTxt || rawTxt.length > 90) continue;
+    const txt = rawTxt.replace(/\s+/g, ' ').trim();
+    if (!txt || txt.length > 45) continue;
+    if (!screenKeywords.test(txt) && !allEyesRegex.test(txt)) continue;
+    const g = readGeom(el);
+    if (!g || !g.visible) continue;
+    screenCandidates.push({ r: g.r, area: g.r.width * g.r.height });
+  }
   if (screenCandidates.length > 0) {
-    screenCandidates.sort((a, b) => {
-      const ra = a.getBoundingClientRect();
-      const rb = b.getBoundingClientRect();
-      return (ra.width * ra.height) - (rb.width * rb.height);
-    });
-    const bestScreen = screenCandidates[0];
-    const sr = bestScreen.getBoundingClientRect();
+    screenCandidates.sort((a, b) => a.area - b.area);
+    const sr = screenCandidates[0].r;
     screen = {
-      x: sr.left + window.scrollX,
-      y: sr.top + window.scrollY,
+      x: sr.left + scrollX,
+      y: sr.top + scrollY,
       width: sr.width,
       height: sr.height,
       position: 'top',
@@ -324,20 +378,22 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
 
   // 2. Collect tier/category headers vertically (e.g., "ELITE : ₹508.34", "RECLINER : ₹850")
   const tierHeaderRegex = /\b(recliners?|vip|box|royal|prime|classic|executive|club|normal|gold|silver|platinum|elite|imax|lounge|balcony)\b/i;
+  const statusWordRegex = /^(available|selected|booked|sold|occupied)$/i;
   const tierHeaders = [];
   const seenHeaderTexts = new Set();
   const mapRoot = document.querySelector('[class*="seatLayoutContainer" i], [class*="seatLayoutWrap" i]') || document.body;
 
   mapRoot.querySelectorAll('h1, h2, h3, h4, h5, p, span, div').forEach(el => {
-    if (!isVisible(el)) return;
-    if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
     if (el.children.length > 3) return;
-    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const rawTxt = el.textContent || '';
+    if (!rawTxt || rawTxt.length > 140) return;
+    const txt = rawTxt.replace(/\s+/g, ' ').trim();
     if (!txt || txt.length > 75) return;
-    if (!tierHeaderRegex.test(txt)) return;
-    if (/^(available|selected|booked|sold|occupied)$/i.test(txt)) return;
-    const rect = el.getBoundingClientRect();
-    const absY = rect.top + window.scrollY;
+    if (!tierHeaderRegex.test(txt) || statusWordRegex.test(txt)) return;
+    if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
+    const g = readGeom(el);
+    if (!g || !g.visible) return;
+    const absY = g.r.top + scrollY;
     const key = `${Math.round(absY)}:${txt}`;
     if (!seenHeaderTexts.has(key)) {
       seenHeaderTexts.add(key);
@@ -371,24 +427,23 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
   // Fallback discovery only if primary selectors found nothing
   if (rawNodesSet.size < 10) {
     mapRoot.querySelectorAll('button, [role="button"], span[data-seat], div[data-seat]').forEach(el => {
-      if (!isVisible(el)) return;
-      const r = el.getBoundingClientRect();
-      if (r.width >= 10 && r.width <= 60 && r.height >= 10 && r.height <= 60) {
+      const g = readGeom(el);
+      if (!g || !g.visible) return;
+      if (g.r.width >= 10 && g.r.width <= 60 && g.r.height >= 10 && g.r.height <= 60) {
         rawNodesSet.add(el);
       }
     });
   }
 
+  const skipClassRegex = /\bblank\b|__blank\b|noPointerEvent|tooltipWrap|unavailableIcon|legend/i;
   const allNodes = Array.from(rawNodesSet).filter(el => {
-    if (!isVisible(el)) return false;
     const cls = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');
     // Skip aisle blank spaces, legend swatches, tooltips, wrapper divs, and icons
-    if (/\bblank\b|__blank\b|noPointerEvent|tooltipWrap|unavailableIcon|legend/i.test(cls)) {
-      return false;
-    }
+    if (skipClassRegex.test(cls)) return false;
     if (el.closest('[class*="Legend" i]')) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 10 || r.height < 10 || r.width > 80 || r.height > 80) return false;
+    const g = readGeom(el);
+    if (!g || !g.visible) return false;
+    if (g.r.width < 10 || g.r.height < 10 || g.r.width > 80 || g.r.height > 80) return false;
     return true;
   });
 
@@ -403,31 +458,33 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
     return true;
   });
 
+  const unavailableRegex = /\b(unavailable|booked|sold|occupied|disabled|disable|blocked|locked|reserved)\b/i;
+  const availableRegex = /\b(available|open|vacant|free)\b/i;
   const seats = [];
+  const pendingTags = [];
   let idx = 0;
 
   for (const el of seatNodes) {
-    const r = el.getBoundingClientRect();
-    const absX = r.left + window.scrollX;
-    const absY = r.top + window.scrollY;
-    const style = window.getComputedStyle(el);
+    const g = readGeom(el);
+    const r = g.r;
+    const style = g.style;
+    const absX = r.left + scrollX;
+    const absY = r.top + scrollY;
 
     const ariaLabel = el.getAttribute('aria-label') || '';
     const titleAttr = el.getAttribute('title') || '';
     const dataSeat = el.getAttribute('data-seat') || el.getAttribute('data-seat-id') || el.getAttribute('data-id') || '';
     const dataRow = el.getAttribute('data-row') || el.closest('[data-row]')?.getAttribute('data-row') || '';
-    const dataTier = el.getAttribute('data-tier') || el.getAttribute('data-category') || el.closest('[data-tier],[data-category]')?.getAttribute('data-tier') || el.closest('[data-category]')?.getAttribute('data-category') || '';
+    const tierHost = el.closest('[data-tier],[data-category]');
+    const dataTier = el.getAttribute('data-tier') || el.getAttribute('data-category') || tierHost?.getAttribute('data-tier') || tierHost?.getAttribute('data-category') || '';
 
     const labelChild = el.querySelector('label');
-    const textLabel = ((labelChild ? labelChild.innerText : el.innerText) || el.textContent || '').replace(/\s+/g, ' ').trim();
+    const textLabel = ((labelChild ? labelChild.textContent : el.textContent) || '').replace(/\s+/g, ' ').trim();
     const classStr = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');
     const disabledAttr = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('data-disabled') === 'true';
     const dataStatus = (el.getAttribute('data-status') || el.getAttribute('data-state') || '').toLowerCase();
 
     // IMPORTANT: Check "unavailable" BEFORE "available" (since "unavailable" contains substring "available")
-    const unavailableRegex = /\b(unavailable|booked|sold|occupied|disabled|disable|blocked|locked|reserved)\b/i;
-    const availableRegex = /\b(available|open|vacant|free)\b/i;
-
     let isAvailable = false;
     if (disabledAttr) {
       isAvailable = false;
@@ -462,7 +519,7 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
       const li = el.closest('li');
       const rowNameEl = li ? li.querySelector('[class*="seatName" i], [class*="row-name" i], [class*="rowLabel" i]') : null;
       if (rowNameEl) {
-        rowLabel = (rowNameEl.innerText || '').trim().toUpperCase();
+        rowLabel = (rowNameEl.textContent || '').trim().toUpperCase();
       }
     }
     if (!rowLabel) {
@@ -504,7 +561,7 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
 
     const semanticAttrs = [ariaLabel, titleAttr, dataStatus, dataTier].filter(Boolean).join(' ');
     const domId = `bot-seat-${idx++}`;
-    el.setAttribute('data-bot-seat-id', domId);
+    pendingTags.push([el, domId]);
 
     seats.push({
       dom_id: domId,
@@ -518,6 +575,12 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
       tier_label: tierLabel,
       semantic_attrs: semanticAttrs,
     });
+  }
+
+  // PASS 2: Batch all attribute writes after reads complete.
+  document.querySelectorAll('[data-bot-seat-id]').forEach(el => el.removeAttribute('data-bot-seat-id'));
+  for (const [el, domId] of pendingTags) {
+    el.setAttribute('data-bot-seat-id', domId);
   }
 
   return {

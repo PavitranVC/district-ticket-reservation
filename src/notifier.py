@@ -47,6 +47,16 @@ _CALLMEBOT_PHONE_CLEAN_RE = re.compile(r"[\s()-]+")
 _CALLMEBOT_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
 _CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _MULTI_SPLIT_RE = re.compile(r"[,\r\n]+")
+_BOT_TOKEN_REDACT_RE = re.compile(r"/bot[^/\s?#]+/")
+_QUERY_SECRET_REDACT_RE = re.compile(r"((?:[?&]|\b)(?:apikey|token|key|secret)=)[^&\s]+", re.IGNORECASE)
+
+
+def _redact_secrets(value: Any) -> str:
+    """Redact bot tokens and query-string API secrets from logged/returned strings."""
+    s = str(value or "")
+    s = _BOT_TOKEN_REDACT_RE.sub("/bot<REDACTED>/", s)
+    return _QUERY_SECRET_REDACT_RE.sub(r"\1<REDACTED>", s)
+
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
 _DEFAULT_HTTP_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
@@ -54,12 +64,11 @@ _HTTP_POOL_LOCK = threading.Lock()
 _SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
 _SHARED_HTTP_LOOP: asyncio.AbstractEventLoop | None = None
 _SHARED_HTTP_FACTORY: Any = None
-_SHARED_HTTP_TIMEOUT: float | None = None
 
 
 def get_shared_http_client(timeout_seconds: float = 10.0) -> httpx.AsyncClient:
-    """Return a pooled ``httpx.AsyncClient`` bound to the current event loop and ``httpx.AsyncClient`` factory."""
-    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+    """Return a pooled ``httpx.AsyncClient`` keyed by ``(loop, factory)``."""
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY
 
     loop = asyncio.get_running_loop()
     factory = httpx.AsyncClient
@@ -72,7 +81,6 @@ def get_shared_http_client(timeout_seconds: float = 10.0) -> httpx.AsyncClient:
             and _SHARED_HTTP_LOOP is loop
             and not loop.is_closed()
             and _SHARED_HTTP_FACTORY is factory
-            and _SHARED_HTTP_TIMEOUT == eff_timeout
         ):
             return _SHARED_HTTP_CLIENT
 
@@ -87,35 +95,32 @@ def get_shared_http_client(timeout_seconds: float = 10.0) -> httpx.AsyncClient:
         _SHARED_HTTP_CLIENT = client
         _SHARED_HTTP_LOOP = loop
         _SHARED_HTTP_FACTORY = factory
-        _SHARED_HTTP_TIMEOUT = eff_timeout
         return client
 
 
 async def close_shared_http_client() -> None:
     """Close and clear the shared ``httpx.AsyncClient`` pool if open."""
-    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY
     with _HTTP_POOL_LOCK:
         client = _SHARED_HTTP_CLIENT
         loop = _SHARED_HTTP_LOOP
         _SHARED_HTTP_CLIENT = None
         _SHARED_HTTP_LOOP = None
         _SHARED_HTTP_FACTORY = None
-        _SHARED_HTTP_TIMEOUT = None
     if client is not None and not client.is_closed and (loop is None or not loop.is_closed()):
         try:
             await client.aclose()
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Ignoring shared AsyncClient close error: %s", exc)
+            logger.debug("Ignoring shared AsyncClient close error: %s", _redact_secrets(exc))
 
 
 def reset_shared_http_client() -> None:
     """Drop cached shared ``httpx.AsyncClient`` metadata synchronously (primarily for unit tests)."""
-    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY, _SHARED_HTTP_TIMEOUT
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_LOOP, _SHARED_HTTP_FACTORY
     with _HTTP_POOL_LOCK:
         _SHARED_HTTP_CLIENT = None
         _SHARED_HTTP_LOOP = None
         _SHARED_HTTP_FACTORY = None
-        _SHARED_HTTP_TIMEOUT = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1255,7 +1260,7 @@ async def send_smtp_email(
         logger.info("Backup SMTP email delivered via %s:%d", host, port)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.error("Failed to send SMTP backup email via %s:%d: %s", host, port, exc)
+        logger.error("Failed to send SMTP backup email via %s:%d: %s", host, port, _redact_secrets(exc))
         return False
 
 
@@ -1294,36 +1299,40 @@ async def send_http_request(
 ) -> bool:
     """Execute one backup channel HTTP request safely and return True on 2xx."""
     if not _is_allowed_channel_url(req.channel, req.url):
-        logger.error("Refusing insecure URL for channel %s: %s", req.channel, req.url)
+        logger.error("Refusing insecure URL for channel %s: %s", req.channel, _redact_secrets(req.url))
         return False
 
     try:
         http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
         if req.method.upper() == "GET":
-            resp = await http_client.get(req.url, headers=req.headers or None, params=req.params)
+            resp = await http_client.get(
+                req.url,
+                headers=req.headers or None,
+                params=req.params,
+                timeout=timeout_seconds,
+            )
         else:
             resp = await http_client.post(
                 req.url,
                 headers=req.headers or None,
                 params=req.params,
                 json=req.json_body,
+                timeout=timeout_seconds,
             )
         resp.raise_for_status()
-        if req.channel == "gmail_webhook":
+        if req.channel in {"gmail_webhook", "whatsapp_bridge"}:
             try:
                 resp_data = resp.json()
             except ValueError:
                 resp_data = None
             if isinstance(resp_data, dict) and resp_data.get("ok") is False:
-                logger.error(
-                    "Gmail Apps Script webhook rejected alert: %s",
-                    resp_data.get("error") or "ok=false",
-                )
+                err_detail = _redact_secrets(resp_data.get("error") or "ok=false")
+                logger.error("%s rejected alert: %s", req.channel, err_detail)
                 return False
         logger.info("Backup alert delivered via %s (%s)", req.channel, resp.status_code)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.error("Backup alert failed via %s: %s", req.channel, exc)
+        logger.error("Backup alert failed via %s: %s", req.channel, _redact_secrets(exc))
         return False
 
 
@@ -1513,7 +1522,7 @@ async def send_all_notifications(
     grouped_outcomes: dict[str, list[bool]] = {}
     for name, outcome in zip(task_names, outcomes):
         if isinstance(outcome, BaseException):
-            logger.error("Notification channel %s raised unexpected error: %s", name, outcome)
+            logger.error("Notification channel %s raised unexpected error: %s", name, _redact_secrets(outcome))
             ok = False
         else:
             ok = bool(outcome)
@@ -1534,7 +1543,7 @@ async def send_ntfy(
 ) -> bool:
     """Send an ntfy notification asynchronously via the shared ``httpx.AsyncClient`` pool."""
     if not _is_https_url(payload.url):
-        logger.error("Refusing insecure non-HTTPS ntfy URL: %s", payload.url)
+        logger.error("Refusing insecure non-HTTPS ntfy URL: %s", _redact_secrets(payload.url))
         return False
     try:
         http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
@@ -1542,10 +1551,11 @@ async def send_ntfy(
             payload.url,
             headers=payload.headers,
             content=payload.body.encode("utf-8"),
+            timeout=timeout_seconds,
         )
         resp.raise_for_status()
-        logger.info("ntfy alert delivered (%s) -> %s", resp.status_code, payload.url)
+        logger.info("ntfy alert delivered (%s) -> %s", resp.status_code, _redact_secrets(payload.url))
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.error("Failed to send ntfy notification to %s: %s", payload.url, exc)
+        logger.error("Failed to send ntfy notification to %s: %s", _redact_secrets(payload.url), _redact_secrets(exc))
         return False

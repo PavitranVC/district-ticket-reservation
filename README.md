@@ -40,7 +40,7 @@ python -m venv .venv
 
 1. Pick a private, hard-to-guess topic name (e.g., `district-palazzo-dune3-9482`).
 2. Update `"ntfy_topic"` in [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) and [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) (or set `$env:DISTRICT_NTFY_TOPIC="your-topic"`).
-3. Follow [ANDROID_ALARM_SETUP.md](file:///c:/Projects/Ticket-Reservation/ANDROID_ALARM_SETUP.md) to configure **ntfy** + **MacroDroid** for a **silent**, **100% brightness**, **full-screen sunlight yellow/orange overlay** with **heavy vibration**.
+3. Install and configure the native Android Sunlight Alarm app in [android-alarm/](file:///c:/Projects/Ticket-Reservation/android-alarm/) (see [AGENTS.md](file:///c:/Projects/Ticket-Reservation/AGENTS.md)) for a **silent**, **100% brightness**, **full-screen sunlight yellow/orange overlay** with **heavy vibration**.
 4. Test your phone alarm immediately:
    ```powershell
    .\.venv\Scripts\python.exe main.py --mode demo --test-ntfy

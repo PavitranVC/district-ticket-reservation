@@ -53,6 +53,9 @@
     return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
+  const excludedPatternCache = new Map();
+  const MAX_EXCLUDED_PATTERN_CACHE = 32;
+
   function buildExcludedPattern(excludedTiers) {
     const tokens = [];
     for (const raw of excludedTiers || []) {
@@ -68,13 +71,36 @@
     return new RegExp(`\\b(?:${tokens.join("|")})\\b`, "i");
   }
 
-  function isExcludedSeat(seat, excludedTiers) {
+  function getExcludedPattern(excludedTiers) {
+    if (!excludedTiers || excludedTiers.length === 0) return null;
+    let key = "";
+    for (let i = 0; i < excludedTiers.length; i++) {
+      if (i > 0) key += "\0";
+      key += String(excludedTiers[i] || "").trim().toLowerCase();
+    }
+    if (excludedPatternCache.has(key)) {
+      const cached = excludedPatternCache.get(key);
+      excludedPatternCache.delete(key);
+      excludedPatternCache.set(key, cached);
+      return cached;
+    }
     const pattern = buildExcludedPattern(excludedTiers);
+    excludedPatternCache.set(key, pattern);
+    if (excludedPatternCache.size > MAX_EXCLUDED_PATTERN_CACHE) {
+      const oldest = excludedPatternCache.keys().next().value;
+      excludedPatternCache.delete(oldest);
+    }
+    return pattern;
+  }
+
+  function isExcludedSeat(seat, excludedTiers, precompiledPattern) {
+    const pattern = precompiledPattern !== undefined ? precompiledPattern : getExcludedPattern(excludedTiers);
     if (!pattern) return false;
-    const textFields = [seat.tier_label, seat.row_label, seat.label, seat.semantic_attrs]
-      .filter(Boolean)
-      .join(" ");
-    return pattern.test(textFields);
+    let text = seat.tier_label || "";
+    if (seat.row_label) text = text ? `${text} ${seat.row_label}` : seat.row_label;
+    if (seat.label) text = text ? `${text} ${seat.label}` : seat.label;
+    if (seat.semantic_attrs) text = text ? `${text} ${seat.semantic_attrs}` : seat.semantic_attrs;
+    return Boolean(text) && pattern.test(text);
   }
 
   function seatCenterX(seat) {
@@ -85,11 +111,23 @@
     return seat.y + (seat.height || 0) / 2.0;
   }
 
-  function inferScreenPosition(seats, screen) {
+  function inferScreenPosition(seats, screen, precomputedMinCy, precomputedMaxCy) {
     if (!seats || seats.length === 0 || !screen) return "top";
     if (screen.position === "top" || screen.position === "bottom") {
-      const minCy = Math.min(...seats.map(seatCenterY));
-      const maxCy = Math.max(...seats.map(seatCenterY));
+      let minCy;
+      let maxCy;
+      if (precomputedMinCy !== undefined && precomputedMaxCy !== undefined) {
+        minCy = precomputedMinCy;
+        maxCy = precomputedMaxCy;
+      } else {
+        minCy = Infinity;
+        maxCy = -Infinity;
+        for (let i = 0; i < seats.length; i++) {
+          const cy = seatCenterY(seats[i]);
+          if (cy < minCy) minCy = cy;
+          if (cy > maxCy) maxCy = cy;
+        }
+      }
       const midCy = (minCy + maxCy) / 2.0;
       const screenCy = screen.y + (screen.height || 0) / 2.0;
       if (screenCy > midCy) return "bottom";
@@ -192,25 +230,70 @@
       };
     }
 
-    const screenPos = inferScreenPosition(seats, screen);
-    const nonExcludedAll = seats.filter((s) => !isExcludedSeat(s, cfg.excludedTiers));
-    const geometryPool = nonExcludedAll.length > 0 ? nonExcludedAll : seats;
+    const excludedPattern = getExcludedPattern(cfg.excludedTiers);
+    const excludedSeatSet = new Set();
 
-    const minCx = Math.min(...geometryPool.map(seatCenterX));
-    const maxCx = Math.max(...geometryPool.map(seatCenterX));
-    const minCy = Math.min(...geometryPool.map(seatCenterY));
-    const maxCy = Math.max(...geometryPool.map(seatCenterY));
+    let allMinCx = Infinity;
+    let allMaxCx = -Infinity;
+    let allMinCy = Infinity;
+    let allMaxCy = -Infinity;
+    const allWidths = [];
+    const allHeights = [];
+
+    let neMinCx = Infinity;
+    let neMaxCx = -Infinity;
+    let neMinCy = Infinity;
+    let neMaxCy = -Infinity;
+    const neWidths = [];
+    const neHeights = [];
+    let nonExcludedCount = 0;
+
+    let availableSeatsSeen = 0;
+    let excludedTierCount = 0;
+
+    for (let i = 0; i < totalSeats; i++) {
+      const s = seats[i];
+      const cx = seatCenterX(s);
+      const cy = seatCenterY(s);
+      const w = s.width || 30;
+      const h = s.height || 30;
+
+      if (cx < allMinCx) allMinCx = cx;
+      if (cx > allMaxCx) allMaxCx = cx;
+      if (cy < allMinCy) allMinCy = cy;
+      if (cy > allMaxCy) allMaxCy = cy;
+      if (w > 0) allWidths.push(w);
+      if (h > 0) allHeights.push(h);
+
+      const isExcl = isExcludedSeat(s, cfg.excludedTiers, excludedPattern);
+      if (isExcl) {
+        excludedSeatSet.add(s);
+      } else {
+        nonExcludedCount++;
+        if (cx < neMinCx) neMinCx = cx;
+        if (cx > neMaxCx) neMaxCx = cx;
+        if (cy < neMinCy) neMinCy = cy;
+        if (cy > neMaxCy) neMaxCy = cy;
+        if (w > 0) neWidths.push(w);
+        if (h > 0) neHeights.push(h);
+      }
+
+      if (s.is_available) {
+        availableSeatsSeen++;
+        if (isExcl) excludedTierCount++;
+      }
+    }
+
+    const screenPos = inferScreenPosition(seats, screen, allMinCy, allMaxCy);
+    const minCx = nonExcludedCount > 0 ? neMinCx : allMinCx;
+    const maxCx = nonExcludedCount > 0 ? neMaxCx : allMaxCx;
+    const minCy = nonExcludedCount > 0 ? neMinCy : allMinCy;
+    const maxCy = nonExcludedCount > 0 ? neMaxCy : allMaxCy;
     const spanX = maxCx - minCx;
     const spanY = maxCy - minCy;
 
-    const medianWidth = median(geometryPool.map((s) => s.width || 30).filter((w) => w > 0), 30);
-    const medianHeight = median(geometryPool.map((s) => s.height || 30).filter((h) => h > 0), 30);
-
-    const availableSeats = seats.filter((s) => Boolean(s.is_available));
-    let excludedTierCount = 0;
-    for (const s of availableSeats) {
-      if (isExcludedSeat(s, cfg.excludedTiers)) excludedTierCount++;
-    }
+    const medianWidth = median(nonExcludedCount > 0 ? neWidths : allWidths, 30);
+    const medianHeight = median(nonExcludedCount > 0 ? neHeights : allHeights, 30);
 
     const rows = clusterRows(seats, medianHeight);
     const maxAdjacentGap = estimateMaxAdjacentGap(rows, medianWidth);
@@ -220,61 +303,98 @@
     const wallMin = cfg.outerWallExcludeRatio;
     const wallMax = 1.0 - cfg.outerWallExcludeRatio;
 
-    const computeRatios = (seat) => {
-      const cx = seatCenterX(seat);
-      const cy = seatCenterY(seat);
-      let colRatio = spanX < 1.0 ? 0.5 : (cx - minCx) / spanX;
-      colRatio = Math.max(0.0, Math.min(1.0, colRatio));
-
-      let rowRatio;
-      if (spanY < 1.0) {
-        rowRatio = 0.5;
-      } else if (screenPos === "bottom") {
-        rowRatio = (maxCy - cy) / spanY;
-      } else {
-        rowRatio = (cy - minCy) / spanY;
-      }
-      rowRatio = Math.max(0.0, Math.min(1.0, rowRatio));
-      return { rowRatio, colRatio };
-    };
-
     let excludedWallCount = 0;
     const ranked = [];
     const preferredRows = normalizePreferredRows(cfg.preferredRows);
     const preferredIndexMap = new Map();
     preferredRows.forEach((rowLabel, idx) => preferredIndexMap.set(rowLabel, idx));
+    const hasPreferredRows = preferredIndexMap.size > 0;
 
-    for (const row of rows) {
-      if (row.length < seatCount) continue;
-      for (let i = 0; i <= row.length - seatCount; i++) {
-        const block = row.slice(i, i + seatCount);
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const m = row.length;
+      if (m < seatCount) continue;
 
-        let validBlock = true;
-        for (let k = 0; k < block.length; k++) {
-          const s = block[k];
-          if (!s.is_available || isExcludedSeat(s, cfg.excludedTiers)) {
-            validBlock = false;
-            break;
-          }
-          if (k > 0) {
-            const prev = block[k - 1];
-            const dx = seatCenterX(s) - seatCenterX(prev);
-            const dy = Math.abs(seatCenterY(s) - seatCenterY(prev));
-            if (dx < minAdjacentGap || dx > maxAdjacentGap || dy > maxRowDy) {
-              validBlock = false;
-              break;
-            }
+      const cxs = new Float64Array(m);
+      const cys = new Float64Array(m);
+      const valid = new Uint8Array(m);
+      const colRatios = new Float64Array(m);
+      const rowRatios = new Float64Array(m);
+      const runLen = new Int32Array(m);
+      const flatRunLen = new Int32Array(m);
+      const rowLabels = hasPreferredRows ? new Array(m) : null;
+      const sameRowRunLen = hasPreferredRows ? new Int32Array(m) : null;
+
+      for (let j = 0; j < m; j++) {
+        const s = row[j];
+        const cx = seatCenterX(s);
+        const cy = seatCenterY(s);
+        cxs[j] = cx;
+        cys[j] = cy;
+
+        const isValid = Boolean(s.is_available) && !excludedSeatSet.has(s);
+        valid[j] = isValid ? 1 : 0;
+
+        let cr = spanX < 1.0 ? 0.5 : (cx - minCx) / spanX;
+        if (cr < 0.0) cr = 0.0;
+        else if (cr > 1.0) cr = 1.0;
+        colRatios[j] = cr;
+
+        let rr;
+        if (spanY < 1.0) {
+          rr = 0.5;
+        } else if (screenPos === "bottom") {
+          rr = (maxCy - cy) / spanY;
+        } else {
+          rr = (cy - minCy) / spanY;
+        }
+        if (rr < 0.0) rr = 0.0;
+        else if (rr > 1.0) rr = 1.0;
+        rowRatios[j] = rr;
+        flatRunLen[j] = (j > 0 && rowRatios[j - 1] === rr) ? flatRunLen[j - 1] + 1 : 1;
+
+        if (!isValid) {
+          runLen[j] = 0;
+        } else if (j > 0 && valid[j - 1]) {
+          const dx = cx - cxs[j - 1];
+          const dy = Math.abs(cy - cys[j - 1]);
+          runLen[j] = (dx >= minAdjacentGap && dx <= maxAdjacentGap && dy <= maxRowDy)
+            ? runLen[j - 1] + 1
+            : 1;
+        } else {
+          runLen[j] = 1;
+        }
+
+        if (hasPreferredRows) {
+          const rl = extractRowLabel(s);
+          rowLabels[j] = rl;
+          if (!rl) {
+            sameRowRunLen[j] = 0;
+          } else if (j > 0 && rowLabels[j - 1] === rl) {
+            sameRowRunLen[j] = sameRowRunLen[j - 1] + 1;
+          } else {
+            sameRowRunLen[j] = 1;
           }
         }
-        if (!validBlock) continue;
+      }
 
-        const ratios = block.map(computeRatios);
-        const colRatios = ratios.map((r) => r.colRatio);
-        const rowRatios = ratios.map((r) => r.rowRatio);
-        const minBlockCol = Math.min(...colRatios);
-        const maxBlockCol = Math.max(...colRatios);
+      let rowRatioSum = 0.0;
+      for (let j = 0; j < seatCount - 1; j++) {
+        rowRatioSum += rowRatios[j];
+      }
+
+      for (let i = 0; i <= m - seatCount; i++) {
+        const end = i + seatCount - 1;
+        rowRatioSum += rowRatios[end];
+        if (i > 0) rowRatioSum -= rowRatios[i - 1];
+        if (runLen[end] < seatCount) continue;
+
+        const minBlockCol = colRatios[i];
+        const maxBlockCol = colRatios[end];
         const groupColRatio = (minBlockCol + maxBlockCol) / 2.0;
-        const groupRowRatio = rowRatios.reduce((acc, v) => acc + v, 0) / rowRatios.length;
+        const groupRowRatio = (seatCount === 1 || flatRunLen[end] >= seatCount)
+          ? rowRatios[end]
+          : rowRatioSum / seatCount;
 
         const inOuterWall = minBlockCol < wallMin || maxBlockCol > wallMax;
         if (inOuterWall && !cfg.allowExtremeWallFallback) {
@@ -296,11 +416,8 @@
         const inNonWingCols = groupColRatio >= cfg.nonWingMinRatio && groupColRatio <= cfg.nonWingMaxRatio;
 
         let preferredIndex;
-        if (preferredIndexMap.size > 0) {
-          const blockRow = extractRowLabel(block[0]);
-          if (blockRow && block.every((s) => extractRowLabel(s) === blockRow)) {
-            preferredIndex = preferredIndexMap.get(blockRow);
-          }
+        if (hasPreferredRows && rowLabels[end] && sameRowRunLen[end] >= seatCount) {
+          preferredIndex = preferredIndexMap.get(rowLabels[end]);
         }
 
         let priorityTier;
@@ -339,12 +456,14 @@
           penalty = colDist * 3.0 + rowDist * 0.6;
         }
 
+        const block = row.slice(i, end + 1);
+        const labels = block.map((s) => s.label);
         const score = Number(((6 - priorityTier) * 100.0 - penalty * 20.0).toFixed(4));
         ranked.push({
           seats: block,
           seat: block[0],
-          labels: block.map((s) => s.label),
-          labelSummary: block.map((s) => s.label).join(", "),
+          labels,
+          labelSummary: labels.join(", "),
           tierLabel: block[0].tier_label || "STANDARD",
           priorityTier,
           zoneName,
@@ -371,7 +490,7 @@
       winner: ranked[0] || null,
       rankedCandidates: ranked,
       totalSeatsSeen: totalSeats,
-      availableSeatsSeen: availableSeats.length,
+      availableSeatsSeen,
       excludedTierCount,
       excludedWallCount,
       screenPosition: screenPos,

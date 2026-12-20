@@ -245,3 +245,32 @@ class TestPreferredRowsPriority:
             assert res_tier.winner.priority_tier == 0
             assert res_tier.winner.seat.row_label == "F"
             assert res_tier.excluded_tier_count == 20
+
+    def test_excluded_pattern_is_cached_and_evaluated_once_per_seat(self, monkeypatch) -> None:
+        from src import seat_scorer
+
+        p1 = seat_scorer._build_excluded_pattern(["Box", "VIP", "Recliner"])
+        p2 = seat_scorer._build_excluded_pattern([" box ", "vip", "RECLINER"])
+        assert p1 is not None and p1 is p2
+
+        call_count = 0
+        orig_match = seat_scorer._matches_excluded_pattern
+
+        def counting_match(seat, pat):
+            nonlocal call_count
+            call_count += 1
+            return orig_match(seat, pat)
+
+        monkeypatch.setattr(seat_scorer, "_matches_excluded_pattern", counting_match)
+        cfg = SeatSelectionConfig(excluded_tiers=["Box", "VIP", "Recliner"])
+        seats, screen = _make_grid(rows=5, cols=6, row_tiers={0: "VIP"})
+        res = select_best_seat(seats, cfg, screen)
+        assert res.winner is not None
+        assert res.excluded_tier_count == 6
+        assert call_count == len(seats)
+
+        # All-excluded hall still computes bounds cleanly without crashing
+        all_vip, screen2 = _make_grid(rows=2, cols=4, row_tiers={0: "VIP", 1: "VIP"})
+        res_empty = select_best_seat(all_vip, cfg, screen2)
+        assert res_empty.winner is None
+        assert res_empty.excluded_tier_count == 8

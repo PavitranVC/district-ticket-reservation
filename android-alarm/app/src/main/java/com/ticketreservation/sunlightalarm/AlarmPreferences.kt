@@ -2,6 +2,7 @@ package com.ticketreservation.sunlightalarm
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import java.security.GeneralSecurityException
 
 object AlarmPreferences {
@@ -95,6 +96,26 @@ object AlarmPreferences {
         prefs(context).edit().putLong(KEY_LAST_KEEPALIVE_EPOCH_MS, epochMs.coerceAtLeast(0L)).apply()
     }
 
+    private fun isAndroidRuntime(): Boolean {
+        val vmName = System.getProperty("java.vm.name").orEmpty()
+        if (vmName.equals("Dalvik", ignoreCase = true)) {
+            return true
+        }
+        return try {
+            Build.VERSION.SDK_INT > 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun hasStoredAuthKey(context: Context): Boolean = hasStoredAuthKey(prefs(context))
+
+    internal fun hasStoredAuthKey(sp: SharedPreferences): Boolean {
+        val primary = (sp.getString(KEY_AUTH_KEY, "") ?: "").trim()
+        val legacy = (sp.getString(KEY_REMOTE_PIN, "") ?: "").trim()
+        return primary.isNotEmpty() || legacy.isNotEmpty()
+    }
+
     fun getAuthKey(context: Context): String =
         getAuthKey(prefs(context), KeystoreHelper.getWrapper())
 
@@ -142,12 +163,13 @@ object AlarmPreferences {
     }
 
     fun setAuthKey(context: Context, key: String): String =
-        setAuthKey(prefs(context), key, KeystoreHelper.getWrapper())
+        setAuthKey(prefs(context), key, KeystoreHelper.getWrapper(), allowPlaintextFallback = false)
 
     internal fun setAuthKey(
         sp: SharedPreferences,
         key: String,
-        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper()
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper(),
+        allowPlaintextFallback: Boolean = !isAndroidRuntime()
     ): String {
         val cleaned = CryptoAuth.normalizeAuthKey(key)
         if (cleaned.isEmpty()) {
@@ -156,9 +178,15 @@ object AlarmPreferences {
         }
         val toStore = try {
             wrapper.encrypt(cleaned)
-        } catch (_: GeneralSecurityException) {
+        } catch (e: GeneralSecurityException) {
+            if (!allowPlaintextFallback) {
+                throw IllegalStateException("Keystore failed to wrap auth key; refusing plaintext storage.", e)
+            }
             cleaned
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            if (!allowPlaintextFallback) {
+                throw IllegalStateException("Keystore failed to wrap auth key; refusing plaintext storage.", e)
+            }
             cleaned
         }
         sp.edit()
@@ -263,7 +291,7 @@ object AlarmPreferences {
             newId = clean,
             maxSize = MAX_PERSISTED_NONCES
         )
-        sp.edit().putString(KEY_SEEN_NONCES, updated).commit()
+        sp.edit().putString(KEY_SEEN_NONCES, updated).apply()
     }
 
     @Synchronized
@@ -290,6 +318,6 @@ object AlarmPreferences {
         sp.edit()
             .putString(KEY_LAST_ALERT_ID, clean)
             .putString(KEY_RECENT_ALERT_IDS, updatedHistory)
-            .commit()
+            .apply()
     }
 }

@@ -441,4 +441,34 @@ class CryptoAuthTest {
         assertFalse(utf8Res.valid)
         assertTrue(utf8Res.reason.contains("UTF-8", ignoreCase = true))
     }
+
+    @Test
+    fun subkeyLruCache_boundsEntriesAt16PreservesGoldenVectorAndClearsCleanly() {
+        CryptoAuth.clearKeyCache()
+        assertEquals(0, CryptoAuth.subkeyCacheSizeForTesting())
+
+        val (encCold, macCold) = CryptoAuth.deriveSubkeysV2(TEST_MASTER_KEY)
+        assertEquals(1, CryptoAuth.subkeyCacheSizeForTesting())
+        val (encWarm, macWarm) = CryptoAuth.deriveSubkeysV2(TEST_MASTER_KEY)
+        assertArrayEquals(encCold, encWarm)
+        assertArrayEquals(macCold, macWarm)
+        assertEquals(1, CryptoAuth.subkeyCacheSizeForTesting())
+
+        val verifiedWarm = CryptoAuth.verifyEnvelope(GOLDEN_V2_ENV, secret = TEST_MASTER_KEY, nowMs = 1_797_300_000_000L)
+        assertTrue(verifiedWarm.valid)
+
+        // Inserting 20 distinct keys caps the LRU cache at 16 entries.
+        for (i in 1..20) {
+            val hex = i.toString(16).padStart(64, '0')
+            CryptoAuth.deriveSubkeysV2("dtk_$hex")
+        }
+        assertEquals(16, CryptoAuth.subkeyCacheSizeForTesting())
+
+        CryptoAuth.clearKeyCache()
+        assertEquals(0, CryptoAuth.subkeyCacheSizeForTesting())
+
+        val verifiedAfterClear = CryptoAuth.verifyEnvelope(GOLDEN_V2_ENV, secret = TEST_MASTER_KEY, nowMs = 1_797_300_000_000L)
+        assertTrue(verifiedAfterClear.valid)
+        assertEquals(1, CryptoAuth.subkeyCacheSizeForTesting())
+    }
 }

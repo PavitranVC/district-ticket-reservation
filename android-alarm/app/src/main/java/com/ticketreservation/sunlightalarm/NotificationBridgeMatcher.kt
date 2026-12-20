@@ -57,11 +57,10 @@ object NotificationBridgeMatcher {
     )
 
     private val BOT_AND_MOVIE_MARKERS: List<Pair<String, Regex>> = listOf(
-        "Dune3TicketBot" to Regex("""dune3ticketbot""", RegexOption.IGNORE_CASE),
-        "Dune" to Regex("""\bdune\b""", RegexOption.IGNORE_CASE)
+        "Dune3TicketBot" to Regex("""\bdune3ticketbot\b""", RegexOption.IGNORE_CASE)
     )
 
-    private val CHECKOUT_URL_REGEX = Regex("""(?:https?|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
+    private val CHECKOUT_URL_REGEX = Regex("""(?:https|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
 
     fun isWatchedPackage(packageName: String?): Boolean =
         !packageName.isNullOrBlank() && packageName in WATCHED_PACKAGES
@@ -109,9 +108,15 @@ object NotificationBridgeMatcher {
             return null
         }
 
+        val senderText = listOf(
+            rawTitle,
+            input.conversationTitle.trim(),
+            input.latestMessageSender.trim()
+        ).filter { it.isNotEmpty() }.distinct().joinToString("\n")
+
         val matchedMarker = highPriorityMatch
             ?: BOT_AND_MOVIE_MARKERS.firstOrNull { (_, regex) ->
-                regex.containsMatchIn(combinedText)
+                regex.containsMatchIn(senderText)
             }?.first
             ?: return null
 
@@ -146,9 +151,13 @@ object NotificationBridgeMatcher {
         }
         val alarmMessage = messageParts.joinToString("\n")
 
-        val checkoutUrl = CHECKOUT_URL_REGEX.find(combinedText)
-            ?.value
-            ?.trimEnd('.', ',', ';', ':', '!', '?')
+        val checkoutUrl = CHECKOUT_URL_REGEX.findAll(combinedText)
+            .mapNotNull { match ->
+                DistrictDeepLinkHelper.sanitizeTargetUrl(
+                    match.value.trimEnd('.', ',', ';', ':', '!', '?')
+                )
+            }
+            .firstOrNull()
 
         val dedupSignature = buildString {
             append(input.packageName)

@@ -36,6 +36,7 @@ class TestPairPhoneCli:
 <map>
     <boolean name="listener_enabled" value="true" />
     <string name="ntfy_topic">old-topic</string>
+    <string name="remote_pin">stale-pin</string>
     <string name="recent_alert_ids">["a1"]</string>
 </map>
 """
@@ -47,12 +48,38 @@ class TestPairPhoneCli:
 
         assert strings["ntfy_topic"] == "new-secure-topic"
         assert strings["auth_key"] == test_key
-        assert strings["remote_pin"] == test_key
+        assert "remote_pin" not in strings
         assert strings["recent_alert_ids"] == '["a1"]'
         assert booleans["listener_enabled"] == "true"
         assert booleans["topic_locked"] == "true"
         assert booleans["require_signed_alerts"] == "true"
         assert booleans["strict_v2_only"] == "true"
+
+    def test_update_config_files_writes_atomically_via_os_replace(self, tmp_path: Path, monkeypatch) -> None:
+        cfg_path = tmp_path / "config.prod.json"
+        cfg_path.write_text(
+            json.dumps({"mode": "prod", "target": {"movie_names": ["Dune 3"]}, "notifications": {"remote_pin": "old"}}),
+            encoding="utf-8",
+        )
+        replace_calls: list[tuple[Path, Path]] = []
+        real_replace = __import__("os").replace
+
+        def spy_replace(src, dst) -> None:
+            replace_calls.append((Path(src), Path(dst)))
+            real_replace(src, dst)
+
+        monkeypatch.setattr(pair_phone.os, "replace", spy_replace)
+        test_key = "dtk_" + ("cd" * 32)
+        updated = pair_phone.update_config_files([cfg_path], auth_key=test_key, topic="atomic-topic")
+        assert updated == [cfg_path]
+        assert len(replace_calls) == 1
+        assert ".tmp." in replace_calls[0][0].name
+        assert replace_calls[0][1] == cfg_path
+        assert not replace_calls[0][0].exists()
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw["notifications"]["auth_key"] == test_key
+        assert raw["notifications"]["ntfy_topic"] == "atomic-topic"
+        assert "remote_pin" not in raw["notifications"]
 
     def test_main_updates_configs_and_calls_adb_provision(
         self, tmp_path: Path, monkeypatch, capsys

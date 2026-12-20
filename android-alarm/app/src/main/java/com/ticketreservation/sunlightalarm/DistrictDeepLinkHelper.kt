@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import java.net.URI
 import java.net.URISyntaxException
+import java.util.Locale
 
 enum class DistrictLaunchStep {
     DISTRICT_DEEP_LINK,
@@ -48,7 +49,7 @@ object DistrictDeepLinkHelper {
      */
     fun sanitizeTargetUrl(raw: String?): String? {
         val clean = raw?.trim().orEmpty()
-        if (clean.isEmpty() || clean.any { it.isWhitespace() }) {
+        if (clean.isEmpty() || clean.any { it.isWhitespace() } || clean.contains('\\')) {
             return null
         }
 
@@ -65,7 +66,14 @@ object DistrictDeepLinkHelper {
         val scheme = uri.scheme ?: return null
         return when {
             scheme.equals("https", ignoreCase = true) -> {
-                if (!clean.startsWith("https://", ignoreCase = true) || uri.host.isNullOrBlank()) {
+                val host = uri.host?.lowercase(Locale.US)
+                val isDistrictHost = !host.isNullOrBlank() &&
+                    !host.startsWith('.') &&
+                    (host == "district.in" || host.endsWith(".district.in"))
+                if (!clean.startsWith("https://", ignoreCase = true) ||
+                    !CryptoAuth.isStrictHttpsUrl(clean) ||
+                    !isDistrictHost
+                ) {
                     null
                 } else {
                     "https" + clean.substring(5)

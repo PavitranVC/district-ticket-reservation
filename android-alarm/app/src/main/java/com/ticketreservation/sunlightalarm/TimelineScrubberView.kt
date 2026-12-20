@@ -88,11 +88,9 @@ class TimelineScrubberView @JvmOverloads constructor(
     }
 
     fun setSelectedIndex(index: Int) {
-        if (frames.isEmpty()) {
-            selectedIndex = 0
-        } else {
-            selectedIndex = index.coerceIn(0, frames.lastIndex)
-        }
+        val next = if (frames.isEmpty()) 0 else index.coerceIn(0, frames.lastIndex)
+        if (next == selectedIndex) return
+        selectedIndex = next
         invalidate()
     }
 
@@ -221,13 +219,9 @@ class TimelineScrubberView @JvmOverloads constructor(
     }
 
     private fun selectFromUser(index: Int) {
-        if (index != selectedIndex) {
-            selectedIndex = index
-            invalidate()
-            onFrameSelectedListener?.invoke(index, true)
-        } else {
-            invalidate()
-            onFrameSelectedListener?.invoke(index, true)
-        }
+        if (index == selectedIndex) return
+        selectedIndex = index
+        invalidate()
+        onFrameSelectedListener?.invoke(index, true)
     }
 }

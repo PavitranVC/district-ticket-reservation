@@ -129,8 +129,13 @@ class TicketNotificationBridgeService : NotificationListenerService() {
         // If official ntfy app displays an encrypted v2 JSON envelope, decrypt & verify it directly
         if (pkg == "io.heckel.ntfy") {
             val rawCandidate = effectiveBigText.ifBlank { text }.trim()
+            val hasStoredKey = AlarmPreferences.hasStoredAuthKey(this)
             val hasAuthKey = AlarmPreferences.getAuthKey(this).isNotEmpty()
             val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+            if (hasStoredKey && !hasAuthKey) {
+                Log.w(TAG, "Dropped ntfy FCM bridge notification because stored auth key failed to unwrap")
+                return
+            }
             if (rawCandidate.startsWith("{") && hasAuthKey) {
                 val decrypted = SunlightAlarmDispatcher.processNtfyEnvelopePayload(
                     context = this,

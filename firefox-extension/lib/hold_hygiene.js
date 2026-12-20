@@ -160,10 +160,10 @@
       }
     }
 
-    if (CONFIRMED_URL_RE.test(cleanUrl)) {
+    if (onDistrict && CONFIRMED_URL_RE.test(cleanUrl)) {
       const isOrderSummaryOnly = /order-summary/i.test(cleanUrl) && !STRONG_CONFIRMED_URL_RE.test(cleanUrl);
       if (isOrderSummaryOnly) {
-        if (onDistrict && !PREPAYMENT_CHECKOUT_UI_RE.test(text)) {
+        if (text.trim().length > 0 && !PREPAYMENT_CHECKOUT_UI_RE.test(text)) {
           return {
             state: "BOOKED",
             reason: `Booking confirmation URL detected: ${cleanUrl}`
@@ -455,6 +455,91 @@
     return lines.join("\n");
   }
 
+  const CHIME_FREQUENCIES_HZ = [523.25, 659.25, 783.99, 1046.5];
+
+  async function playChime(options = {}) {
+    const AudioContextCtor =
+      options.AudioContextCtor ||
+      (typeof globalThis !== "undefined" ? (globalThis.AudioContext || globalThis.webkitAudioContext) : null);
+
+    if (typeof AudioContextCtor !== "function") {
+      return { ok: false, played: false, reason: "AudioContext unavailable" };
+    }
+
+    let ctx = null;
+    try {
+      ctx = new AudioContextCtor();
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+        try {
+          await ctx.resume();
+        } catch (_) {
+          // Ignore resume rejection; check state below
+        }
+      }
+      if (ctx.state === "suspended") {
+        if (typeof ctx.close === "function") {
+          try {
+            await ctx.close();
+          } catch (_) {
+            // Ignore close errors
+          }
+        }
+        return { ok: false, played: false, reason: "AudioContext suspended" };
+      }
+
+      const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      const stepSec = 0.11;
+      const noteDurSec = 0.34;
+
+      for (let i = 0; i < CHIME_FREQUENCIES_HZ.length; i++) {
+        const freq = CHIME_FREQUENCIES_HZ[i];
+        const startAt = baseTime + i * stepSec;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = i === CHIME_FREQUENCIES_HZ.length - 1 ? "sine" : "triangle";
+        osc.frequency.setValueAtTime(freq, startAt);
+
+        gain.gain.setValueAtTime(0.0001, startAt);
+        gain.gain.linearRampToValueAtTime(0.22, startAt + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + noteDurSec);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + noteDurSec + 0.02);
+      }
+
+      const closeDelayMs = Number.isFinite(options.closeDelayMs) ? options.closeDelayMs : 1200;
+      if (typeof ctx.close === "function" && closeDelayMs > 0) {
+        const closeTimer = setTimeout(() => {
+          try {
+            Promise.resolve(ctx.close()).catch(() => {});
+          } catch (_) {
+            // Ignore close errors
+          }
+        }, closeDelayMs);
+        if (closeTimer && typeof closeTimer.unref === "function") {
+          closeTimer.unref();
+        }
+      }
+
+      return { ok: true, played: true, notes: CHIME_FREQUENCIES_HZ.length };
+    } catch (err) {
+      if (ctx && typeof ctx.close === "function") {
+        try {
+          await ctx.close();
+        } catch (_) {
+          // Ignore close errors
+        }
+      }
+      return {
+        ok: false,
+        played: false,
+        reason: err && err.message ? err.message : String(err || "Audio playback failed")
+      };
+    }
+  }
+
   return {
     DEFAULT_SEAT_HOLD_MINUTES,
     HOLD_DEADLINE_BUFFER_SECONDS,
@@ -471,6 +556,7 @@
     ALLOWED_REMOTE_COMMANDS,
     REMOTE_SSE_BACKOFF_INITIAL_MS,
     REMOTE_SSE_BACKOFF_MAX_MS,
+    CHIME_FREQUENCIES_HZ,
     parseHoldCountdownSeconds,
     computeHoldDeadlineSeconds,
     isDistrictOrLocalUrl,
@@ -482,6 +568,7 @@
     formatDurationMMSS,
     getCommandTopic,
     parseAndValidateRemoteCommand,
-    formatRemoteStatusSummary
+    formatRemoteStatusSummary,
+    playChime
   };
 }));

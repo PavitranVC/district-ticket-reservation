@@ -24,6 +24,9 @@ class MiniSeatMapView @JvmOverloads constructor(
     private var frame: SeatTimelineStore.TimelineFrame? = null
     private var decodedStates: IntArray = IntArray(0)
     private var rowCounts: List<SeatTimelineStore.RowCountStat> = emptyList()
+    private var cachedGridTotalSeats: Int = 0
+    private var lastHasGrid: Boolean = false
+    private var lastRowCount: Int = 0
     private val density = resources.displayMetrics.density
 
     private val rectF = RectF()
@@ -72,24 +75,38 @@ class MiniSeatMapView @JvmOverloads constructor(
         if (newFrame == null) {
             decodedStates = IntArray(0)
             rowCounts = emptyList()
+            cachedGridTotalSeats = 0
         } else {
             val totalGridSeats = newFrame.layoutRows.sumOf { it.count.coerceAtLeast(0) }
+            cachedGridTotalSeats = totalGridSeats
             decodedStates = if (newFrame.occupancyB64.isNotBlank() && totalGridSeats > 0) {
                 SeatTimelineStore.decodeOccupancyB64(newFrame.occupancyB64, totalGridSeats)
             } else {
                 IntArray(0)
             }
-            rowCounts = SeatTimelineStore.deriveRowCounts(newFrame)
+            val gridAvailable = totalGridSeats > 0 && decodedStates.size == totalGridSeats
+            rowCounts = if (gridAvailable) {
+                emptyList()
+            } else {
+                SeatTimelineStore.deriveRowCounts(newFrame)
+            }
         }
-        requestLayout()
+        val nextHasGrid = hasGrid()
+        val nextRowCount = if (nextHasGrid) {
+            frame?.layoutRows?.size ?: 0
+        } else {
+            rowCounts.size
+        }
+        if (nextHasGrid != lastHasGrid || nextRowCount != lastRowCount) {
+            lastHasGrid = nextHasGrid
+            lastRowCount = nextRowCount
+            requestLayout()
+        }
         invalidate()
     }
 
-    private fun hasGrid(): Boolean {
-        val f = frame ?: return false
-        val total = f.layoutRows.sumOf { it.count.coerceAtLeast(0) }
-        return total > 0 && decodedStates.size == total
-    }
+    private fun hasGrid(): Boolean =
+        cachedGridTotalSeats > 0 && decodedStates.size == cachedGridTotalSeats
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec).coerceAtLeast((220f * density).roundToInt())

@@ -27,12 +27,12 @@ import re
 import sqlite3
 import time
 from typing import Any, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urljoin
 
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
-from src.config import BotConfig, NotificationConfig, TargetConfig, is_strict_https_url, sanitize_ntfy_topic
-from src.crypto_auth import sign_envelope
+from src.config import BotConfig, NotificationConfig, TargetConfig, is_district_https_url, sanitize_ntfy_topic
+from src.crypto_auth import canonical_json
 from src.district_bot import (
     BACKOFF_MAX_SECONDS,
     _EXTRACT_DATES_JS,
@@ -51,6 +51,7 @@ from src.notifier import (
     build_captcha_payload,
     build_encrypted_data_payload,
     build_status_payload,
+    close_shared_http_client,
     send_all_notifications,
     send_ntfy,
 )
@@ -177,22 +178,6 @@ def _quantize_coord(val: float, step: int = 8) -> int:
     return int(round(float(val) / step) * step)
 
 
-def is_district_https_url(url: str | None) -> bool:
-    """Return True only for strict https:// District.in URLs on default port."""
-    clean = (url or "").strip()
-    if not is_strict_https_url(clean):
-        return False
-    try:
-        parsed = urlparse(clean)
-        port = parsed.port
-    except ValueError:
-        return False
-    if port is not None and port != 443:
-        return False
-    host = (parsed.hostname or "").lower()
-    return host == "district.in" or host.endswith(".district.in")
-
-
 def is_palazzo_theatre(theatre_name: str, target: TargetConfig | None = None) -> bool:
     """Enforce Palazzo-only filtering while rejecting excluded cinemas."""
     norm = normalize_text(theatre_name)
@@ -259,6 +244,17 @@ def unpack_occupancy(blob: bytes, seat_count: int) -> list[int]:
     for idx in range(seat_count):
         out.append((blob[idx >> 2] >> ((idx & 3) * 2)) & 0x03)
     return out
+
+
+def _seat_natural_sort_key(seat_id: str) -> tuple[str, int, str]:
+    clean = _clean_space(seat_id).upper()
+    m = _ROW_PREFIX_RE.match(clean)
+    if m:
+        return (m.group(1), int(m.group(2)), clean)
+    m_num = _SEAT_NUM_RE.search(clean)
+    if m_num:
+        return (clean[: m_num.start()], int(m_num.group(1)), clean)
+    return (clean, 10**9, clean)
 
 
 def _extract_row_and_col(raw: Mapping[str, Any]) -> tuple[str, int | None]:
@@ -820,7 +816,16 @@ class SeatTimelineStore:
                         rows_to_insert,
                     )
 
-            self._recompute_and_save_rollup(show_key)
+            self._update_rollup_after_snapshot(
+                show_key=show_key,
+                ts_ms=ts_ms,
+                is_first_snapshot=(prev_row is None),
+                layout_seats=layout_seats,
+                states=states,
+                open_count=open_count,
+                booked_count=booked_count,
+                transitions=transitions,
+            )
 
         return SnapshotIngestResult(
             show_key=show_key,
@@ -1024,6 +1029,106 @@ class SeatTimelineStore:
             "last_updated_ms": last_ts,
         }
 
+    def _update_rollup_after_snapshot(
+        self,
+        *,
+        show_key: str,
+        ts_ms: int,
+        is_first_snapshot: bool,
+        layout_seats: Sequence[Mapping[str, Any]],
+        states: Sequence[int],
+        open_count: int,
+        booked_count: int,
+        transitions: Sequence[RecordedTransition],
+    ) -> None:
+        """Incrementally update ``show_rollups`` in O(N) for chronological snapshots."""
+        if not is_first_snapshot:
+            existing = self._conn.execute(
+                "SELECT * FROM show_rollups WHERE show_key = ?",
+                (show_key,),
+            ).fetchone()
+            if existing is None or ts_ms < int(existing["last_updated_ms"]):
+                self._recompute_and_save_rollup(show_key)
+                return
+            first_row = self._conn.execute(
+                """
+                SELECT captured_at_ms
+                FROM seat_keyframes
+                WHERE show_key = ?
+                ORDER BY captured_at_ms ASC, id ASC
+                LIMIT 1
+                """,
+                (show_key,),
+            ).fetchone()
+            first_ts = int(first_row["captured_at_ms"]) if first_row else ts_ms
+            t50_ms = existing["t50_ms"]
+            t90_ms = existing["t90_ms"]
+            h_surv = existing["h_survival_ms"]
+            f_surv = existing["f_survival_ms"]
+            i_surv = existing["i_survival_ms"]
+            total_reopens = int(existing["total_reopens"])
+        else:
+            first_ts = ts_ms
+            t50_ms = None
+            t90_ms = None
+            h_surv = None
+            f_surv = None
+            i_surv = None
+            total_reopens = 0
+
+        elapsed_ms = max(0, ts_ms - first_ts)
+        bookable = open_count + booked_count
+        if bookable > 0:
+            fill = booked_count / bookable
+            if t50_ms is None and fill >= 0.50:
+                t50_ms = elapsed_ms
+            if t90_ms is None and fill >= 0.90:
+                t90_ms = elapsed_ms
+
+        h_open = False
+        f_open = False
+        i_open = False
+        for meta, st in zip(layout_seats, states):
+            if st == STATE_OPEN:
+                rl = meta["r"]
+                if rl == "H":
+                    h_open = True
+                elif rl == "F":
+                    f_open = True
+                elif rl == "I":
+                    i_open = True
+                if h_open and f_open and i_open:
+                    break
+        if h_open:
+            h_surv = elapsed_ms
+        if f_open:
+            f_surv = elapsed_ms
+        if i_open:
+            i_surv = elapsed_ms
+
+        new_reopens = sum(
+            1 for tr in transitions if tr.to_state == STATE_OPEN and tr.from_state in (STATE_BOOKED, STATE_BLOCKED)
+        )
+        total_reopens += new_reopens
+
+        self._conn.execute(
+            """
+            INSERT INTO show_rollups(
+                show_key, t50_ms, t90_ms, h_survival_ms, f_survival_ms,
+                i_survival_ms, total_reopens, last_updated_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(show_key) DO UPDATE SET
+                t50_ms = excluded.t50_ms,
+                t90_ms = excluded.t90_ms,
+                h_survival_ms = excluded.h_survival_ms,
+                f_survival_ms = excluded.f_survival_ms,
+                i_survival_ms = excluded.i_survival_ms,
+                total_reopens = excluded.total_reopens,
+                last_updated_ms = excluded.last_updated_ms
+            """,
+            (show_key, t50_ms, t90_ms, h_surv, f_surv, i_surv, total_reopens, ts_ms),
+        )
+
     def _recompute_and_save_rollup(self, show_key: str) -> None:
         analytics = self.compute_show_analytics(show_key)
         row_surv = analytics["row_survival_ms"]
@@ -1106,11 +1211,17 @@ class SeatTimelineStore:
 
     def count_recent_fetches(self, now_ms: int, window_ms: int = 3600_000) -> int:
         cutoff = int(now_ms) - int(window_ms)
-        row = self._conn.execute(
+        run_row = self._conn.execute(
             "SELECT COALESCE(SUM(fetch_count), 0) AS total FROM sweep_runs WHERE started_at_ms >= ?",
             (cutoff,),
         ).fetchone()
-        return int(row["total"]) if row else 0
+        kf_row = self._conn.execute(
+            "SELECT COUNT(*) AS total FROM seat_keyframes WHERE captured_at_ms >= ?",
+            (cutoff,),
+        ).fetchone()
+        runs_total = int(run_row["total"]) if run_row else 0
+        kf_total = int(kf_row["total"]) if kf_row else 0
+        return max(runs_total, kf_total)
 
     def can_send_prime_alert(
         self,
@@ -1211,7 +1322,7 @@ class SeatTimelineStore:
         fetch_cap = max(120, limit * 80)
         rows = self._conn.execute(
             """
-            SELECT captured_at_ms, seat_id, to_state, event_type, is_prime_row
+            SELECT captured_at_ms, seat_id, row_label, from_state, to_state, event_type, is_prime_row
             FROM seat_transitions
             WHERE show_key = ?
             ORDER BY captured_at_ms DESC, id DESC
@@ -1227,12 +1338,23 @@ class SeatTimelineStore:
             grouped.setdefault(int(row["captured_at_ms"]), []).append(row)
 
         summaries: list[dict[str, Any]] = []
+        seat_cap = max(1, max_seats_per_event)
         for ts in sorted(grouped.keys(), reverse=True):
             items = grouped[ts]
             opened_cnt = sum(1 for r in items if int(r["to_state"]) == STATE_OPEN)
             closed_cnt = sum(1 for r in items if int(r["to_state"]) == STATE_BOOKED)
             ev_types = {str(r["event_type"]) for r in items}
             has_prime_open = any(int(r["to_state"]) == STATE_OPEN and int(r["is_prime_row"]) == 1 for r in items)
+            prime_reopened = sorted(
+                dict.fromkeys(
+                    str(r["seat_id"])
+                    for r in items
+                    if int(r["to_state"]) == STATE_OPEN
+                    and int(r["from_state"]) in (STATE_BOOKED, STATE_BLOCKED)
+                    and str(r["row_label"]).upper() in ALERT_PRIME_ROW_SET
+                ),
+                key=_seat_natural_sort_key,
+            )
 
             if "BLOCK_OPENED" in ev_types or opened_cnt >= BLOCK_OPEN_THRESHOLD:
                 dom_type = "BLOCK_OPENED"
@@ -1249,14 +1371,16 @@ class SeatTimelineStore:
 
             if dom_type in {"BLOCK_OPENED", "PRIME_ROW_OPENED", "CANCEL_REOPEN", "HOLD_RELEASED"}:
                 seat_ids = [str(r["seat_id"]) for r in items if int(r["to_state"]) == STATE_OPEN]
+                unique_seats = list(dict.fromkeys(prime_reopened + seat_ids))[:seat_cap]
             else:
                 seat_ids = [str(r["seat_id"]) for r in items]
-            unique_seats = list(dict.fromkeys(seat_ids))[: max(1, max_seats_per_event)]
+                unique_seats = list(dict.fromkeys(seat_ids))[:seat_cap]
 
             summaries.append(
                 {
                     "event_type": dom_type,
                     "seat_ids": unique_seats,
+                    "prime_reopened_seats": prime_reopened[:seat_cap],
                     "delta_open": opened_cnt,
                     "delta_booked": closed_cnt,
                     "ts": ts,
@@ -1481,9 +1605,18 @@ def _pack_row_major_summary(
     return occ_b64, layout_rows, row_counts, ordered_prime
 
 
-def _estimate_v2_envelope_bytes(plaintext_bytes: int) -> int:
+def _estimate_v2_envelope_bytes(
+    plaintext_bytes: int,
+    *,
+    has_ctx: bool = True,
+    ts_ms: int | None = None,
+) -> int:
     b64_ct_len = ((plaintext_bytes + 16 + 2) // 3) * 4
-    return b64_ct_len + 240
+    ts_len = len(str(int(ts_ms))) if ts_ms is not None else max(13, len(str(_now_ms())))
+    # Exact canonical JSON v2 envelope overhead:
+    # {"alg":"AES-256-GCM+HMAC-SHA256","ct":"<b64>","iv":"<24>","nonce":"<32>","sig":"<64>","ts":<digits>,"v":2}
+    # = 201 + ts_len (+25 when "ctx":"<16>" is present).
+    return b64_ct_len + 201 + ts_len + (25 if has_ctx else 0)
 
 
 def _measure_relay_bytes(
@@ -1492,16 +1625,11 @@ def _measure_relay_bytes(
     auth_key: str | None = None,
     topic: str | None = None,
 ) -> int:
-    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    if auth_key:
-        env = sign_envelope(
-            dict(payload),
-            auth_key,
-            topic=sanitize_ntfy_topic(topic) or None,
-            channel="ntfy-alert",
-        )
-        return len(env.encode("utf-8"))
-    return _estimate_v2_envelope_bytes(len(raw))
+    del auth_key  # Sized deterministically without encrypting per candidate.
+    raw = canonical_json(dict(payload)).encode("utf-8")
+    # build_encrypted_data_payload always passes channel="ntfy-alert", so ctx is always present.
+    del topic
+    return _estimate_v2_envelope_bytes(len(raw), has_ctx=True)
 
 
 def build_timeline_relay_payload(
@@ -1520,25 +1648,56 @@ def build_timeline_relay_payload(
     if show is None or kf is None:
         raise ValueError(f"No snapshot data found for show_key={show_key!r}.")
 
+    captured_at_ms = int(kf["captured_at_ms"])
     analytics = store.compute_show_analytics(show_key)
     occ_b64, layout_rows, row_counts, prime_rows = _pack_row_major_summary(layout_seats, rows_order, states)
     recent_events = store.get_recent_event_summaries(show_key, limit=max(1, max_events), max_seats_per_event=10)
+    prime_rows_placeholders = ",".join("?" for _ in ALERT_PRIME_ROWS)
+    prime_reopen_rows = store._conn.execute(
+        f"""
+        SELECT seat_id
+        FROM seat_transitions
+        WHERE show_key = ?
+          AND captured_at_ms = ?
+          AND to_state = ?
+          AND from_state IN (?, ?)
+          AND UPPER(row_label) IN ({prime_rows_placeholders})
+        ORDER BY id ASC
+        """,
+        [show_key, captured_at_ms, STATE_OPEN, STATE_BOOKED, STATE_BLOCKED, *ALERT_PRIME_ROWS],
+    ).fetchall()
+    current_prime_reopened = list(
+        dict.fromkeys(
+            s[:12]
+            for s in sorted(
+                {str(r["seat_id"]) for r in prime_reopen_rows},
+                key=_seat_natural_sort_key,
+            )
+        )
+    )
 
     def _trim_events(evs: Sequence[Mapping[str, Any]], cap: int, seat_cap: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for ev in evs[:cap]:
-            out.append(
-                {
-                    "event_type": str(ev.get("event_type") or "OPENED"),
-                    "seat_ids": [str(s)[:12] for s in list(ev.get("seat_ids") or [])[:seat_cap]],
-                    "delta_open": int(ev.get("delta_open") or 0),
-                    "delta_booked": int(ev.get("delta_booked") or 0),
-                    "ts": int(ev.get("ts") or 0),
-                }
-            )
+            item: dict[str, Any] = {
+                "event_type": str(ev.get("event_type") or "OPENED"),
+                "seat_ids": [str(s)[:12] for s in list(ev.get("seat_ids") or [])[:seat_cap]],
+                "delta_open": int(ev.get("delta_open") or 0),
+                "delta_booked": int(ev.get("delta_booked") or 0),
+                "ts": int(ev.get("ts") or 0),
+            }
+            ev_prime = [str(s)[:12] for s in list(ev.get("prime_reopened_seats") or [])[:seat_cap]]
+            if ev_prime:
+                item["prime_reopened_seats"] = ev_prime
+            out.append(item)
         return out
 
-    def _make_base(theatre_cap: int = 80, movie_cap: int = 80, verdict_cap: int = 120) -> dict[str, Any]:
+    def _make_base(
+        theatre_cap: int = 80,
+        movie_cap: int = 80,
+        verdict_cap: int = 120,
+        prime_seat_cap: int = 10,
+    ) -> dict[str, Any]:
         return {
             "type": RELAY_MESSAGE_TYPE,
             "show_key": str(show["show_key"]),
@@ -1547,11 +1706,12 @@ def build_timeline_relay_payload(
             "format_label": str(show["format_label"])[:32],
             "show_date": str(show["show_date"])[:16],
             "show_time": str(show["show_time"])[:16],
-            "captured_at_ms": int(kf["captured_at_ms"]),
+            "captured_at_ms": captured_at_ms,
             "open_count": int(kf["open_count"]),
             "booked_count": int(kf["booked_count"]),
             "blocked_count": int(kf["blocked_count"]),
             "prime_rows": prime_rows,
+            "prime_reopened_seats": current_prime_reopened[:prime_seat_cap],
             "analytics": {
                 "t50_ms": analytics["t50_ms"],
                 "t90_ms": analytics["t90_ms"],
@@ -1562,34 +1722,34 @@ def build_timeline_relay_payload(
 
     candidates: list[dict[str, Any]] = []
     if occ_b64 and layout_rows:
-        c1 = _make_base()
+        c1 = _make_base(prime_seat_cap=10)
         c1["events"] = _trim_events(recent_events, max_events, 10)
         c1["occupancy_b64"] = occ_b64
         c1["layout_rows"] = layout_rows
         c1["row_counts"] = row_counts
         candidates.append(c1)
 
-        c2 = _make_base()
+        c2 = _make_base(prime_seat_cap=8)
         c2["events"] = _trim_events(recent_events, min(max_events, 5), 8)
         c2["occupancy_b64"] = occ_b64
         c2["layout_rows"] = layout_rows
         candidates.append(c2)
 
-    c3 = _make_base()
+    c3 = _make_base(prime_seat_cap=8)
     c3["events"] = _trim_events(recent_events, min(max_events, 5), 8)
     c3["row_counts"] = row_counts
     candidates.append(c3)
 
-    c4 = _make_base(theatre_cap=60, movie_cap=60, verdict_cap=80)
+    c4 = _make_base(theatre_cap=60, movie_cap=60, verdict_cap=80, prime_seat_cap=5)
     c4["events"] = _trim_events(recent_events, 3, 5)
     c4["row_counts"] = row_counts
     candidates.append(c4)
 
-    c5 = _make_base(theatre_cap=48, movie_cap=48, verdict_cap=64)
+    c5 = _make_base(theatre_cap=48, movie_cap=48, verdict_cap=64, prime_seat_cap=4)
     c5["events"] = _trim_events(recent_events, 2, 4)
     candidates.append(c5)
 
-    c6 = _make_base(theatre_cap=40, movie_cap=40, verdict_cap=48)
+    c6 = _make_base(theatre_cap=40, movie_cap=40, verdict_cap=48, prime_seat_cap=0)
     c6["events"] = []
     candidates.append(c6)
 
@@ -2099,6 +2259,10 @@ tr.show-row.selected{background:#0c2d48}
   let playTimer = null;
   let renderedLayoutHash = "";
   let seatRects = [];
+  let markerByIdx = Object.create(null);
+  let activeMarkerIdx = -1;
+  let curvePlayhead = null;
+  let curvePts = [];
 
   function svgEl(tag, attrs){
     const n = document.createElementNS(SVG_NS, tag);
@@ -2242,6 +2406,8 @@ tr.show-row.selected{background:#0c2d48}
 
   function renderMarkers(){
     clearEl(els.markers);
+    markerByIdx = Object.create(null);
+    activeMarkerIdx = -1;
     if(!curShow) return;
     const frames = curShow.frames;
     const denom = Math.max(1, frames.length - 1);
@@ -2265,11 +2431,15 @@ tr.show-row.selected{background:#0c2d48}
       dot.addEventListener("mousemove", positionTip);
       dot.addEventListener("mouseleave", hideTip);
       els.markers.appendChild(dot);
+      markerByIdx[i] = dot;
+      if(i === curIdx) activeMarkerIdx = i;
     });
   }
 
   function renderCurve(){
     clearEl(els.curveSvg);
+    curvePlayhead = null;
+    curvePts = [];
     if(!curShow || curShow.frames.length === 0) return;
     const frames = curShow.frames;
     const W = 900, H = 150, P = 18;
@@ -2281,6 +2451,7 @@ tr.show-row.selected{background:#0c2d48}
       const y = (H - P) - fill * (H - P*2);
       return [x, y, fill];
     });
+    curvePts = pts;
     for(const pct of [0, 50, 90, 100]){
       const y = (H - P) - (pct / 100) * (H - P*2);
       els.curveSvg.appendChild(svgEl("line", {x1:P, y1:y, x2:W-P, y2:y, stroke:"#1f2937", "stroke-dasharray":pct===50||pct===90?"4 4":"none"}));
@@ -2295,13 +2466,27 @@ tr.show-row.selected{background:#0c2d48}
       els.curveSvg.appendChild(svgEl("circle", {cx:pts[i][0].toFixed(1), cy:pts[i][1].toFixed(1), r:"4", fill:DOT_COLORS[fr.dot]||"#94a3b8"}));
     });
     const phX = pts[curIdx] ? pts[curIdx][0] : P;
-    els.curveSvg.appendChild(svgEl("line", {x1:phX, y1:P-4, x2:phX, y2:H-P+4, stroke:"#f8fafc", "stroke-width":"1.6"}));
+    curvePlayhead = svgEl("line", {x1:phX, y1:P-4, x2:phX, y2:H-P+4, stroke:"#f8fafc", "stroke-width":"1.6"});
+    els.curveSvg.appendChild(curvePlayhead);
     els.curveSvg.onclick = (ev)=>{
       const rect = els.curveSvg.getBoundingClientRect();
       const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left - P*(rect.width/W)) / Math.max(1, (W - P*2)*(rect.width/W))));
       stopPlay();
       setFrame(Math.round(rel * (frames.length - 1)));
     };
+  }
+
+  function updateTimelineCursor(){
+    if(activeMarkerIdx !== curIdx){
+      if(markerByIdx[activeMarkerIdx]) markerByIdx[activeMarkerIdx].classList.remove("active");
+      if(markerByIdx[curIdx]) markerByIdx[curIdx].classList.add("active");
+      activeMarkerIdx = curIdx;
+    }
+    if(curvePlayhead && curvePts[curIdx]){
+      const phX = curvePts[curIdx][0];
+      curvePlayhead.setAttribute("x1", String(phX));
+      curvePlayhead.setAttribute("x2", String(phX));
+    }
   }
 
   function renderAnalytics(){
@@ -2426,8 +2611,7 @@ tr.show-row.selected{background:#0c2d48}
       }
     }
 
-    renderMarkers();
-    renderCurve();
+    updateTimelineCursor();
   }
 
   function jumpEvent(dir){
@@ -2452,6 +2636,8 @@ tr.show-row.selected{background:#0c2d48}
     renderedLayoutHash = "";
     curIdx = Math.max(0, found.frames.length - 1);
     renderAnalytics();
+    renderMarkers();
+    renderCurve();
     setFrame(curIdx);
   }
 
@@ -2499,10 +2685,15 @@ def generate_timeline_html(
     db_path: str | Path,
     out_path: str | Path,
     show_key: str | None = None,
+    *,
+    store: SeatTimelineStore | None = None,
 ) -> Path:
     """Generate a self-contained offline interactive HTML report from ``db_path``."""
-    with SeatTimelineStore(db_path) as store:
+    if store is not None:
         payload = store.export_report_payload(selected_show_key=show_key)
+    else:
+        with SeatTimelineStore(db_path) as tmp_store:
+            payload = tmp_store.export_report_payload(selected_show_key=show_key)
 
     title_text = html.escape("Palazzo Seat Open/Close Timeline", quote=True)
     safe_json = _safe_json_for_script(payload)
@@ -2573,8 +2764,15 @@ async def _collect_palazzo_show_links(
             fmt_label = _dedupe_format_label(str(sess.get("format_text") or "")) or "IMAX 2D"
             href = _clean_space(sess.get("href"))
             if not href:
+                logger.warning(
+                    "[SEAT] Skipping Palazzo showtime %r (%s %s) lacking href (button-only slot).",
+                    theatre_name,
+                    iso_date,
+                    time_text,
+                )
                 continue
-            seat_url = href if href.startswith("http") else f"{base}{href}"
+            anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{base}/"
+            seat_url = urljoin(anchor_base, href)
             if not is_district_https_url(seat_url):
                 continue
             show_key = build_show_key(movie_title or cfg.target.movie_names[0], theatre_name, iso_date, time_text, fmt_label)
@@ -2640,9 +2838,15 @@ def filter_and_prioritize_palazzo_shows(
         if last_ms is None:
             due.append((0, dict(show)))
             continue
+        meta = store.get_show_meta(sk)
+        raw_status = str(show.get("status") or "").strip().upper()
+        if str(show.get("is_available") or "").strip() == "0":
+            raw_status = "SOLD_OUT"
+        elif not raw_status:
+            raw_status = str(meta["status"]).strip().upper() if (meta and meta.get("status")) else "OPEN"
         start_ms = _parse_show_start_ms(str(show.get("show_date") or ""), str(show.get("show_time") or ""))
         min_s, _max_s = compute_show_recheck_interval_seconds(
-            start_ms, now_ms, status=str(show.get("status") or "OPEN")
+            start_ms, now_ms, status=raw_status
         )
         if (now_ms - last_ms) >= int(min_s * 1000):
             due.append((last_ms, dict(show)))
@@ -2717,8 +2921,8 @@ async def run_palazzo_seat_sweep(
                             note=f"Reached max_seat_fetches_per_hour={cap}",
                         )
                         if once:
-                            if resolved_report:
-                                generate_timeline_html(resolved_db, resolved_report)
+                            if resolved_report and not Path(resolved_report).exists():
+                                generate_timeline_html(resolved_db, resolved_report, store=store)
                             return SeatSweepResult(
                                 success=True,
                                 reason=f"Hourly seat fetch budget reached ({used_fetches}/{cap}); paused safely.",
@@ -2813,8 +3017,8 @@ async def run_palazzo_seat_sweep(
                         )
                         consecutive_failures = 0
 
-                        if resolved_report:
-                            generate_timeline_html(resolved_db, resolved_report)
+                        if resolved_report and (wake_scanned > 0 or not Path(resolved_report).exists()):
+                            generate_timeline_html(resolved_db, resolved_report, store=store)
 
                         if once:
                             return SeatSweepResult(
@@ -2831,11 +3035,11 @@ async def run_palazzo_seat_sweep(
                             )
                     except (asyncio.CancelledError, KeyboardInterrupt):
                         if resolved_report and wake_scanned > 0:
-                            generate_timeline_html(resolved_db, resolved_report)
+                            generate_timeline_html(resolved_db, resolved_report, store=store)
                         raise
                     except _CaptchaBlockError as exc:
                         if resolved_report and wake_scanned > 0:
-                            generate_timeline_html(resolved_db, resolved_report)
+                            generate_timeline_html(resolved_db, resolved_report, store=store)
                         consecutive_failures += 1
                         logger.warning("[SEAT] CAPTCHA / 403 / 429 block detected (never bypassed): %s", exc.reason)
                         store.record_sweep_run(
@@ -2880,7 +3084,7 @@ async def run_palazzo_seat_sweep(
                     except Exception as exc:  # noqa: BLE001
                         if resolved_report and wake_scanned > 0:
                             try:
-                                generate_timeline_html(resolved_db, resolved_report)
+                                generate_timeline_html(resolved_db, resolved_report, store=store)
                             except Exception as rep_exc:  # noqa: BLE001
                                 logger.warning("[SEAT] Failed to regenerate HTML report after error: %s", rep_exc)
                         consecutive_failures += 1
@@ -2918,3 +3122,4 @@ async def run_palazzo_seat_sweep(
                     await asyncio.sleep(sleep_s)
             finally:
                 await context.close()
+                await close_shared_http_client()

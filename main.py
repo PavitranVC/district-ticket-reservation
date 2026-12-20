@@ -10,7 +10,7 @@ import sys
 from src.config import load_config
 from src.district_bot import run_booking_loop, run_login_flow
 from src.logging_utils import setup_logging
-from src.notifier import build_seat_locked_payload, send_all_notifications, send_ntfy
+from src.notifier import build_seat_locked_payload, close_shared_http_client, send_all_notifications, send_ntfy
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -94,56 +94,59 @@ async def _async_main(args: argparse.Namespace) -> int:
         cfg.target.preferred_time,
     )
 
-    if args.test_ntfy:
-        payload = build_seat_locked_payload(
-            cfg.notifications,
-            movie=cfg.target.movie_names[0],
-            theatre="PVR Palazzo, The Nexus Vijaya Mall, Chennai",
-            showtime=cfg.target.preferred_time,
-            seat_label="G15 (TEST ALARM)",
-            tier_label="ELITE",
-            date_label=f"{cfg.target.target_date} {cfg.target.target_month_hint or ''}".strip(),
-            format_label=cfg.target.format_strict or "",
-            checkout_url=cfg.target.direct_movie_url or cfg.browser.base_url,
-        )
-        results = await send_all_notifications(
-            cfg.notifications,
-            payload,
-            alert_type="TEST_ALARM",
-            ntfy_sender=send_ntfy,
-        )
-        ok = results.get("ntfy", False)
-        print(f"Test ntfy alert {'delivered' if ok else 'FAILED'} -> {payload.url}")
-        for ch, ch_ok in results.items():
-            if ch != "ntfy":
-                print(f"  Backup channel {ch}: {'delivered' if ch_ok else 'FAILED'}")
-        return 0 if ok else 1
+    try:
+        if args.test_ntfy:
+            payload = build_seat_locked_payload(
+                cfg.notifications,
+                movie=cfg.target.movie_names[0],
+                theatre="PVR Palazzo, The Nexus Vijaya Mall, Chennai",
+                showtime=cfg.target.preferred_time,
+                seat_label="G15 (TEST ALARM)",
+                tier_label="ELITE",
+                date_label=f"{cfg.target.target_date} {cfg.target.target_month_hint or ''}".strip(),
+                format_label=cfg.target.format_strict or "",
+                checkout_url=cfg.target.direct_movie_url or cfg.browser.base_url,
+            )
+            results = await send_all_notifications(
+                cfg.notifications,
+                payload,
+                alert_type="TEST_ALARM",
+                ntfy_sender=send_ntfy,
+            )
+            ok = results.get("ntfy", False)
+            print(f"Test ntfy alert {'delivered' if ok else 'FAILED'} -> {payload.url}")
+            for ch, ch_ok in results.items():
+                if ch != "ntfy":
+                    print(f"  Backup channel {ch}: {'delivered' if ch_ok else 'FAILED'}")
+            return 0 if ok else 1
 
-    if args.login:
-        ok = await run_login_flow(cfg)
-        return 0 if ok else 1
+        if args.login:
+            ok = await run_login_flow(cfg)
+            return 0 if ok else 1
 
-    result = await run_booking_loop(
-        cfg,
-        dry_run=args.dry_run,
-        once=args.once,
-        wait_on_lock=not args.no_wait,
-    )
-    logger.info("Run finished: success=%s | reason=%s", result.success, result.reason)
-    if result.success:
-        print(
-            f"\n[SUCCESS] {result.reason}\n"
-            f"  Movie:    {result.movie} ({result.format_label})\n"
-            f"  Theatre:  {result.theatre}\n"
-            f"  Slot:     {result.date_label} {result.showtime}\n"
-            f"  Seat:     {result.seat_label} [{result.tier_label or 'STANDARD'}]\n"
-            f"  URL:      {result.checkout_url}\n"
-            f"  Shot:     {result.screenshot_path}"
+        result = await run_booking_loop(
+            cfg,
+            dry_run=args.dry_run,
+            once=args.once,
+            wait_on_lock=not args.no_wait,
         )
-        return 0
+        logger.info("Run finished: success=%s | reason=%s", result.success, result.reason)
+        if result.success:
+            print(
+                f"\n[SUCCESS] {result.reason}\n"
+                f"  Movie:    {result.movie} ({result.format_label})\n"
+                f"  Theatre:  {result.theatre}\n"
+                f"  Slot:     {result.date_label} {result.showtime}\n"
+                f"  Seat:     {result.seat_label} [{result.tier_label or 'STANDARD'}]\n"
+                f"  URL:      {result.checkout_url}\n"
+                f"  Shot:     {result.screenshot_path}"
+            )
+            return 0
 
-    print(f"\n[STOPPED] {result.reason}")
-    return 1
+        print(f"\n[STOPPED] {result.reason}")
+        return 1
+    finally:
+        await close_shared_http_client()
 
 
 def main(argv: list[str] | None = None) -> int:

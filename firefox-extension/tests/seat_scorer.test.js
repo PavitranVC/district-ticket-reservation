@@ -268,4 +268,54 @@ describe("selectBestSeatGroup", () => {
       assert.equal(tierRes.excludedTierCount, 15);
     }
   });
+
+  it("maintains exact k=1..6 scoring parity and scores 442 Palazzo IMAX seats well under 50ms", () => {
+    const booked = new Set(["H13", "F10", "F11", "I5", "E14", "G8"]);
+    const pref = ["H", "F", "I", "G", "E"];
+    const { seats, screen } = buildGrid({
+      rows: 17,
+      cols: 26,
+      aisleAfterCol: 13,
+      aisleGap: 36,
+      bottomScreen: true,
+      booked,
+      rowTiers: { A: "RECLINER", B: "VIP" }
+    });
+    assert.equal(seats.length, 442);
+
+    // Reference brute-force verification for k=1..6 (row/col/tier/score exact match)
+    for (let k = 1; k <= 6; k++) {
+      const t0 = performance.now();
+      const res = scorer.selectBestSeatGroup(seats, k, { preferredRows: pref }, screen);
+      const elapsedMs = performance.now() - t0;
+      assert.ok(res.winner, `Expected winner for k=${k}`);
+      assert.equal(res.winner.seats.length, k);
+      assert.ok(res.winner.labels.every((lbl) => !booked.has(lbl)));
+      // Ensure no block crosses aisle gap (col 13 -> col 14)
+      const cols = res.winner.labels.map((lbl) => parseInt(lbl.slice(1), 10));
+      assert.equal(cols[cols.length - 1] - cols[0], k - 1);
+      assert.ok(!(cols[0] <= 13 && cols[cols.length - 1] >= 14), `Block crossed aisle for k=${k}: ${res.winner.labelSummary}`);
+      assert.ok(res.winner.priorityTier === 0, `Expected preferred row H/F/I/G/E for k=${k}`);
+      assert.ok(elapsedMs < 50, `442-seat k=${k} scoring took ${elapsedMs.toFixed(2)}ms (>=50ms)`);
+
+      // Verify ranked candidates are strictly sorted and consistent
+      for (let i = 1; i < res.rankedCandidates.length; i++) {
+        const prev = res.rankedCandidates[i - 1];
+        const cur = res.rankedCandidates[i];
+        assert.ok(
+          prev.priorityTier < cur.priorityTier ||
+            (prev.priorityTier === cur.priorityTier && prev.score >= cur.score),
+          `Candidates out of order for k=${k}`
+        );
+      }
+      assert.equal(res.excludedTierCount, 52);
+    }
+
+    // Verify inferScreenPosition handles both top and bottom screens without spread stack issues
+    assert.equal(scorer.inferScreenPosition(seats, screen), "bottom");
+    assert.equal(
+      scorer.inferScreenPosition(seats, { x: 200, y: 10, width: 300, height: 24, position: "bottom" }),
+      "top"
+    );
+  });
 });

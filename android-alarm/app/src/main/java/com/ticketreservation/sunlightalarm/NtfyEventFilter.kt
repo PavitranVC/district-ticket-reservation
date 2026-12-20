@@ -63,6 +63,15 @@ object NtfyEventFilter {
         return obj.has("v") && obj.has("alg") && obj.has("sig") && (obj.has("ct") || obj.has("payload"))
     }
 
+    private fun findFirstValidClickUrl(text: String): String? =
+        CHECKOUT_URL_REGEX.findAll(text)
+            .mapNotNull { match ->
+                DistrictDeepLinkHelper.sanitizeTargetUrl(
+                    match.value.trimEnd('.', ',', ';', ':', '!', '?')
+                )
+            }
+            .firstOrNull()
+
     fun parseAndFilter(
         jsonLine: String,
         remotePin: String = "",
@@ -74,6 +83,7 @@ object NtfyEventFilter {
         expectedTopic: String? = null,
         expectedChannel: String? = "ntfy-alert",
         requireContextBinding: Boolean? = null,
+        hasStoredAuthKey: Boolean = false,
         onVerifiedNonce: ((String) -> Unit)? = null,
         onTimelineUpdate: ((String, JSONObject) -> Unit)? = null
     ): NtfyAlarmPayload? {
@@ -117,6 +127,10 @@ object NtfyEventFilter {
         val id = obj.optNonNullString("id")
         val outerPriority = if (obj.isNull("priority")) 3 else obj.optInt("priority", 3)
         val cleanPin = remotePin.trim()
+        if (hasStoredAuthKey && cleanPin.isEmpty()) {
+            // Fail closed when a stored key exists but failed to unwrap; never degrade to unsigned alerts.
+            return null
+        }
         val enforceSignature = cleanPin.isNotEmpty() && requireSignedAlerts
 
         val title: String
@@ -173,7 +187,7 @@ object NtfyEventFilter {
             priority = parsePriority(payloadObj.opt("priority"), outerPriority)
             rawClickCandidate = payloadObj.optNonNullString("click").trim()
                 .ifBlank { payloadObj.optNonNullString("clickUrl").trim() }
-                .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
+                .ifBlank { findFirstValidClickUrl(message) }
             authenticated = true
         } else {
             val isEnvelope = innerJsonObj != null && isSignedEnvelopeShape(innerJsonObj)
@@ -207,7 +221,7 @@ object NtfyEventFilter {
                 priority = parsePriority(signedPayloadObj.opt("priority"), outerPriority)
                 rawClickCandidate = signedPayloadObj.optNonNullString("click").trim()
                     .ifBlank { obj.optNonNullString("click").trim() }
-                    .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
+                    .ifBlank { findFirstValidClickUrl(message) }
             } else {
                 if (innerJsonObj != null && SeatTimelineStore.isTimelineUpdateType(innerJsonObj.optNonNullString("type"))) {
                     return null
@@ -217,7 +231,7 @@ object NtfyEventFilter {
                 message = rawMessage.ifBlank { title }
                 priority = outerPriority
                 rawClickCandidate = obj.optNonNullString("click").trim().ifBlank {
-                    CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?')
+                    findFirstValidClickUrl(message)
                 }
             }
             authenticated = false

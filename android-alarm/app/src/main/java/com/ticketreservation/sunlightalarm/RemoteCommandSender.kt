@@ -27,7 +27,7 @@ object RemoteCommandSender {
     private const val DEFAULT_TIMEOUT_MS = 10_000
     val ALLOWED_COMMANDS = setOf("STOP", "PAUSE", "RESUME", "STATUS")
 
-    private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "RemoteCommandSender").apply { isDaemon = true }
     }
 
@@ -189,8 +189,32 @@ object RemoteCommandSender {
         pin: String,
         callback: (RemoteCommandResult) -> Unit
     ) {
+        sendCommandAsyncWithOpener(
+            server = server,
+            commandTopic = commandTopic,
+            cmd = cmd,
+            pin = pin,
+            connectionOpener = null,
+            callback = callback
+        )
+    }
+
+    internal fun sendCommandAsyncWithOpener(
+        server: String,
+        commandTopic: String,
+        cmd: String,
+        pin: String,
+        connectionOpener: ((String) -> HttpURLConnection)? = null,
+        callback: (RemoteCommandResult) -> Unit
+    ) {
         executor.execute {
-            val result = sendCommandSync(server, commandTopic, cmd, pin)
+            val result = sendCommandSyncWithOpener(
+                server = server,
+                commandTopic = commandTopic,
+                cmd = cmd,
+                pin = pin,
+                connectionOpener = connectionOpener
+            )
             callback(result)
         }
     }

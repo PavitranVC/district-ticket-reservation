@@ -405,17 +405,27 @@ class MotoG54SimulationTest {
         assertEquals("CAPTCHA", discordCaptcha.matchedMarker)
         assertTrue(discordCaptcha.title.contains("CAPTCHA", ignoreCase = true))
 
-        // 6. Official ntfy app plaintext Dune alert
-        val ntfyAppDune = NotificationBridgeMatcher.match(
+        // 6. Official ntfy app plaintext bare "Dune" without bot sender or high-priority marker is ignored
+        val ntfyAppBareDune = NotificationBridgeMatcher.match(
             NotificationBridgeInput(
                 packageName = "io.heckel.ntfy",
                 title = "Booking Alert",
                 text = "Dune: Part Three IMAX 2D slots live at Palazzo"
             )
         )
-        assertNotNull(ntfyAppDune)
-        assertEquals("ntfy", ntfyAppDune!!.sourceLabel)
-        assertEquals("Dune", ntfyAppDune.matchedMarker)
+        assertNull(ntfyAppBareDune)
+
+        // Official ntfy app plaintext high-priority marker still triggers
+        val ntfyAppUrgent = NotificationBridgeMatcher.match(
+            NotificationBridgeInput(
+                packageName = "io.heckel.ntfy",
+                title = "Booking Alert",
+                text = "SEAT LOCKED: Dune: Part Three IMAX 2D at Palazzo"
+            )
+        )
+        assertNotNull(ntfyAppUrgent)
+        assertEquals("ntfy", ntfyAppUrgent!!.sourceLabel)
+        assertEquals("SEAT LOCKED", ntfyAppUrgent.matchedMarker)
 
         // 7. Ignored: Unrelated WhatsApp messages (even if text mentions Dune or SEAT LOCKED)
         assertNull(
@@ -478,5 +488,19 @@ class MotoG54SimulationTest {
                 )
             )
         )
+    }
+
+    @Test
+    fun sseCatchupSkewAndReconnectGapRecoveryPoll_coverOutagesOver120s() {
+        assertEquals(12 * 60_000L, ListenerWatchdogPolicy.SSE_CATCHUP_MAX_CLOCK_SKEW_MS)
+        assertEquals(120_000L, ListenerWatchdogPolicy.RECONNECT_GAP_POLL_THRESHOLD_MS)
+
+        assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(false, null))
+        assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(false, 25_000L))
+        assertFalse(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(false, 10_000L))
+
+        assertFalse(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, null))
+        assertFalse(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, 120_000L))
+        assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, 120_001L))
     }
 }

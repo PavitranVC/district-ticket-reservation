@@ -31,6 +31,11 @@
   const STATUS_NOISE_RE = /\b(sold\s*out|house\s*full|housefull|filling\s*fast|fast\s*filling|almost\s*full|available|unavailable|disabled|booking\s*closed)\b/gi;
   const TIME_TOKEN_RE = /\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i;
   const TIME_TOKEN_GLOBAL_RE = /\b\d{1,2}:\d{2}\s*(?:AM|PM)\b/gi;
+  const MMSS_FAST_RE = /\d{1,2}:[0-5]\d/;
+  const CHECKOUT_URL_RE = /(?:^|\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\/|$|\?)/i;
+  const NON_CHECKOUT_PATH_RE = /\/(?:seat-layout|movies)\//i;
+  const CHECKOUT_UI_RE = /(?:order\s+summary|payment\s+options|complete\s+(?:your\s+)?booking|pay\s*₹|proceed\s+to\s+pay|time\s+left\s+to\s+complete)/i;
+  const MUTATION_COALESCE_MS = 16;
 
   let stepBusy = false;
 
@@ -53,12 +58,18 @@
       let observer = null;
       let intervalId = null;
       let timeoutId = null;
+      let coalesceTimerId = null;
+      let lastCheckMs = Date.now();
 
       function finish(value) {
         if (settled) return;
         settled = true;
         if (observer) {
           try { observer.disconnect(); } catch (_) {}
+        }
+        if (coalesceTimerId !== null) {
+          clearTimeout(coalesceTimerId);
+          coalesceTimerId = null;
         }
         if (intervalId !== null) clearInterval(intervalId);
         if (timeoutId !== null) clearTimeout(timeoutId);
@@ -67,6 +78,7 @@
 
       function check() {
         if (settled) return;
+        lastCheckMs = Date.now();
         try {
           const value = predicate();
           if (value) finish(value);
@@ -75,11 +87,25 @@
         }
       }
 
+      function scheduleCoalescedCheck() {
+        if (settled || coalesceTimerId !== null) return;
+        const elapsed = Date.now() - lastCheckMs;
+        if (elapsed >= MUTATION_COALESCE_MS) {
+          check();
+          return;
+        }
+        const waitMs = Math.max(0, MUTATION_COALESCE_MS - elapsed);
+        coalesceTimerId = setTimeout(() => {
+          coalesceTimerId = null;
+          check();
+        }, waitMs);
+      }
+
       if (typeof MutationObserver === "function" && typeof document !== "undefined") {
         const target = document.documentElement || document.body;
         if (target) {
           try {
-            observer = new MutationObserver(() => check());
+            observer = new MutationObserver(scheduleCoalescedCheck);
             observer.observe(target, {
               childList: true,
               subtree: true,
@@ -107,14 +133,33 @@
     return String(text || "").replace(/\s+/g, " ").trim();
   }
 
-  function isVisible(el) {
-    if (!el) return false;
+  function safeResolveUrl(rawHref) {
+    const clean = String(rawHref || "").trim();
+    if (!clean) return null;
+    try {
+      return /^https?:\/\//i.test(clean)
+        ? new URL(clean).href
+        : new URL(clean, window.location.origin).href;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getVisibleGeom(el) {
+    if (!el) return null;
     const style = window.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
-      return false;
+      return null;
     }
-    const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 4 || rect.height <= 4) {
+      return null;
+    }
+    return { rect, style };
+  }
+
+  function isVisible(el) {
+    return getVisibleGeom(el) !== null;
   }
 
   function detectCaptchaOrBlock() {
@@ -181,9 +226,9 @@
     const candidates = [];
     const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
     for (const el of nodes) {
-      if (!isVisible(el)) continue;
       const text = cleanSpace(el.innerText || el.textContent);
-      if (!text || text.length > 200) continue;
+      if (!text || text.length > 200 || !MMSS_FAST_RE.test(text)) continue;
+      if (!isVisible(el)) continue;
       candidates.push({ el, text });
     }
     candidates.sort((a, b) => a.text.length - b.text.length);
@@ -248,10 +293,8 @@
         matcher.matchMovieTitle(candidateText, config.movieNames) ||
         matcher.matchMovieTitle(href.replace(/-/g, " "), config.movieNames)
       ) {
-        let full = "";
-        try {
-          full = href.startsWith("http") ? new URL(href).href : new URL(href, window.location.origin).href;
-        } catch (_) {
+        const full = safeResolveUrl(href);
+        if (!full) {
           continue;
         }
         if (theatresMod && typeof theatresMod.isDistrictUrl === "function" && !theatresMod.isDistrictUrl(full)) {
@@ -264,7 +307,8 @@
   }
 
   function extractDates() {
-    document.querySelectorAll("[data-ext-date-idx]").forEach((el) => el.removeAttribute("data-ext-date-idx"));
+    // Pass 1: all DOM reads before any attribute writes to avoid layout thrash
+    const oldMarked = Array.from(document.querySelectorAll("[data-ext-date-idx]"));
     const candidates = Array.from(document.querySelectorAll(DATE_NODE_SELECTOR)).filter((el) => {
       const r = el.getBoundingClientRect();
       return r.width >= 10 && r.height >= 10;
@@ -282,6 +326,7 @@
     });
 
     const items = [];
+    const pendingWrites = [];
     const seen = new Set();
     const currentUrl = window.location.href || "";
 
@@ -304,7 +349,7 @@
         el.getAttribute("aria-current") === "true" ||
         el.getAttribute("data-active") === "true";
 
-      el.setAttribute("data-ext-date-idx", String(idx));
+      pendingWrites.push({ el, idx: String(idx) });
       items.push({
         dom_idx: idx,
         text,
@@ -312,6 +357,10 @@
         is_active: isActive
       });
     });
+
+    // Pass 2: batched attribute writes
+    for (const el of oldMarked) el.removeAttribute("data-ext-date-idx");
+    for (const w of pendingWrites) w.el.setAttribute("data-ext-date-idx", w.idx);
     return items;
   }
 
@@ -508,8 +557,10 @@
   }
 
   function extractSessions() {
-    document.querySelectorAll("[data-ext-show-idx]").forEach((el) => el.removeAttribute("data-ext-show-idx"));
+    // Pass 1: all DOM reads before any attribute writes to avoid layout thrash
+    const oldMarked = Array.from(document.querySelectorAll("[data-ext-show-idx]"));
     const candidates = [];
+    const pendingWrites = [];
     let showIdx = 0;
 
     const rows = findTheatreSessionRows();
@@ -532,7 +583,7 @@
         const formatText = resolveFormatText(block, row, timeMatch, activeFormatPill);
         const anchor = block.tagName.toLowerCase() === "a" ? block : block.querySelector("a[href]");
 
-        block.setAttribute("data-ext-show-idx", String(showIdx));
+        pendingWrites.push({ el: block, idx: String(showIdx) });
         candidates.push({
           dom_index: showIdx,
           theatre_name: theatreName,
@@ -545,6 +596,10 @@
         showIdx++;
       }
     }
+
+    // Pass 2: batched attribute writes
+    for (const el of oldMarked) el.removeAttribute("data-ext-show-idx");
+    for (const w of pendingWrites) w.el.setAttribute("data-ext-show-idx", w.idx);
 
     return candidates;
   }
@@ -580,14 +635,14 @@
     const seenHeaderTexts = new Set();
 
     mapRoot.querySelectorAll("h1, h2, h3, h4, h5, p, span, div").forEach((el) => {
-      if (!isVisible(el)) return;
-      if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
       if (el.children.length > 3) return;
       const txt = cleanSpace(el.innerText || el.textContent);
       if (!txt || txt.length > 75 || !tierHeaderRegex.test(txt)) return;
       if (/^(available|selected|booked|sold|occupied)$/i.test(txt)) return;
-      const rect = el.getBoundingClientRect();
-      const absY = rect.top + window.scrollY;
+      if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
+      const geom = getVisibleGeom(el);
+      if (!geom) return;
+      const absY = geom.rect.top + window.scrollY;
       const key = `${Math.round(absY)}:${txt}`;
       if (!seenHeaderTexts.has(key)) {
         seenHeaderTexts.add(key);
@@ -599,7 +654,7 @@
     return tierHeaders;
   }
 
-  function collectSeatNodes(mapRoot) {
+  function collectSeatNodes(mapRoot, geomMap) {
     const rawNodesSet = new Set();
     const primarySelectors = [
       '[class*="seatDiv" i] > span',
@@ -625,22 +680,30 @@
 
     if (rawNodesSet.size < 10) {
       mapRoot.querySelectorAll('button, [role="button"], span[data-seat], div[data-seat]').forEach((el) => {
-        if (!isVisible(el)) return;
-        const r = el.getBoundingClientRect();
+        const geom = getVisibleGeom(el);
+        if (!geom) return;
+        const r = geom.rect;
         if (r.width >= 10 && r.width <= 60 && r.height >= 10 && r.height <= 60) {
           rawNodesSet.add(el);
+          if (geomMap) geomMap.set(el, geom);
         }
       });
     }
 
+    const blacklistRe = /\bblank\b|__blank\b|noPointerEvent|tooltipWrap|unavailableIcon|legend/i;
     const allNodes = Array.from(rawNodesSet).filter((el) => {
-      if (!isVisible(el)) return false;
       const cls = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
-      if (/\bblank\b|__blank\b|noPointerEvent|tooltipWrap|unavailableIcon|legend/i.test(cls)) {
+      if (blacklistRe.test(cls)) {
         return false;
       }
       if (el.closest('[class*="Legend" i]')) return false;
-      const r = el.getBoundingClientRect();
+      let geom = geomMap ? geomMap.get(el) : null;
+      if (!geom) {
+        geom = getVisibleGeom(el);
+        if (!geom) return false;
+        if (geomMap) geomMap.set(el, geom);
+      }
+      const r = geom.rect;
       return r.width >= 10 && r.height >= 10 && r.width <= 80 && r.height <= 80;
     });
 
@@ -655,11 +718,12 @@
     });
   }
 
-  function parseSeatNode(el, tierHeaders, idx) {
-    const r = el.getBoundingClientRect();
+  function parseSeatNode(el, tierHeaders, idx, cachedGeom, pendingWrites) {
+    const geom = cachedGeom || { rect: el.getBoundingClientRect(), style: window.getComputedStyle(el) };
+    const r = geom.rect;
     const absX = r.left + window.scrollX;
     const absY = r.top + window.scrollY;
-    const style = window.getComputedStyle(el);
+    const style = geom.style;
 
     const ariaLabel = el.getAttribute("aria-label") || "";
     const titleAttr = el.getAttribute("title") || "";
@@ -744,7 +808,11 @@
 
     const semanticAttrs = [ariaLabel, titleAttr, dataStatus, dataTier].filter(Boolean).join(" ");
     const domId = `ext-seat-${idx}`;
-    el.setAttribute("data-ext-seat-id", domId);
+    if (pendingWrites) {
+      pendingWrites.push({ el, domId });
+    } else {
+      el.setAttribute("data-ext-seat-id", domId);
+    }
 
     return {
       dom_id: domId,
@@ -761,12 +829,20 @@
   }
 
   function extractSeatsSnapshot() {
-    document.querySelectorAll("[data-ext-seat-id]").forEach((el) => el.removeAttribute("data-ext-seat-id"));
+    // Pass 1: all DOM reads before any attribute writes to avoid layout thrash
+    const oldMarked = Array.from(document.querySelectorAll("[data-ext-seat-id]"));
     const mapRoot = document.querySelector('[class*="seatLayoutContainer" i], [class*="seatLayoutWrap" i]') || document.body;
     const screen = detectScreenBounds();
     const tierHeaders = collectTierHeaders(mapRoot);
-    const seatNodes = collectSeatNodes(mapRoot);
-    const seats = seatNodes.map((el, idx) => parseSeatNode(el, tierHeaders, idx));
+    const geomMap = new WeakMap();
+    const seatNodes = collectSeatNodes(mapRoot, geomMap);
+    const pendingWrites = [];
+    const seats = seatNodes.map((el, idx) => parseSeatNode(el, tierHeaders, idx, geomMap.get(el), pendingWrites));
+
+    // Pass 2: batched attribute writes
+    for (const el of oldMarked) el.removeAttribute("data-ext-seat-id");
+    for (const w of pendingWrites) w.el.setAttribute("data-ext-seat-id", w.domId);
+
     return { screen, seats, url: window.location.href };
   }
 
@@ -903,12 +979,14 @@
         }
 
         const inlineErr = detectSeatMapError(text);
-        const isCheckoutUrl = /checkout|payment|order|summary|review/i.test(url);
+        const isCheckoutUrl = CHECKOUT_URL_RE.test(url) && !NON_CHECKOUT_PATH_RE.test(url);
         if (inlineErr && !isCheckoutUrl) {
           return { ok: false, reason: `Seat selection rejected by District: ${inlineErr}` };
         }
 
-        const hasCheckoutUi = /order summary|payment options|upi|debit|credit card|pay ₹|complete booking|time left|minutes? remaining/i.test(text);
+        const onSeatLayout = /\/seat-layout\//i.test(url);
+        const hasHoldTimer = onSeatLayout && holdHygiene.parseHoldCountdownSeconds(text) !== null;
+        const hasCheckoutUi = CHECKOUT_UI_RE.test(text) && (!onSeatLayout || hasHoldTimer);
         const acceptOrSkip = Array.from(document.querySelectorAll("button")).find((b) => {
           if (clickedInterstitials.has(b) || !isVisible(b)) return false;
           const t = cleanSpace(b.innerText).toLowerCase();
@@ -1029,7 +1107,6 @@
     const pillCandidates = Array.from(
       document.querySelectorAll('button, [role="tab"], [role="button"], li, span')
     ).filter((el) => {
-      if (!isVisible(el) || el.closest(SESSION_ROW_SELECTOR) || isInsideSessionRow(el)) return false;
       const txt = cleanSpace(el.innerText);
       if (!txt || txt.length > 35 || TIME_TOKEN_RE.test(txt)) return false;
       if (!CORE_FORMAT_TOKEN_RE.test(txt)) return false;
@@ -1038,7 +1115,9 @@
         el.getAttribute("aria-selected") === "true" ||
         el.getAttribute("aria-pressed") === "true" ||
         /\b(active|selected)\b/i.test(cls);
-      return !alreadyActive && matcher.matchFormat(txt, requiredFormat);
+      if (alreadyActive || !matcher.matchFormat(txt, requiredFormat)) return false;
+      if (el.closest(SESSION_ROW_SELECTOR) || isInsideSessionRow(el)) return false;
+      return isVisible(el);
     });
 
     if (pillCandidates.length === 0) return false;
@@ -1210,10 +1289,8 @@
 
     if (!matchedDate.is_active) {
       if (matchedDate.href && matchedDate.href.includes("fromdate=")) {
-        const nextUrl = matchedDate.href.startsWith("http")
-          ? matchedDate.href
-          : new URL(matchedDate.href, window.location.origin).href;
-        if (nextUrl !== window.location.href) {
+        const nextUrl = safeResolveUrl(matchedDate.href);
+        if (nextUrl && nextUrl !== window.location.href) {
           return { status: "NAVIGATE", url: nextUrl, detail: `Switching to date ${matchedDate.text}` };
         }
       }
@@ -1278,14 +1355,23 @@
 
     const anchor = showEl.tagName.toLowerCase() === "a" ? showEl : showEl.querySelector("a[href]");
     const rawHref = anchor ? anchor.getAttribute("href") : "";
-    if (rawHref && !rawHref.startsWith("#") && !rawHref.startsWith("javascript:")) {
-      const targetUrl = rawHref.startsWith("http") ? rawHref : new URL(rawHref, window.location.origin).href;
-      return {
-        status: "SEAT_MAP_NAVIGATING",
-        url: targetUrl,
-        showMeta,
-        patternData
-      };
+    const rawHrefLower = String(rawHref || "").trim().toLowerCase();
+    if (
+      rawHref &&
+      !rawHrefLower.startsWith("#") &&
+      !rawHrefLower.startsWith("javascript:") &&
+      !rawHrefLower.startsWith("data:") &&
+      !rawHrefLower.startsWith("vbscript:")
+    ) {
+      const targetUrl = safeResolveUrl(rawHref);
+      if (targetUrl) {
+        return {
+          status: "SEAT_MAP_NAVIGATING",
+          url: targetUrl,
+          showMeta,
+          patternData
+        };
+      }
     }
 
     try {
@@ -1359,59 +1445,18 @@
       }
 
       if (message.type === "PLAY_CHIME") {
-        try {
-          const Ctor = typeof AudioContext !== "undefined"
-            ? AudioContext
-            : (typeof webkitAudioContext !== "undefined" ? webkitAudioContext : null);
-          if (typeof Ctor !== "function") {
-            return Promise.resolve({ ok: false, played: false });
-          }
-          const ctx = new Ctor();
-          const closeCtx = () => {
-            try {
-              Promise.resolve(ctx.close()).catch(() => {});
-            } catch (_) {}
-          };
-          const playNotes = () => {
-            const freqs = [523.25, 659.25, 783.99, 1046.5];
-            const base = ctx.currentTime || 0;
-            for (let i = 0; i < freqs.length; i++) {
-              const t = base + i * 0.11;
-              const osc = ctx.createOscillator();
-              const gain = ctx.createGain();
-              osc.type = i === freqs.length - 1 ? "sine" : "triangle";
-              osc.frequency.setValueAtTime(freqs[i], t);
-              gain.gain.setValueAtTime(0.0001, t);
-              gain.gain.linearRampToValueAtTime(0.22, t + 0.015);
-              gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.34);
-              osc.connect(gain);
-              gain.connect(ctx.destination);
-              osc.start(t);
-              osc.stop(t + 0.36);
-            }
-            const tmr = setTimeout(closeCtx, 1200);
-            if (tmr && typeof tmr.unref === "function") tmr.unref();
-          };
-          if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-            return ctx.resume()
-              .then(() => {
-                if (ctx.state === "suspended") {
-                  closeCtx();
-                  return { ok: false, played: false };
-                }
-                playNotes();
-                return { ok: true, played: true };
-              })
-              .catch(() => {
-                closeCtx();
-                return { ok: false, played: false };
-              });
-          }
-          playNotes();
-          return Promise.resolve({ ok: true, played: true });
-        } catch (_) {
+        const chimeFn = (holdHygiene && typeof holdHygiene.playChime === "function")
+          ? holdHygiene.playChime
+          : null;
+        if (!chimeFn) {
           return Promise.resolve({ ok: false, played: false });
         }
+        const Ctor = typeof AudioContext !== "undefined"
+          ? AudioContext
+          : (typeof webkitAudioContext !== "undefined" ? webkitAudioContext : null);
+        return chimeFn({ AudioContextCtor: Ctor })
+          .then((res) => ({ ok: Boolean(res && res.ok), played: Boolean(res && res.played) }))
+          .catch(() => ({ ok: false, played: false }));
       }
 
       return undefined;

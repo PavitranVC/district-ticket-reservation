@@ -120,6 +120,12 @@ class TestDateAndTimeParsing:
         assert not match_date_label("1:27 PM", "27", "Dec")
         assert not match_date_label("27 Jan", "27", "Dec")
 
+        # ISO target_date matching (C4)
+        assert match_date_label("Sun 27 Dec", "2026-12-27")
+        assert match_date_label("2026-12-27", "2026-12-27")
+        assert not match_date_label("27 Nov", "2026-12-27")
+        assert match_date_label("27", "2026-12-27")
+
     def test_parse_time_to_minutes(self) -> None:
         assert parse_time_to_minutes("1:05 PM") == 13 * 60 + 5
         assert parse_time_to_minutes("12:50 PM") == 12 * 60 + 50

@@ -32,6 +32,8 @@ class SunlightAlarmCoordinatorTest {
         val cancelledFallbackAlertIds = mutableListOf<Long>()
         val finishedActivities = mutableListOf<SunlightAlarmCoordinator.AlarmActivityHandle>()
         val launchedDistrictUrls = mutableListOf<String?>()
+        val launchedWithActivities = mutableListOf<SunlightAlarmCoordinator.AlarmActivityHandle?>()
+        val callOrder = mutableListOf<String>()
 
         var keyguardLocked = false
         var keyguardDismissRequested = false
@@ -68,6 +70,7 @@ class SunlightAlarmCoordinatorTest {
         }
 
         override fun finishActivity(activity: SunlightAlarmCoordinator.AlarmActivityHandle) {
+            callOrder.add("finish")
             finishedActivities.add(activity)
             activity.finishAlarmTask()
         }
@@ -87,8 +90,14 @@ class SunlightAlarmCoordinatorTest {
             pendingOnCancelled = onCancelled
         }
 
-        override fun launchDistrict(appContext: Context?, targetUrl: String?) {
+        override fun launchDistrict(
+            appContext: Context?,
+            targetUrl: String?,
+            activity: SunlightAlarmCoordinator.AlarmActivityHandle?
+        ) {
+            callOrder.add("launch")
             launchedDistrictUrls.add(targetUrl)
+            launchedWithActivities.add(activity)
         }
 
         fun completeKeyguardSuccess() {
@@ -139,6 +148,8 @@ class SunlightAlarmCoordinatorTest {
         assertEquals(1, activity.finishCalls)
         assertTrue(activity.isActivityFinishingOrDestroyed)
         assertEquals(listOf(DistrictDeepLinkHelper.TEST_DUNE_3_URL), backend.launchedDistrictUrls)
+        assertEquals(listOf(activity), backend.launchedWithActivities)
+        assertEquals(listOf("launch", "finish"), backend.callOrder)
     }
 
     @Test
@@ -219,6 +230,8 @@ class SunlightAlarmCoordinatorTest {
         assertEquals(1, activity.finishCalls)
         assertTrue(activity.isActivityFinishingOrDestroyed)
         assertEquals(listOf(DistrictDeepLinkHelper.TEST_DUNE_3_URL), backend.launchedDistrictUrls)
+        assertEquals(listOf(activity), backend.launchedWithActivities)
+        assertEquals(listOf("launch", "finish"), backend.callOrder)
     }
 
     @Test
@@ -278,5 +291,13 @@ class SunlightAlarmCoordinatorTest {
         assertTrue(core.isAlertActive(second.alertId))
         assertFalse(core.isAlertDismissed(second.alertId))
         assertTrue(core.isAlertDismissed(first.alertId))
+    }
+
+    @Test
+    fun overlayFallback_isNeverUsedWhileKeyguardIsLocked() {
+        assertFalse(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = true, isKeyguardLocked = true))
+        assertFalse(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = false, isKeyguardLocked = false))
+        assertFalse(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = false, isKeyguardLocked = true))
+        assertTrue(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = true, isKeyguardLocked = false))
     }
 }

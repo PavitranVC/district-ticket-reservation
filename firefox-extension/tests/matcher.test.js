@@ -189,6 +189,16 @@ describe("matchDateLabel and matchAndRankShowtimes", () => {
     assert.equal(matcher.matchDateLabel("2026-11-27", "27", "Dec"), false);
     assert.equal(matcher.matchDateLabel("Sun 27 Nov", "27", "Dec"), false);
     assert.equal(matcher.matchDateLabel("1:27 PM", "27", "Dec"), false);
+
+    // Contract C4: ISO targetDate parses day=g3 and defaults monthHint=MONTHS[g2-1]
+    assert.equal(matcher.matchDateLabel("Sun 27 Dec", "2026-12-27", ""), true);
+    assert.equal(matcher.matchDateLabel("2026-12-27", "2026-12-27", ""), true);
+    assert.equal(matcher.matchDateLabel("2026-11-27", "2026-12-27", ""), false);
+    assert.equal(matcher.matchDateLabel("Sun 27 Nov", "2026-12-27", ""), false);
+    assert.equal(matcher.matchDateLabel("2026-12-27", "2026-12-27", "Nov"), false);
+    // Never concatenate all digits in targetDate (e.g. "27 Dec 2026" -> day 27, not 272026)
+    assert.equal(matcher.matchDateLabel("Sun 27 Dec", "27 Dec 2026", ""), true);
+    assert.equal(matcher.matchDateLabel("Sun 27 Nov", "27 Dec 2026", ""), false);
   });
 
   it("ranks exact time matches first within ± window (including 0 window) and skips sold out", () => {

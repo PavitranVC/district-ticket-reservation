@@ -59,6 +59,28 @@ _CTX_HEX_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
 _KEY_CACHE_LOCK = threading.Lock()
 _DERIVED_KEY_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_SUBKEY_V2_CACHE: OrderedDict[str, tuple[bytes, bytes, AESGCM]] = OrderedDict()
+
+
+def is_strict_https_url(url: str | None) -> bool:
+    """Return True only if ``url`` uses https:// with a valid non-empty host and no userinfo."""
+    clean = (url or "").strip()
+    if not clean or any(ch.isspace() for ch in clean) or "\\" in clean:
+        return False
+    try:
+        parsed = urlparse(clean)
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in (parsed.netloc or "")
+    )
 
 
 def sha256_hex(text: str) -> str:
@@ -152,11 +174,28 @@ def derive_key(secret: str) -> bytes:
     return derived
 
 
-def derive_subkeys_v2(secret: str) -> tuple[bytes, bytes]:
-    """Derive independent 256-bit ``(enc_key, mac_key)`` via domain-separated HMAC-SHA256."""
+def _derive_subkeys_v2_bundle(secret: str) -> tuple[bytes, bytes, AESGCM]:
     master_key = derive_key(secret)
+    cache_key = hashlib.sha256(master_key).hexdigest()
+    with _KEY_CACHE_LOCK:
+        cached = _SUBKEY_V2_CACHE.get(cache_key)
+        if cached is not None:
+            _SUBKEY_V2_CACHE.move_to_end(cache_key)
+            return cached
     enc_key = hmac.new(master_key, b"enc-v2", hashlib.sha256).digest()
     mac_key = hmac.new(master_key, b"mac-v2", hashlib.sha256).digest()
+    bundle = (enc_key, mac_key, AESGCM(enc_key))
+    with _KEY_CACHE_LOCK:
+        _SUBKEY_V2_CACHE[cache_key] = bundle
+        _SUBKEY_V2_CACHE.move_to_end(cache_key)
+        while len(_SUBKEY_V2_CACHE) > _MAX_DERIVED_KEY_CACHE_SIZE:
+            _SUBKEY_V2_CACHE.popitem(last=False)
+    return bundle
+
+
+def derive_subkeys_v2(secret: str) -> tuple[bytes, bytes]:
+    """Derive independent 256-bit ``(enc_key, mac_key)`` via domain-separated HMAC-SHA256."""
+    enc_key, mac_key, _ = _derive_subkeys_v2_bundle(secret)
     return enc_key, mac_key
 
 
@@ -214,10 +253,8 @@ def parse_pairing_payload(raw_text: str) -> dict[str, Any]:
 
     raw_server = obj.get("server") or obj.get("ntfy_server") or obj.get("ntfyServer")
     server = str(raw_server).strip().rstrip("/") if isinstance(raw_server, str) and raw_server.strip() else None
-    if server is not None:
-        parsed_server = urlparse(server)
-        if parsed_server.scheme.lower() != "https" or not parsed_server.netloc:
-            raise ValueError("Pairing JSON 'server' must use https://.")
+    if server is not None and not is_strict_https_url(server):
+        raise ValueError("Pairing JSON 'server' must use https://.")
 
     raw_v = obj.get("v", ENVELOPE_VERSION_V2)
     if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v not in (1, 2):
@@ -227,9 +264,10 @@ def parse_pairing_payload(raw_text: str) -> dict[str, Any]:
 
 
 def clear_key_cache() -> None:
-    """Clear the in-memory derived key cache."""
+    """Clear the in-memory derived key and v2 subkey/AESGCM caches."""
     with _KEY_CACHE_LOCK:
         _DERIVED_KEY_CACHE.clear()
+        _SUBKEY_V2_CACHE.clear()
 
 
 def generate_nonce_hex() -> str:
@@ -280,28 +318,28 @@ class Aes256GcmHmacSha256Provider(CryptoProvider):
     algorithm = ALG_AES_GCM_HMAC_SHA256
 
     def sign(self, message: bytes, secret: str) -> str:
-        _, mac_key = derive_subkeys_v2(secret)
+        _, mac_key, _ = _derive_subkeys_v2_bundle(secret)
         return hmac.new(mac_key, message, hashlib.sha256).hexdigest()
 
     def verify(self, message: bytes, signature_hex: str, secret: str) -> bool:
         if not isinstance(signature_hex, str) or not _HEX_SIG_RE.match(signature_hex):
             return False
         actual_bytes = bytes.fromhex(signature_hex)
-        _, mac_key = derive_subkeys_v2(secret)
+        _, mac_key, _ = _derive_subkeys_v2_bundle(secret)
         expected_bytes = hmac.new(mac_key, message, hashlib.sha256).digest()
         return hmac.compare_digest(expected_bytes, actual_bytes)
 
     def encrypt_payload(self, plaintext: bytes, secret: str, iv_bytes: bytes, aad: bytes) -> str:
-        enc_key, _ = derive_subkeys_v2(secret)
-        ct_bytes = AESGCM(enc_key).encrypt(iv_bytes, plaintext, aad)
+        _, _, aead = _derive_subkeys_v2_bundle(secret)
+        ct_bytes = aead.encrypt(iv_bytes, plaintext, aad)
         return base64.b64encode(ct_bytes).decode("ascii")
 
     def decrypt_payload(self, ct_b64: str, secret: str, iv_bytes: bytes, aad: bytes) -> bytes:
-        enc_key, _ = derive_subkeys_v2(secret)
+        _, _, aead = _derive_subkeys_v2_bundle(secret)
         ct_bytes = base64.b64decode(ct_b64, validate=True)
         if len(ct_bytes) < GCM_TAG_BYTES:
             raise ValueError("Ciphertext shorter than GCM tag")
-        return AESGCM(enc_key).decrypt(iv_bytes, ct_bytes, aad)
+        return aead.decrypt(iv_bytes, ct_bytes, aad)
 
 
 class PqcStubProvider(CryptoProvider):

@@ -253,3 +253,154 @@ def test_run_login_flow_handles_eof_and_verifies_persisted_session(monkeypatch, 
     monkeypatch.setattr("builtins.input", lambda _prompt="": (_ for _ in ()).throw(EOFError()))
 
     assert asyncio.run(run_login_flow(cfg)) is True
+
+
+def test_proceed_guard_checkout_false_positives_and_442_seat_perf() -> None:
+    import time
+    from src.district_bot import _proceed_to_checkout_stop
+
+    cfg = load_config(mode="demo")
+    cfg.browser.headless = True
+    cfg.notifications.notify_on_captcha = False
+
+    async def _run() -> None:
+        async with async_playwright() as p:
+            browser = await p.firefox.launch(headless=True)
+            try:
+                page = await browser.new_page(viewport={"width": 1280, "height": 900})
+
+                # 1. P0-1: Only payment buttons -> never clicked, returns False
+                await page.set_content(
+                    """
+                    <html><body>
+                      <button id="pay1" onclick="window.PAY_CLICKED=1">Proceed to Pay ₹508</button>
+                      <button id="pay2" onclick="window.PAY_CLICKED=2">Book &amp; Pay</button>
+                    </body></html>
+                    """
+                )
+                ok_pay, _ = await _proceed_to_checkout_stop(page, cfg)
+                assert ok_pay is False
+                assert await page.evaluate("() => window.PAY_CLICKED || 0") == 0
+
+                # 2. P0-1 + P0-2: Safe "Proceed" clicked & tagged; /movies/last-order-MV123 + UPI banner != checkout
+                await page.route(
+                    "https://www.district.in/movies/last-order-MV123",
+                    lambda route: route.fulfill(
+                        content_type="text/html",
+                        body="""
+                        <html><body>
+                          <div>10% off UPI/Debit card offers</div>
+                          <button id="pay1" onclick="window.PAY_CLICKED=1">Pay via UPI (₹508)</button>
+                          <button id="safe" onclick="window.SAFE_CLICKED=1">Proceed</button>
+                        </body></html>
+                        """,
+                    ),
+                )
+                await page.goto("https://www.district.in/movies/last-order-MV123", wait_until="domcontentloaded")
+                # Shorten deadline inside test without mutating stdlib time.monotonic (used by asyncio)
+                import src.district_bot as db_mod
+                orig_time = db_mod.time
+                calls = {"n": 0}
+                def fake_mono():
+                    calls["n"] += 1
+                    now = orig_time.monotonic()
+                    return now if calls["n"] <= 2 else now + 20.0
+                class _TimeProxy:
+                    monotonic = staticmethod(fake_mono)
+                    def __getattr__(self, name: str):
+                        return getattr(orig_time, name)
+                db_mod.time = _TimeProxy()
+                try:
+                    locked_fp, _ = await _proceed_to_checkout_stop(page, cfg)
+                finally:
+                    db_mod.time = orig_time
+                assert locked_fp is False
+                assert await page.evaluate("() => window.PAY_CLICKED || 0") == 0
+                assert await page.evaluate("() => window.SAFE_CLICKED || 0") == 1
+                assert await page.evaluate("() => document.getElementById('safe').getAttribute('data-bot-proceed')") == "1"
+
+                # 3. P0-2: /checkout/order-123 with "Order Summary" reaches checkout stop cleanly
+                await page.route(
+                    "https://www.district.in/checkout/order-123",
+                    lambda route: route.fulfill(
+                        content_type="text/html",
+                        body="""
+                        <html><body>
+                          <div>Order Summary — Time Left 07:50</div>
+                          <button id="safe" onclick="window.SAFE_CLICKED=1">Proceed</button>
+                        </body></html>
+                        """,
+                    ),
+                )
+                await page.goto("https://www.district.in/checkout/order-123", wait_until="domcontentloaded")
+                locked_ok, _ = await _proceed_to_checkout_stop(page, cfg)
+                assert locked_ok is True
+
+                # 4. P2-1: 442-seat fixture extracts in <50ms and tags data-bot-seat-id
+                html_442 = """
+                <html><head><style>
+                  .seatDiv { display:inline-block; width:24px; height:24px; margin:2px; }
+                  .available { display:inline-block; width:22px; height:22px; cursor:pointer; }
+                </style></head><body>
+                <div class="seatLayoutContainer"><div id="g"></div><div class="screen">SCREEN THIS WAY</div></div>
+                <script>
+                  const g = document.getElementById('g');
+                  for (let r = 0; r < 17; r++) {
+                    const rl = String.fromCharCode(65 + r);
+                    const li = document.createElement('li');
+                    const rn = document.createElement('span'); rn.className='seatName'; rn.textContent=rl; li.appendChild(rn);
+                    for (let c = 1; c <= 26; c++) {
+                      const d = document.createElement('div'); d.className='seatDiv';
+                      const sp = document.createElement('span'); sp.className='available'; sp.setAttribute('role','button');
+                      sp.setAttribute('aria-label', `available seat, class ELITE, row ${rl}, column ${c}, price 500`);
+                      const lb = document.createElement('label'); lb.textContent = String(c); sp.appendChild(lb);
+                      d.appendChild(sp); li.appendChild(d);
+                    }
+                    g.appendChild(li);
+                  }
+                </script></body></html>
+                """
+                await page.set_content(html_442)
+                # Warm pass + timed pass
+                _ = await page.evaluate(SINGLE_PASS_SEAT_EXTRACT_JS)
+                t0 = time.perf_counter()
+                snap = await page.evaluate(SINGLE_PASS_SEAT_EXTRACT_JS)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                assert len(snap["seats"]) == 442
+                assert elapsed_ms < 50.0, f"442-seat extract took {elapsed_ms:.1f}ms (expected <50ms)"
+                tagged_count = await page.evaluate("() => document.querySelectorAll('[data-bot-seat-id]').length")
+                assert tagged_count == 442
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_discover_movie_url_uses_urljoin_and_rejects_external_hosts(monkeypatch) -> None:
+    from src.district_bot import _discover_movie_url
+
+    cfg = load_config(mode="demo")
+    cfg.target.direct_movie_url = None
+    cfg.browser.headless = True
+    cfg.notifications.notify_on_captcha = False
+
+    class FakePage:
+        def __init__(self) -> None:
+            self.url = "https://www.district.in/movies/"
+
+        async def goto(self, url: str, **_kw):
+            self.url = url
+            return type("Resp", (), {"status": 200})()
+
+        async def evaluate(self, script: str, *_args):
+            if "edgesuite" in script:
+                return None
+            if "new Promise" in script:
+                return True
+            return [
+                {"text": "Dune: Part Three", "href": "https://evil.example/movies/dune-MV999"},
+                {"text": "Dune: Part Three", "href": "/movies/dune-part-three-movie-tickets-MV207332"},
+            ]
+
+    found = asyncio.run(_discover_movie_url(FakePage(), cfg))
+    assert found == "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"

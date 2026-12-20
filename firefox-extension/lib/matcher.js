@@ -206,18 +206,31 @@
       return false;
     }
 
-    const digitsOnly = targetClean.replace(/\D/g, "");
-    if (!digitsOnly) {
-      return normalizeText(targetClean) === normalizeText(cleaned);
+    // Check ISO date on targetDate FIRST (e.g. "2026-12-27"); else extract first 1-2 digit day token
+    let effectiveMonthHint = monthHint ? String(monthHint).trim() : "";
+    let targetDayInt = null;
+
+    const targetIsoMatch = targetClean.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+    if (targetIsoMatch) {
+      const targetIsoMonthIdx = parseInt(targetIsoMatch[2], 10) - 1;
+      targetDayInt = parseInt(targetIsoMatch[3], 10);
+      if (!effectiveMonthHint && targetIsoMonthIdx >= 0 && targetIsoMonthIdx < 12) {
+        effectiveMonthHint = MONTHS[targetIsoMonthIdx];
+      }
+    } else {
+      const firstDayMatch = targetClean.match(/\b(\d{1,2})\b/);
+      if (!firstDayMatch) {
+        return normalizeText(targetClean) === normalizeText(cleaned);
+      }
+      targetDayInt = parseInt(firstDayMatch[1], 10);
     }
-    const targetDayInt = parseInt(digitsOnly, 10);
 
     // Check explicit month hint from targetDate if user wrote "27 Dec"
-    let effectiveMonthHint = monthHint ? String(monthHint).trim() : "";
     if (!effectiveMonthHint) {
       const normTarget = normalizeText(targetClean);
+      const targetTokens = normTarget.split(" ");
       for (const m of MONTHS) {
-        if (normTarget.split(" ").some((tok) => tok.startsWith(m))) {
+        if (targetTokens.some((tok) => tok.startsWith(m))) {
           effectiveMonthHint = m;
           break;
         }

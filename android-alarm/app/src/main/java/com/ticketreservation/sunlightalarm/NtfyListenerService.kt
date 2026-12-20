@@ -357,6 +357,9 @@ class NtfyListenerService : Service() {
         Thread(r, "NtfyHeartbeat").apply { isDaemon = true }
     }
 
+    private val workerLifecycleLock = Any()
+
+    @Volatile
     private var workerThread: Thread? = null
     private var connectivityManager: ConnectivityManager? = null
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -453,6 +456,8 @@ class NtfyListenerService : Service() {
 
         if (!alreadyHealthy) {
             restartStreamLoop()
+        } else {
+            handoffWakeLock.release()
         }
         return START_STICKY
     }
@@ -549,14 +554,21 @@ class NtfyListenerService : Service() {
         stopSelf()
     }
 
-    private fun stopStreamWorker() {
-        val (connToClose, readerToClose) = streamSlot.stopAndDrain()
+    private fun stopStreamWorkerLocked(): Pair<ActiveStreamSlot.Resources<HttpURLConnection, BufferedReader>, Thread?> {
+        val drained = streamSlot.stopAndDrain()
         synchronized(reconnectLock) {
             reconnectLock.notifyAll()
         }
         val threadToInterrupt = workerThread
         workerThread = null
+        return drained to threadToInterrupt
+    }
 
+    private fun cleanupDrainedStream(
+        drained: ActiveStreamSlot.Resources<HttpURLConnection, BufferedReader>,
+        threadToInterrupt: Thread?
+    ) {
+        val (connToClose, readerToClose) = drained
         if (connToClose != null || readerToClose != null) {
             try {
                 closeExecutor.execute {
@@ -567,6 +579,13 @@ class NtfyListenerService : Service() {
             }
         }
         threadToInterrupt?.interrupt()
+    }
+
+    private fun stopStreamWorker() {
+        val (drained, threadToInterrupt) = synchronized(workerLifecycleLock) {
+            stopStreamWorkerLocked()
+        }
+        cleanupDrainedStream(drained, threadToInterrupt)
     }
 
     private fun registerDefaultNetworkCallback() {
@@ -757,12 +776,16 @@ class NtfyListenerService : Service() {
     }
 
     private fun restartStreamLoop() {
-        stopStreamWorker()
-        val gen = streamSlot.startNextGeneration(SystemClock.elapsedRealtime())
-        workerThread = Thread({ runSseLoop(gen) }, "NtfySseWorker-$gen").apply {
-            isDaemon = true
-            start()
+        val (drained, oldThread) = synchronized(workerLifecycleLock) {
+            val stopped = stopStreamWorkerLocked()
+            val gen = streamSlot.startNextGeneration(SystemClock.elapsedRealtime())
+            workerThread = Thread({ runSseLoop(gen) }, "NtfySseWorker-$gen").apply {
+                isDaemon = true
+                start()
+            }
+            stopped
         }
+        cleanupDrainedStream(drained, oldThread)
     }
 
     private fun isCurrentWorker(gen: Long): Boolean = streamSlot.isCurrentWorker(gen)
@@ -820,12 +843,16 @@ class NtfyListenerService : Service() {
                 ioWakeLock.acquire(this)
                 handoffWakeLock.release()
 
-                if (!startupRecoveryPollDone) {
+                val keepaliveAge = getLastKeepaliveAgeMs(this)
+                if (ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(
+                        startupRecoveryPollDone = startupRecoveryPollDone,
+                        keepaliveAgeMs = keepaliveAge
+                    )
+                ) {
                     startupRecoveryPollDone = true
-                    val keepaliveAge = getLastKeepaliveAgeMs(this)
-                    if (keepaliveAge == null || keepaliveAge >= 25_000L) {
-                        NtfyOneShotPoller.pollMissedAlerts(this, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
-                    }
+                    NtfyOneShotPoller.pollMissedAlerts(this, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
+                } else {
+                    startupRecoveryPollDone = true
                 }
 
                 publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
@@ -973,6 +1000,7 @@ class NtfyListenerService : Service() {
             val payload = SunlightAlarmDispatcher.processNtfyJsonLine(
                 context = this,
                 jsonLine = frame.data,
+                maxClockSkewMs = ListenerWatchdogPolicy.SSE_CATCHUP_MAX_CLOCK_SKEW_MS,
                 sourceLabel = "SSE"
             ) ?: return
             publishStatusIfCurrent(gen, "LISTENING", "Alert received (${payload.title}) — launching sunlight alarm!")

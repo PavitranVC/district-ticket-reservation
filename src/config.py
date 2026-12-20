@@ -10,7 +10,7 @@ import re
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-from src.crypto_auth import is_master_key_format, normalize_auth_key
+from src.crypto_auth import is_master_key_format, is_strict_https_url, normalize_auth_key
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -52,25 +52,20 @@ def normalize_preferred_rows(raw: Any) -> list[str]:
 _LOOPBACK_BRIDGE_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def is_strict_https_url(url: str | None) -> bool:
-    """Return True only if ``url`` uses https:// with a valid non-empty host and no userinfo."""
+def is_district_https_url(url: str | None) -> bool:
+    """Return True only for strict https:// District.in URLs on default port."""
     clean = (url or "").strip()
-    if not clean or any(ch.isspace() for ch in clean) or "\\" in clean:
+    if not is_strict_https_url(clean):
         return False
     try:
         parsed = urlparse(clean)
         port = parsed.port
     except ValueError:
         return False
-    if port is not None and not (1 <= port <= 65535):
+    if port is not None and port != 443:
         return False
-    return (
-        parsed.scheme.lower() == "https"
-        and bool(parsed.hostname)
-        and parsed.username is None
-        and parsed.password is None
-        and "@" not in (parsed.netloc or "")
-    )
+    host = (parsed.hostname or "").lower()
+    return host == "district.in" or host.endswith(".district.in")
 
 
 def is_loopback_bridge_url(url: str | None) -> bool:
@@ -328,6 +323,22 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         raise ValueError("safety.stop_at_checkout must remain True; automated payment submission is prohibited.")
     if cfg.notifications.seat_hold_minutes < 1:
         raise ValueError("notifications.seat_hold_minutes must be >= 1.")
+
+    cfg.browser.base_url = cfg.browser.base_url.strip().rstrip("/")
+    if not is_strict_https_url(cfg.browser.base_url):
+        raise ValueError("browser.base_url must use https:// (insecure http:// is rejected).")
+
+    if cfg.target.direct_movie_url is not None:
+        cleaned_movie_url = str(cfg.target.direct_movie_url).strip()
+        cfg.target.direct_movie_url = cleaned_movie_url or None
+        if cfg.target.direct_movie_url is not None and not is_strict_https_url(cfg.target.direct_movie_url):
+            raise ValueError("target.direct_movie_url must use https:// (insecure http:// is rejected).")
+
+    if cfg.target.direct_cinema_url is not None:
+        cleaned_cinema_url = str(cfg.target.direct_cinema_url).strip()
+        cfg.target.direct_cinema_url = cleaned_cinema_url or None
+        if cfg.target.direct_cinema_url is not None and not is_strict_https_url(cfg.target.direct_cinema_url):
+            raise ValueError("target.direct_cinema_url must use https:// (insecure http:// is rejected).")
 
     cfg.notifications.ntfy_server = cfg.notifications.ntfy_server.strip().rstrip("/")
     if not is_strict_https_url(cfg.notifications.ntfy_server):

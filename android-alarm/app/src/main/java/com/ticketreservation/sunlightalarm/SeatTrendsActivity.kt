@@ -20,6 +20,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 
@@ -62,6 +65,10 @@ class SeatTrendsActivity : AppCompatActivity() {
     private var currentFrameIdx: Int = 0
     private var isPlaying: Boolean = false
     private var receiverRegistered: Boolean = false
+    private var loadSeq: Long = 0L
+    private val storeExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SeatTrendsLoader").apply { isDaemon = true }
+    }
 
     private val playHandler = Handler(Looper.getMainLooper())
     private val playRunnable = object : Runnable {
@@ -199,6 +206,7 @@ class SeatTrendsActivity : AppCompatActivity() {
     override fun onDestroy() {
         stopPlayback()
         timelineScrubber.onFrameSelectedListener = null
+        storeExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -239,11 +247,43 @@ class SeatTrendsActivity : AppCompatActivity() {
     }
 
     private fun reloadData(preserveFrameIfPossible: Boolean) {
+        if (isFinishing || isDestroyed || storeExecutor.isShutdown) return
+        val reqId = ++loadSeq
+        val requestedShowKey = selectedShowKey
         val prevShowKey = currentShow?.showKey
         val prevTs = currentShow?.frames?.getOrNull(currentFrameIdx)?.capturedAtMs
         val wasAtLatest = currentShow?.let { it.frames.isEmpty() || currentFrameIdx >= it.frames.lastIndex } ?: true
+        val appContext = applicationContext
 
-        shows = SeatTimelineStore.listShows(this)
+        try {
+            storeExecutor.execute {
+                val loadedShows = SeatTimelineStore.listShows(appContext)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || reqId != loadSeq) return@runOnUiThread
+                    applyLoadedShows(
+                        loadedShows = loadedShows,
+                        requestedShowKey = requestedShowKey,
+                        preserveFrameIfPossible = preserveFrameIfPossible,
+                        prevShowKey = prevShowKey,
+                        prevTs = prevTs,
+                        wasAtLatest = wasAtLatest
+                    )
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Activity is shutting down.
+        }
+    }
+
+    private fun applyLoadedShows(
+        loadedShows: List<SeatTimelineStore.ShowTimelineRecord>,
+        requestedShowKey: String,
+        preserveFrameIfPossible: Boolean,
+        prevShowKey: String?,
+        prevTs: Long?,
+        wasAtLatest: Boolean
+    ) {
+        shows = loadedShows
         if (shows.isEmpty()) {
             currentShow = null
             trendsEmptyCard.visibility = View.VISIBLE
@@ -255,7 +295,8 @@ class SeatTrendsActivity : AppCompatActivity() {
         trendsEmptyCard.visibility = View.GONE
         trendsBody.visibility = View.VISIBLE
 
-        val chosen = shows.firstOrNull { it.showKey == selectedShowKey } ?: shows.first()
+        val effectiveKey = selectedShowKey.ifBlank { requestedShowKey }
+        val chosen = shows.firstOrNull { it.showKey == effectiveKey } ?: shows.first()
         selectedShowKey = chosen.showKey
         currentShow = chosen
         trendsSubtitle.text = "Synced: ${shows.size} show(s) • ${SeatTimelineStore.formatIstTimestamp(chosen.lastUpdatedMs)}"

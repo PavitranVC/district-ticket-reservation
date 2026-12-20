@@ -1,5 +1,6 @@
 package com.ticketreservation.sunlightalarm
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
@@ -60,6 +61,12 @@ object SunlightOverlayManager {
             }
             if (SunlightAlarmCoordinator.isActivityShowing(alertId)) {
                 Log.d(TAG, "AlarmActivity already active for alertId=$alertId; skipping overlay")
+                return@post
+            }
+            val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (km?.isKeyguardLocked == true) {
+                Log.d(TAG, "Keyguard locked; skipping TYPE_APPLICATION_OVERLAY and triggering fallback")
+                onFailureFallback?.invoke()
                 return@post
             }
 

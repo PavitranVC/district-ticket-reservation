@@ -11,7 +11,7 @@ from src.config import TargetConfig
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _TIME_12H_RE = re.compile(r"\b(\d{1,2})[:.](\d{2})\s*([AaPp][Mm])\b")
 _TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3])[:.](\d{2})\b")
-_ISO_DATE_RE = re.compile(r"\b\d{4}-(\d{2})-(\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _WORD_NUM_RE = re.compile(r"\b(\d{1,2})\b")
 
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
@@ -189,11 +189,19 @@ def match_date_label(date_text: str, target_date: str, month_hint: str | None = 
     if _TIME_12H_RE.search(cleaned):
         return False
 
-    target_day_int = int(re.sub(r"\D", "", target_date)) if re.search(r"\d", target_date) else None
+    effective_month_hint = (month_hint or "").strip()
+    target_iso_match = _ISO_DATE_RE.search(target_date)
+    if target_iso_match:
+        target_month_idx = int(target_iso_match.group(2)) - 1
+        target_day_int: int | None = int(target_iso_match.group(3))
+        if not effective_month_hint and 0 <= target_month_idx < 12:
+            effective_month_hint = _MONTHS[target_month_idx]
+    else:
+        day_match = _WORD_NUM_RE.search(target_date)
+        target_day_int = int(day_match.group(1)) if day_match else None
     if target_day_int is None:
         return normalize_text(target_date) == normalize_text(cleaned)
 
-    effective_month_hint = (month_hint or "").strip()
     if not effective_month_hint:
         norm_target = normalize_text(target_date)
         for m in _MONTHS:
@@ -204,8 +212,8 @@ def match_date_label(date_text: str, target_date: str, month_hint: str | None = 
 
     iso_match = _ISO_DATE_RE.search(cleaned)
     if iso_match:
-        iso_month_idx = int(iso_match.group(1)) - 1
-        iso_day = int(iso_match.group(2))
+        iso_month_idx = int(iso_match.group(2)) - 1
+        iso_day = int(iso_match.group(3))
         if iso_day != target_day_int:
             return False
         if hint_norm and 0 <= iso_month_idx < 12:

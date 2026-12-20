@@ -537,12 +537,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        try {
+            AlarmPreferences.setAuthKey(this, parsed.key)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Unable to store key securely in Android Keystore"
+            remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
+            remoteFeedbackText.text = "Pairing failed: $msg"
+            Toast.makeText(this, "Pairing failed: $msg", Toast.LENGTH_LONG).show()
+            return
+        }
         if (!parsed.topic.isNullOrBlank()) {
             val sanitized = AlarmPreferences.setTopic(this, parsed.topic)
             topicInput.setText(sanitized)
             topicInput.setSelection(sanitized.length)
         }
-        AlarmPreferences.setAuthKey(this, parsed.key)
         AlarmPreferences.setRequireSignedAlerts(this, true)
         AlarmPreferences.setStrictV2Only(this, CryptoAuth.isMasterKeyFormat(parsed.key))
         AlarmPreferences.setTopicLocked(this, true)

@@ -5,11 +5,12 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Base64
-import java.util.Date
+import java.util.Collections
 import java.util.Locale
-import java.util.TimeZone
 
 /**
  * Bounded local store for PC -> Phone E2E-encrypted `SEAT_TIMELINE_UPDATE` telemetry.
@@ -46,7 +47,15 @@ object SeatTimelineStore {
     private const val COLOR_DEFAULT_DOT = 0xFF94A3B8.toInt()
 
     private val ROW_PREFIX_REGEX = Regex("""^([A-Za-z]{1,3})\d""")
+    private val IST_ZONE: ZoneId = ZoneId.of("Asia/Kolkata")
+    private val IST_TIMESTAMP_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).withZone(IST_ZONE)
+    private const val MAX_CACHED_FILES = 4
     private val storeLock = Any()
+    private val snapshotCache = object : LinkedHashMap<String, CachedStore>(MAX_CACHED_FILES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedStore>?): Boolean =
+            size > MAX_CACHED_FILES
+    }
 
     data class PrimeRowStat(
         val row: String,
@@ -135,9 +144,35 @@ object SeatTimelineStore {
     )
 
     private data class StoreSnapshot(
-        val shows: MutableMap<String, ShowTimelineRecord>,
-        val primeAlertCooldowns: MutableMap<String, Long>
+        val shows: Map<String, ShowTimelineRecord>,
+        val primeAlertCooldowns: Map<String, Long>
     )
+
+    private data class CachedStore(
+        val snapshot: StoreSnapshot,
+        val sortedShows: List<ShowTimelineRecord>,
+        val fileExists: Boolean,
+        val lastModifiedMs: Long,
+        val lengthBytes: Long
+    )
+
+    internal fun clearCacheForTesting() {
+        synchronized(storeLock) {
+            snapshotCache.clear()
+        }
+    }
+
+    private fun eventPriorityRank(eventType: String): Int = when (eventType.trim().uppercase(Locale.US)) {
+        "BLOCK_OPENED" -> 8
+        "PRIME_ROW_OPENED" -> 7
+        "CANCEL_REOPEN" -> 6
+        "HOLD_RELEASED" -> 5
+        "HEAVY_BOOKING" -> 4
+        "OPENED" -> 3
+        "BOOKED" -> 2
+        "BLOCKED" -> 1
+        else -> 0
+    }
 
     fun dotColorForEvent(eventType: String): Int = when (eventType.trim().uppercase(Locale.US)) {
         "PRIME_ROW_OPENED" -> COLOR_PRIME
@@ -165,10 +200,7 @@ object SeatTimelineStore {
 
     fun formatIstTimestamp(epochMs: Long): String {
         if (epochMs <= 0L) return "—"
-        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("Asia/Kolkata")
-        }
-        return fmt.format(Date(epochMs))
+        return IST_TIMESTAMP_FORMATTER.format(Instant.ofEpochMilli(epochMs))
     }
 
     fun formatDuration(ms: Long?): String {
@@ -355,25 +387,44 @@ object SeatTimelineStore {
             TimelineAnalytics(t50Ms = null, t90Ms = null, bookScore = 0.0, verdict = "")
         }
 
-        val frameEvent = eventsList.firstOrNull { it.timestampMs == capturedAtMs }
-        val dotEventType = frameEvent?.eventType.orEmpty()
-        val dotLabel = dotLabelForEvent(dotEventType)
-        val primeReopened = if (frameEvent != null && frameEvent.eventType == "PRIME_ROW_OPENED") {
-            frameEvent.seatIds.filter { extractRowPrefix(it) in ALERT_PRIME_ROWS }.distinct()
-        } else {
-            emptyList()
+        val explicitPrimeReopened = mutableListOf<String>()
+        val explicitPrimeArr = obj.optJSONArray("prime_reopened_seats")
+        if (explicitPrimeArr != null) {
+            for (i in 0 until explicitPrimeArr.length().coerceAtMost(64)) {
+                if (!explicitPrimeArr.isNull(i)) {
+                    val s = explicitPrimeArr.optString(i, "").trim().take(16)
+                    if (s.isNotEmpty() && extractRowPrefix(s) in ALERT_PRIME_ROWS) {
+                        explicitPrimeReopened.add(s)
+                    }
+                }
+            }
         }
+
+        val frameEvents = eventsList.filter { it.timestampMs == capturedAtMs }
+        val topFrameEvent = frameEvents.maxByOrNull { eventPriorityRank(it.eventType) }
+        val dotEventType = topFrameEvent?.eventType
+            ?: if (explicitPrimeReopened.isNotEmpty()) "PRIME_ROW_OPENED" else ""
+        val dotLabel = dotLabelForEvent(dotEventType)
+        val derivedPrimeReopened = frameEvents
+            .filter { it.eventType == "PRIME_ROW_OPENED" }
+            .flatMap { it.seatIds }
+            .filter { extractRowPrefix(it) in ALERT_PRIME_ROWS }
+        val primeReopened = (explicitPrimeReopened + derivedPrimeReopened).distinct()
+        val aggregatedDeltaOpen = frameEvents.sumOf { it.deltaOpen }
+        val aggregatedDeltaBooked = frameEvents.sumOf { it.deltaBooked }
+        val aggregatedSeatIds = frameEvents.flatMap { it.seatIds }.distinct()
+            .ifEmpty { primeReopened }
 
         val frame = TimelineFrame(
             capturedAtMs = capturedAtMs,
             openCount = openCount,
             bookedCount = bookedCount,
             blockedCount = blockedCount,
-            deltaOpen = frameEvent?.deltaOpen ?: 0,
-            deltaBooked = frameEvent?.deltaBooked ?: 0,
+            deltaOpen = aggregatedDeltaOpen,
+            deltaBooked = aggregatedDeltaBooked,
             dotEventType = dotEventType,
             dotLabel = dotLabel,
-            seatIds = frameEvent?.seatIds ?: emptyList(),
+            seatIds = aggregatedSeatIds,
             primeRows = primeRowsMap,
             rowCounts = rowCountsList,
             occupancyB64 = if (layoutRowsList.isNotEmpty()) occB64 else "",
@@ -425,7 +476,8 @@ object SeatTimelineStore {
         val showTitle = "${parsed.movieName} (${parsed.showDate} ${parsed.showTime})".trim()
 
         synchronized(storeLock) {
-            val snap = loadSnapshotLocked(file)
+            val cached = getOrLoadCachedLocked(file)
+            val snap = cached.snapshot
             val existing = snap.shows[parsed.showKey]
             if (existing != null && syncWindow.minIntervalMs > 0L) {
                 val elapsed = nowMs - existing.lastStoredMs
@@ -441,6 +493,8 @@ object SeatTimelineStore {
                 }
             }
 
+            val nextShows = LinkedHashMap(snap.shows)
+            val nextCooldowns = LinkedHashMap(snap.primeAlertCooldowns)
             val mergedFrames = mergeFrames(existing?.frames.orEmpty(), parsed.frame)
             val mergedEvents = mergeEvents(existing?.events.orEmpty(), parsed.events)
             val updatedRecord = ShowTimelineRecord(
@@ -456,20 +510,28 @@ object SeatTimelineStore {
                 frames = mergedFrames,
                 events = mergedEvents
             )
-            snap.shows[parsed.showKey] = updatedRecord
-            trimShowsLocked(snap.shows)
+            nextShows[parsed.showKey] = updatedRecord
+            trimShowsLocked(nextShows)
 
             var postSilentNotif = false
             if (parsed.primeReopenedSeats.isNotEmpty()) {
-                val lastNotifMs = snap.primeAlertCooldowns[parsed.showKey] ?: 0L
+                val lastNotifMs = nextCooldowns[parsed.showKey] ?: 0L
                 if (lastNotifMs <= 0L || (nowMs - lastNotifMs) >= PRIME_ALERT_COOLDOWN_MS) {
                     postSilentNotif = true
-                    snap.primeAlertCooldowns[parsed.showKey] = nowMs
-                    trimCooldownsLocked(snap.primeAlertCooldowns)
+                    nextCooldowns[parsed.showKey] = nowMs
+                    trimCooldownsLocked(nextCooldowns)
                 }
             }
 
-            saveSnapshotLocked(file, snap)
+            val nextSnapshot = StoreSnapshot(
+                shows = Collections.unmodifiableMap(nextShows),
+                primeAlertCooldowns = Collections.unmodifiableMap(nextCooldowns)
+            )
+            val sortedShows = Collections.unmodifiableList(
+                nextShows.values.sortedByDescending { it.lastUpdatedMs }
+            )
+            saveSnapshotLocked(file, nextSnapshot)
+            putCachedLocked(file, nextSnapshot, sortedShows)
             return TimelineIngestOutcome(
                 accepted = true,
                 throttled = false,
@@ -484,11 +546,11 @@ object SeatTimelineStore {
     fun listShows(context: Context): List<ShowTimelineRecord> = listShowsFromFile(storeFile(context))
 
     internal fun listShowsFromFile(file: File): List<ShowTimelineRecord> = synchronized(storeLock) {
-        loadSnapshotLocked(file).shows.values.sortedByDescending { it.lastUpdatedMs }
+        getOrLoadCachedLocked(file).sortedShows
     }
 
     fun getShow(context: Context, showKey: String): ShowTimelineRecord? = synchronized(storeLock) {
-        loadSnapshotLocked(storeFile(context)).shows[showKey]
+        getOrLoadCachedLocked(storeFile(context)).snapshot.shows[showKey]
     }
 
     private fun mergeFrames(existing: List<TimelineFrame>, incoming: TimelineFrame): List<TimelineFrame> {
@@ -530,11 +592,57 @@ object SeatTimelineStore {
         }
     }
 
+    private fun getOrLoadCachedLocked(file: File): CachedStore {
+        val key = file.absolutePath
+        val exists = file.exists()
+        val lastMod = if (exists) file.lastModified() else 0L
+        val length = if (exists) file.length() else 0L
+        val existing = snapshotCache[key]
+        if (existing != null &&
+            existing.fileExists == exists &&
+            existing.lastModifiedMs == lastMod &&
+            existing.lengthBytes == length
+        ) {
+            return existing
+        }
+        val loaded = loadSnapshotLocked(file)
+        val sorted = Collections.unmodifiableList(loaded.shows.values.sortedByDescending { it.lastUpdatedMs })
+        val entry = CachedStore(
+            snapshot = loaded,
+            sortedShows = sorted,
+            fileExists = exists,
+            lastModifiedMs = lastMod,
+            lengthBytes = length
+        )
+        snapshotCache[key] = entry
+        return entry
+    }
+
+    private fun putCachedLocked(
+        file: File,
+        snapshot: StoreSnapshot,
+        sortedShows: List<ShowTimelineRecord>
+    ) {
+        val exists = file.exists()
+        val lastMod = if (exists) file.lastModified() else 0L
+        val length = if (exists) file.length() else 0L
+        snapshotCache[file.absolutePath] = CachedStore(
+            snapshot = snapshot,
+            sortedShows = sortedShows,
+            fileExists = exists,
+            lastModifiedMs = lastMod,
+            lengthBytes = length
+        )
+    }
+
     private fun loadSnapshotLocked(file: File): StoreSnapshot {
         val showsMap = LinkedHashMap<String, ShowTimelineRecord>()
         val cooldownsMap = LinkedHashMap<String, Long>()
         if (!file.exists()) {
-            return StoreSnapshot(showsMap, cooldownsMap)
+            return StoreSnapshot(
+                Collections.unmodifiableMap(showsMap),
+                Collections.unmodifiableMap(cooldownsMap)
+            )
         }
         return try {
             val root = JSONObject(file.readText(Charsets.UTF_8))
@@ -556,11 +664,20 @@ object SeatTimelineStore {
             }
             trimShowsLocked(showsMap)
             trimCooldownsLocked(cooldownsMap)
-            StoreSnapshot(showsMap, cooldownsMap)
+            StoreSnapshot(
+                Collections.unmodifiableMap(showsMap),
+                Collections.unmodifiableMap(cooldownsMap)
+            )
         } catch (_: JSONException) {
-            StoreSnapshot(showsMap, cooldownsMap)
+            StoreSnapshot(
+                Collections.unmodifiableMap(showsMap),
+                Collections.unmodifiableMap(cooldownsMap)
+            )
         } catch (_: Exception) {
-            StoreSnapshot(showsMap, cooldownsMap)
+            StoreSnapshot(
+                Collections.unmodifiableMap(showsMap),
+                Collections.unmodifiableMap(cooldownsMap)
+            )
         }
     }
 

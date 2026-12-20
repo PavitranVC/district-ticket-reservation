@@ -93,7 +93,17 @@ class DistrictDeepLinkHelperTest {
             "https:///nohost",
             "district://",
             "district:///",
-            "district:opaque-payload"
+            "district:opaque-payload",
+            "https://evil.example/checkout/1",
+            "https://evildistrict.in/checkout/1",
+            "https://district.in.evil.com/checkout/1",
+            "https://.district.in/checkout/1",
+            "https://district.in./checkout/1",
+            "https://user@www.district.in/checkout/1",
+            "https://district.in@evil.example/checkout/1",
+            "https://www.district.in\\@evil.example/checkout/1",
+            "https://www.district.in:99999/checkout/1",
+            "https://www.district.in:0/checkout/1"
         )
         for (bad in invalidInputs) {
             assertNull("Expected null for invalid URL: $bad", DistrictDeepLinkHelper.sanitizeTargetUrl(bad))

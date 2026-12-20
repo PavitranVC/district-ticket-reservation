@@ -123,6 +123,22 @@
   let qrCountdownTimerId = null;
   let qrExpiresAtMs = 0;
   let ephemeralPairingJson = "";
+  let persistDebounceTimerId = null;
+
+  function cancelDebouncedPersist() {
+    if (persistDebounceTimerId !== null) {
+      clearTimeout(persistDebounceTimerId);
+      persistDebounceTimerId = null;
+    }
+  }
+
+  function scheduleDebouncedPersist() {
+    cancelDebouncedPersist();
+    persistDebounceTimerId = setTimeout(() => {
+      persistDebounceTimerId = null;
+      persistConfig();
+    }, 300);
+  }
 
   function setPairingFeedback(message, isWarn = false) {
     if (!els.pairingFeedbackText) return;
@@ -424,6 +440,7 @@
   }
 
   async function persistConfig({ syncTopicField = false } = {}) {
+    cancelDebouncedPersist();
     const raw = readRawFormValues();
     currentConfig = normalizeConfig(raw);
     if (syncTopicField && els.ntfyTopic.value !== currentConfig.ntfyTopic) {
@@ -854,7 +871,7 @@
     ].filter(Boolean);
 
     for (const field of autoSaveFields) {
-      field.addEventListener("input", () => { persistConfig(); });
+      field.addEventListener("input", () => { scheduleDebouncedPersist(); });
       field.addEventListener("change", () => {
         persistConfig({
           syncTopicField: field === els.ntfyTopic
@@ -1094,6 +1111,10 @@
     const countdownTimerId = setInterval(updateCountdown, 1000);
     window.addEventListener("pagehide", () => {
       clearInterval(countdownTimerId);
+      if (persistDebounceTimerId !== null) {
+        cancelDebouncedPersist();
+        persistConfig();
+      }
       if (els.importKeyInput) els.importKeyInput.value = "";
       clearEphemeralQr();
     });

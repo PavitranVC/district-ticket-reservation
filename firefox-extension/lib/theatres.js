@@ -237,7 +237,7 @@
 
   function isStrictHttpsUrl(url) {
     const clean = String(url || "").trim();
-    if (!clean || /\s/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
+    if (!clean || !/^https:\/\//i.test(clean) || /\s|\\/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
     try {
       const parsed = new URL(clean);
       if (parsed.protocol !== "https:" || !parsed.hostname) return false;
@@ -263,7 +263,7 @@
 
   function isLoopbackBridgeUrl(url) {
     const clean = String(url || "").trim();
-    if (!clean || /\s/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
+    if (!clean || !/^https?:\/\//i.test(clean) || /\s|\\/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
     try {
       const parsed = new URL(clean);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;

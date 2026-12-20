@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -350,5 +351,82 @@ class SeatTimelineStoreTest {
         )
         assertNull("Plaintext SEAT_TIMELINE_UPDATE must never trigger alarm", plainAlarm)
         assertFalse("Plaintext SEAT_TIMELINE_UPDATE must not be ingested", plainCallbackFired)
+    }
+
+    @Test
+    fun aggregatesMultiEventFramesWithPriorityRankReadsExplicitPrimeReopensAndCachesImmutably() {
+        SeatTimelineStore.clearCacheForTesting()
+        val t0 = 1_797_300_000_000L // 2026-12-15 08:50:00 IST
+        val formatted = SeatTimelineStore.formatIstTimestamp(t0)
+        assertTrue("Expected IST suffix, got $formatted", formatted.endsWith(" IST"))
+        assertEquals("—", SeatTimelineStore.formatIstTimestamp(0L))
+
+        val multiObj = makeTimelineJson(capturedAtMs = t0, includeGrid = false)
+            .put("prime_reopened_seats", JSONArray(listOf("I4", "G1", "H12")))
+            .put(
+                "events",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("event_type", "HEAVY_BOOKING")
+                            .put("seat_ids", JSONArray(listOf("A1", "A2")))
+                            .put("delta_open", 0)
+                            .put("delta_booked", 2)
+                            .put("ts", t0)
+                    )
+                    .put(
+                        JSONObject()
+                            .put("event_type", "PRIME_ROW_OPENED")
+                            .put("seat_ids", JSONArray(listOf("H12", "F7")))
+                            .put("delta_open", 2)
+                            .put("delta_booked", 0)
+                            .put("ts", t0)
+                    )
+                    .put(
+                        JSONObject()
+                            .put("event_type", "BLOCK_OPENED")
+                            .put("seat_ids", JSONArray(listOf("B3")))
+                            .put("delta_open", 1)
+                            .put("delta_booked", 0)
+                            .put("ts", t0)
+                    )
+            )
+        val parsed = SeatTimelineStore.parseUpdate(multiObj)
+        assertNotNull(parsed)
+        // Priority rank matches Python: BLOCK_OPENED > PRIME_ROW_OPENED > CANCEL_REOPEN > HOLD_RELEASED > HEAVY_BOOKING
+        assertEquals("BLOCK_OPENED", parsed!!.frame.dotEventType)
+        assertEquals(3, parsed.frame.deltaOpen)
+        assertEquals(2, parsed.frame.deltaBooked)
+        assertEquals(listOf("A1", "A2", "H12", "F7", "B3"), parsed.frame.seatIds)
+        // Explicit prime_reopened_seats filtered to H/F/I (G1 excluded) merged with PRIME_ROW_OPENED event seats
+        assertEquals(listOf("I4", "H12", "F7"), parsed.primeReopenedSeats)
+
+        // Trimmed payload with empty events array still surfaces prime_reopened_seats
+        val trimmedObj = makeTimelineJson(capturedAtMs = t0 + 60_000L, includeGrid = false)
+            .put("events", JSONArray())
+            .put("prime_reopened_seats", JSONArray(listOf("F2", "E5")))
+        val parsedTrimmed = SeatTimelineStore.parseUpdate(trimmedObj)
+        assertNotNull(parsedTrimmed)
+        assertEquals(listOf("F2"), parsedTrimmed!!.primeReopenedSeats)
+        assertEquals("PRIME_ROW_OPENED", parsedTrimmed.frame.dotEventType)
+
+        // In-memory immutable cache serves reads without losing consistency across ingest and file deletion
+        val tempFile = File.createTempFile("seat_timeline_cache_", ".json")
+        tempFile.deleteOnExit()
+        try {
+            SeatTimelineStore.ingestIntoFile(tempFile, multiObj, nowMs = t0)
+            val firstList = SeatTimelineStore.listShowsFromFile(tempFile)
+            val secondList = SeatTimelineStore.listShowsFromFile(tempFile)
+            assertEquals(1, firstList.size)
+            assertTrue("Cached immutable list instance should be reused", firstList === secondList)
+            assertThrows(UnsupportedOperationException::class.java) {
+                (firstList as MutableList<SeatTimelineStore.ShowTimelineRecord>).clear()
+            }
+            tempFile.delete()
+            assertTrue(SeatTimelineStore.listShowsFromFile(tempFile).isEmpty())
+        } finally {
+            tempFile.delete()
+            SeatTimelineStore.clearCacheForTesting()
+        }
     }
 }

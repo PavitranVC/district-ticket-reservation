@@ -64,4 +64,59 @@ class NotificationBridgeMatcherTest {
         val match = NotificationBridgeMatcher.match(telegramAlert)
         assertNotNull(match)
     }
+
+    @Test
+    fun bareDuneKeywordOrBodyMentionOfBot_withoutHighPriorityMarker_isRejected() {
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "io.heckel.ntfy",
+                    title = "Booking Alert",
+                    text = "Dune: Part Three trailer dropped tonight"
+                )
+            )
+        )
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "org.telegram.messenger",
+                    title = "Movie Friends",
+                    text = "Check out @Dune3TicketBot for Dune tickets!"
+                )
+            )
+        )
+        assertNotNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "org.telegram.messenger",
+                    conversationTitle = "Dune3TicketBot",
+                    latestMessageSender = "Dune3TicketBot",
+                    latestMessageText = "Instant booking window open!"
+                )
+            )
+        )
+    }
+
+    @Test
+    fun checkoutUrlIsPinnedToDistrictHttpsOrDistrictScheme() {
+        val phishMatch = NotificationBridgeMatcher.match(
+            NotificationBridgeInput(
+                packageName = "org.telegram.messenger",
+                title = "@Dune3TicketBot",
+                text = "SEAT LOCKED! https://evil.example/fake http://www.district.in/insecure"
+            )
+        )
+        assertNotNull(phishMatch)
+        org.junit.Assert.assertNull(phishMatch!!.checkoutUrl)
+
+        val mixedMatch = NotificationBridgeMatcher.match(
+            NotificationBridgeInput(
+                packageName = "org.telegram.messenger",
+                title = "@Dune3TicketBot",
+                text = "SEAT LOCKED! https://evil.example/fake https://www.district.in/checkout/real."
+            )
+        )
+        assertNotNull(mixedMatch)
+        org.junit.Assert.assertEquals("https://www.district.in/checkout/real", mixedMatch!!.checkoutUrl)
+    }
 }

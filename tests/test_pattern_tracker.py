@@ -722,3 +722,99 @@ class TestMarkdownAndCliIntegration:
         assert "never bypassed" in blocked_res.reason
         assert len(ntfy_sent) == 1
         assert "CAPTCHA / Verification needed" in ntfy_sent[0].headers["Title"]
+
+    def test_activate_date_pill_uses_urljoin_and_history_deque_bounded(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src import pattern_tracker
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+        goto_urls: list[str] = []
+
+        class PillPage:
+            url = "https://www.district.in/movies/dune-MV207332"
+
+            async def goto(self, url: str, **_kw):
+                goto_urls.append(url)
+                self.url = url
+                return type("Resp", (), {"status": 200})()
+
+            async def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            async def evaluate(self, script: str):
+                if "data-bot-date-idx" in script:
+                    return []
+                if "edgesuite" in script:
+                    return None
+                return {"rate_limit": False, "empty_hydration": False}
+
+        page = PillPage()
+        asyncio.run(
+            pattern_tracker._activate_date_pill(
+                page, cfg, {"text": "27 Dec", "href": "?fromdate=2026-12-27"}
+            )
+        )
+        assert goto_urls == ["https://www.district.in/movies/dune-MV207332?fromdate=2026-12-27"]
+
+        with pytest.raises(ValueError, match="Refusing non-District"):
+            asyncio.run(
+                pattern_tracker._activate_date_pill(
+                    page, cfg, {"text": "27 Dec", "href": "https://evil.example/movies/dune"}
+                )
+            )
+
+        # P2-4: movie_snapshots bounded to maxlen=500 even when >500 records seeded
+        logs_dir = tmp_path / "logs_cap"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for i in range(520):
+            snap = summarize_page_snapshot(
+                [{"text": "20 Sun", "href": "/movies/dune?fromdate=2026-12-20"}],
+                {"20 Sun": []},
+                f"2026-12-14T10:{i % 60:02d}:00+05:30",
+                movie_url="https://www.district.in/movies/dune-MV207332",
+            )
+            lines.append(json.dumps(snap))
+        (logs_dir / "release_pattern.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        captured_len: list[int] = []
+        orig_analyze = pattern_tracker.analyze_booking_velocity
+
+        def spy_analyze(snaps):
+            if type(snaps).__name__ == "deque":
+                captured_len.append(len(snaps))
+                assert snaps.maxlen == 500
+            return orig_analyze(snaps)
+
+        class FakeCtx:
+            pages = [page]
+            async def close(self) -> None:
+                pass
+
+        class FakePW:
+            async def __aenter__(self):
+                return object()
+            async def __aexit__(self, *_a):
+                pass
+
+        async def fake_launch(*_a, **_kw):
+            return FakeCtx()
+
+        async def fake_primary(ctx, _cfg):
+            return ctx.pages[0]
+
+        async def fake_collect(*_a, **_kw):
+            return "Dune: Part Three", [{"text": "20 Sun", "href": "?fromdate=2026-12-20", "is_active": True}], {"20 Sun": []}
+
+        monkeypatch.setattr("src.pattern_tracker.analyze_booking_velocity", spy_analyze)
+        monkeypatch.setattr("src.pattern_tracker.async_playwright", lambda: FakePW())
+        monkeypatch.setattr("src.pattern_tracker._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.pattern_tracker._get_primary_page", fake_primary)
+        monkeypatch.setattr("src.pattern_tracker.collect_movie_dates_and_sessions", fake_collect)
+
+        res = asyncio.run(run_pattern_tracker(cfg, once=True, logs_dir=logs_dir))
+        assert res.success is True
+        assert captured_len == [500]

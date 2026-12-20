@@ -167,6 +167,15 @@ object CryptoAuth {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
             size > MAX_DERIVED_KEY_CACHE_SIZE
     }
+    private val subkeySpecCache = object : LinkedHashMap<String, Pair<SecretKeySpec, SecretKeySpec>>(
+        MAX_DERIVED_KEY_CACHE_SIZE,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, Pair<SecretKeySpec, SecretKeySpec>>?
+        ): Boolean = size > MAX_DERIVED_KEY_CACHE_SIZE
+    }
 
     private class HmacSha256Provider : CryptoProvider {
         override val algorithm: String = ALG_HMAC_SHA256
@@ -195,9 +204,9 @@ object CryptoAuth {
         override val algorithm: String = ALG_AES_GCM_HMAC_SHA256
 
         override fun sign(message: ByteArray, secret: String): String {
-            val (_, macKey) = deriveSubkeysV2(secret)
+            val (_, macKeySpec) = deriveSubkeySpecsV2(secret)
             val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            mac.init(macKeySpec)
             return bytesToHex(mac.doFinal(message))
         }
 
@@ -206,17 +215,17 @@ object CryptoAuth {
                 return false
             }
             val actualBytes = hexToBytes(signatureHex) ?: return false
-            val (_, macKey) = deriveSubkeysV2(secret)
+            val (_, macKeySpec) = deriveSubkeySpecsV2(secret)
             val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            mac.init(macKeySpec)
             val expectedBytes = mac.doFinal(message)
             return MessageDigest.isEqual(expectedBytes, actualBytes)
         }
 
         fun encryptPayload(plaintext: ByteArray, secret: String, ivBytes: ByteArray, aad: ByteArray): String {
-            val (encKey, _) = deriveSubkeysV2(secret)
+            val (encKeySpec, _) = deriveSubkeySpecsV2(secret)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+            cipher.init(Cipher.ENCRYPT_MODE, encKeySpec, GCMParameterSpec(GCM_TAG_BITS, ivBytes))
             cipher.updateAAD(aad)
             val ctBytes = cipher.doFinal(plaintext)
             return Base64.getEncoder().encodeToString(ctBytes)
@@ -226,9 +235,9 @@ object CryptoAuth {
             require(!ctB64.contains('\n') && !ctB64.contains('\r')) { "Invalid ciphertext encoding" }
             val ctBytes = Base64.getDecoder().decode(ctB64)
             require(ctBytes.size >= GCM_TAG_BYTES) { "Ciphertext shorter than GCM tag" }
-            val (encKey, _) = deriveSubkeysV2(secret)
+            val (encKeySpec, _) = deriveSubkeySpecsV2(secret)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+            cipher.init(Cipher.DECRYPT_MODE, encKeySpec, GCMParameterSpec(GCM_TAG_BITS, ivBytes))
             cipher.updateAAD(aad)
             return cipher.doFinal(ctBytes)
         }
@@ -264,7 +273,7 @@ object CryptoAuth {
 
     fun isStrictHttpsUrl(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
-        if (clean.isEmpty() || clean.any { it.isWhitespace() }) return false
+        if (clean.isEmpty() || clean.any { it.isWhitespace() } || clean.contains('\\')) return false
         return try {
             val uri = URI(clean)
             uri.scheme.equals("https", ignoreCase = true) &&
@@ -348,16 +357,44 @@ object CryptoAuth {
         return derived
     }
 
-    fun deriveSubkeysV2(secret: String): Pair<ByteArray, ByteArray> {
-        val masterKey = deriveKeyBytes(secret)
-        val mac = Mac.getInstance("HmacSHA256")
-        val keySpec = SecretKeySpec(masterKey, "HmacSHA256")
-        mac.init(keySpec)
-        val encKey = mac.doFinal(ENC_V2_DOMAIN)
-        mac.init(keySpec)
-        val macKey = mac.doFinal(MAC_V2_DOMAIN)
-        return encKey to macKey
+    private fun deriveSubkeySpecsV2(secret: String): Pair<SecretKeySpec, SecretKeySpec> {
+        val clean = normalizeAuthKey(secret)
+        require(clean.isNotEmpty()) { "Auth key / secret cannot be blank." }
+        val cacheKey = sha256Hex(clean)
+        synchronized(keyCacheLock) {
+            subkeySpecCache[cacheKey]?.let { return it }
+        }
+        val masterKey = deriveKeyBytes(clean)
+        val encKey: ByteArray
+        val macKey: ByteArray
+        try {
+            val mac = Mac.getInstance("HmacSHA256")
+            val keySpec = SecretKeySpec(masterKey, "HmacSHA256")
+            mac.init(keySpec)
+            encKey = mac.doFinal(ENC_V2_DOMAIN)
+            mac.init(keySpec)
+            macKey = mac.doFinal(MAC_V2_DOMAIN)
+        } finally {
+            masterKey.fill(0)
+        }
+        val pair = try {
+            SecretKeySpec(encKey, "AES") to SecretKeySpec(macKey, "HmacSHA256")
+        } finally {
+            encKey.fill(0)
+            macKey.fill(0)
+        }
+        synchronized(keyCacheLock) {
+            subkeySpecCache[cacheKey] = pair
+        }
+        return pair
     }
+
+    fun deriveSubkeysV2(secret: String): Pair<ByteArray, ByteArray> {
+        val (encSpec, macSpec) = deriveSubkeySpecsV2(secret)
+        return encSpec.encoded to macSpec.encoded
+    }
+
+    internal fun subkeyCacheSizeForTesting(): Int = synchronized(keyCacheLock) { subkeySpecCache.size }
 
     fun keyFingerprint(secret: String?, shaPrefixLen: Int = 8): KeyFingerprint {
         val clean = normalizeAuthKey(secret)
@@ -444,6 +481,7 @@ object CryptoAuth {
     fun clearKeyCache() {
         synchronized(keyCacheLock) {
             derivedKeyCache.clear()
+            subkeySpecCache.clear()
         }
     }
 

@@ -297,4 +297,46 @@ class NtfyEventFilterTest {
             )
         )
     }
+
+    @Test
+    fun failsClosedWhenStoredAuthKeyFailedToUnwrapAndPicksFirstValidDistrictClickUrl() {
+        val plainUrgent = """
+            {
+              "id": "fc1",
+              "event": "message",
+              "priority": 5,
+              "title": "SEAT LOCKED",
+              "message": "Fake unsigned alert while keystore failed"
+            }
+        """.trimIndent()
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = plainUrgent,
+                remotePin = "",
+                requireSignedAlerts = true,
+                hasStoredAuthKey = true
+            )
+        )
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = plainUrgent,
+                remotePin = "",
+                requireSignedAlerts = false,
+                hasStoredAuthKey = true
+            )
+        )
+
+        val multiUrl = """
+            {
+              "id": "mu1",
+              "event": "message",
+              "priority": 5,
+              "title": "SEAT LOCKED",
+              "message": "Ignore https://evil.example/phish and open https://www.district.in/checkout/real."
+            }
+        """.trimIndent()
+        val parsed = NtfyEventFilter.parseAndFilter(multiUrl)
+        assertNotNull(parsed)
+        assertEquals("https://www.district.in/checkout/real", parsed!!.clickUrl)
+    }
 }

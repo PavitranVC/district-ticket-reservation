@@ -4,6 +4,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const EventEmitter = require("node:events");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -405,6 +406,263 @@ describe("whatsapp-bridge HTTP server and Baileys lifecycle", () => {
       await app.start({ connectSocket: true });
       await app.stop();
       assert.deepEqual(removedEvents, ["creds.update", "connection.update"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-loopback Host headers with 403 and enforces HTTP timeouts", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-host-"));
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      socket: { async sendMessage() { return { key: { id: "m1" } }; }, async end() {} },
+      initialConnected: true,
+      log() {},
+      logError() {}
+    });
+
+    function rawRequest({ port, method, reqPath, headers = {}, body = null }) {
+      return new Promise((resolve, reject) => {
+        const req = http.request({
+          host: "127.0.0.1",
+          port,
+          method,
+          path: reqPath,
+          headers,
+          setHost: false
+        }, (res) => {
+          const chunks = [];
+          res.on("data", (chunk) => chunks.push(chunk));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            resolve({ status: res.statusCode, json: text ? JSON.parse(text) : null });
+          });
+        });
+        req.on("error", reject);
+        if (body !== null) req.write(body);
+        req.end();
+      });
+    }
+
+    try {
+      assert.equal(app.httpServer.headersTimeout, 5000);
+      assert.equal(app.httpServer.requestTimeout, 10000);
+
+      const info = await app.start({ connectSocket: false });
+      for (const badHost of ["evil.com", "127.0.0.1.evil.com", `localhost:${info.port}.evil.com`, "127.0.0.1:8787@evil.com", ""]) {
+        const headers = { Host: badHost };
+        const healthRes = await rawRequest({ port: info.port, method: "GET", reqPath: "/health", headers });
+        assert.equal(healthRes.status, 403, `Expected 403 on /health for Host=${JSON.stringify(badHost)}`);
+
+        const sendBody = JSON.stringify({ recipients: ["+919876543210"], message: "hi" });
+        const sendRes = await rawRequest({
+          port: info.port,
+          method: "POST",
+          reqPath: "/send",
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(sendBody, "utf8"),
+            "X-Bridge-Token": info.token
+          },
+          body: sendBody
+        });
+        assert.equal(sendRes.status, 403, `Expected 403 on /send for Host=${JSON.stringify(badHost)}`);
+      }
+
+      // HTTP/1.1 request completely omitting Host is rejected by Node's parser (400)
+      const missingHostRes = await rawRequest({ port: info.port, method: "GET", reqPath: "/health", headers: {} });
+      assert.equal(missingHostRes.status, 400);
+
+      for (const goodHost of [`127.0.0.1:${info.port}`, `localhost:${info.port}`, `[::1]:${info.port}`]) {
+        const res = await rawRequest({ port: info.port, method: "GET", reqPath: "/health", headers: { Host: goodHost } });
+        assert.equal(res.status, 200, `Expected 200 on /health for Host=${goodHost}`);
+      }
+    } finally {
+      await app.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("times out stalled sendMessage with 502 and always clears its timeout timer", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-timeout-"));
+    const scheduled = [];
+    const cleared = [];
+    let rejectStalled = null;
+    const mockSock = {
+      sendMessage() {
+        return new Promise((_, reject) => {
+          rejectStalled = reject;
+        });
+      },
+      async end() {}
+    };
+
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      socket: mockSock,
+      initialConnected: true,
+      log() {},
+      logError() {},
+      setTimeout(fn, delayMs) {
+        const id = setTimeout(fn, 25);
+        scheduled.push({ id, delayMs });
+        return id;
+      },
+      clearTimeout(id) {
+        cleared.push(id);
+        clearTimeout(id);
+      }
+    });
+
+    try {
+      const info = await app.start({ connectSocket: false });
+      const res = await fetch(`http://${info.host}:${info.port}/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": info.token
+        },
+        body: JSON.stringify({ recipients: ["+919876543210"], message: "SEAT LOCKED" })
+      });
+      assert.equal(res.status, 502);
+      const body = await res.json();
+      assert.equal(body.ok, false);
+      assert.equal(body.failed.length, 1);
+      assert.match(body.failed[0].error, /timed out after 15000ms/i);
+      assert.equal(scheduled.length, 1);
+      assert.equal(scheduled[0].delayMs, 15000);
+      assert.deepEqual(cleared, [scheduled[0].id]);
+
+      // Late rejection after timeout must not cause an unhandled rejection
+      rejectStalled(new Error("late socket failure"));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // Also verify clearTimeout runs in finally on successful send
+      const clearedBeforeOk = cleared.length;
+      app.setSocketState({
+        sock: { async sendMessage() { return { key: { id: "ok-1" } }; }, async end() {} },
+        connected: true,
+        connection: "open"
+      });
+      const okRes = await fetch(`http://${info.host}:${info.port}/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": info.token
+        },
+        body: JSON.stringify({ recipients: ["+919876543210"], message: "OK" })
+      });
+      assert.equal(okRes.status, 200);
+      assert.equal(cleared.length, clearedBeforeOk + 1);
+    } finally {
+      await app.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("awaits connectInFlight in stop() (catching errors) and cleans up if stopped during makeWASocket()", async () => {
+    // Case 1: stop() awaits pending rejecting connectInFlight without propagating the error
+    const tmpDir1 = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-race1-"));
+    let rejectLoad = null;
+    let stopResolved = false;
+    const app1 = createBridgeApp({
+      baseDir: tmpDir1,
+      port: 0,
+      loadBaileys: () => new Promise((_, reject) => {
+        rejectLoad = reject;
+      }),
+      log() {},
+      logError() {}
+    });
+
+    try {
+      await app1.start({ connectSocket: false });
+      const connectPromise = app1.connectWhatsApp().catch((err) => err);
+      const stopPromise = app1.stop().then(() => {
+        stopResolved = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(stopResolved, false, "stop() must await connectInFlight");
+      rejectLoad(new Error("simulated baileys load failure"));
+      const connectErr = await connectPromise;
+      assert.match(connectErr.message, /simulated baileys load failure/);
+      await stopPromise;
+      assert.equal(stopResolved, true);
+    } finally {
+      await app1.stop();
+      fs.rmSync(tmpDir1, { recursive: true, force: true });
+    }
+
+    // Case 2: stop() invoked synchronously during makeWASocket() cleans up the new socket and returns null
+    const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-race2-"));
+    let endedCount = 0;
+    let stopPromise2 = null;
+    const mockBaileys = {
+      DisconnectReason: { loggedOut: 401, connectionReplaced: 440, restartRequired: 515 },
+      async useMultiFileAuthState() {
+        return { state: { creds: {}, keys: {} }, async saveCreds() {} };
+      },
+      makeWASocket() {
+        stopPromise2 = app2.stop();
+        return {
+          ev: new EventEmitter(),
+          async sendMessage() { return { key: { id: "m1" } }; },
+          async end() {
+            endedCount += 1;
+          }
+        };
+      }
+    };
+    const app2 = createBridgeApp({
+      baseDir: tmpDir2,
+      port: 0,
+      loadBaileys: async () => mockBaileys,
+      log() {},
+      logError() {}
+    });
+
+    try {
+      await app2.start({ connectSocket: false });
+      const sock = await app2.connectWhatsApp();
+      assert.ok(stopPromise2, "Expected stop() to be triggered during makeWASocket()");
+      await stopPromise2;
+      assert.equal(sock, null);
+      assert.equal(endedCount, 1);
+      assert.equal(app2.getState().connected, false);
+    } finally {
+      await app2.stop();
+      fs.rmSync(tmpDir2, { recursive: true, force: true });
+    }
+  });
+
+  it("writes bridge token atomically with wx/0o600 and falls back to reading on EEXIST", (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-wx-"));
+    const tokenPath = path.join(tmpDir, "bridge_token.txt");
+    const realWriteFileSync = fs.writeFileSync;
+    const winnerToken = "a".repeat(64);
+    let capturedOptions = null;
+
+    t.mock.method(fs, "writeFileSync", (filePath, data, opts) => {
+      if (path.resolve(String(filePath)) === path.resolve(tokenPath)) {
+        capturedOptions = opts;
+        realWriteFileSync.call(fs, tokenPath, `${winnerToken}\n`, { encoding: "utf8", mode: 0o600 });
+        const err = new Error("EEXIST: file already exists");
+        err.code = "EEXIST";
+        throw err;
+      }
+      return realWriteFileSync.call(fs, filePath, data, opts);
+    });
+
+    try {
+      const resolved = resolveOrCreateBridgeToken({ envToken: "", tokenFilePath: tokenPath });
+      assert.equal(capturedOptions?.flag, "wx");
+      assert.equal(capturedOptions?.mode, 0o600);
+      assert.equal(resolved.source, "file");
+      assert.equal(resolved.isNewlyGenerated, false);
+      assert.equal(resolved.token, winnerToken);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

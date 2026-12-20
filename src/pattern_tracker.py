@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import json
@@ -11,10 +12,11 @@ from pathlib import Path
 import random
 import re
 from typing import Any, Mapping, Sequence
+from urllib.parse import urljoin
 
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
-from src.config import PROJECT_ROOT, BotConfig, NotificationConfig, TargetConfig
+from src.config import PROJECT_ROOT, BotConfig, NotificationConfig, TargetConfig, is_district_https_url
 from src.district_bot import (
     BACKOFF_MAX_SECONDS,
     _EXTRACT_DATES_JS,
@@ -38,7 +40,14 @@ from src.matcher import (
     normalize_text,
     parse_time_to_minutes,
 )
-from src.notifier import NtfyPayload, build_captcha_payload, build_status_payload, send_all_notifications, send_ntfy
+from src.notifier import (
+    NtfyPayload,
+    build_captcha_payload,
+    build_status_payload,
+    close_shared_http_client,
+    send_all_notifications,
+    send_ntfy,
+)
 
 
 logger = logging.getLogger("ticket_bot.pattern_tracker")
@@ -1469,8 +1478,10 @@ async def _activate_date_pill(
             return
 
     if target_href:
-        base = cfg.browser.base_url.rstrip("/")
-        full_url = target_href if target_href.startswith("http") else f"{base}{target_href}"
+        anchor_base = page.url if (page.url or "").startswith(("http://", "https://")) else f"{cfg.browser.base_url.rstrip('/')}/"
+        full_url = urljoin(anchor_base, target_href)
+        if not is_district_https_url(full_url):
+            raise ValueError(f"Refusing non-District or insecure date URL: {full_url!r}")
         resp = await page.goto(full_url, wait_until="domcontentloaded")
         await page.wait_for_timeout(800)
         await _check_page_block_or_transient(page, resp.status if resp else None)
@@ -1488,6 +1499,8 @@ async def collect_movie_dates_and_sessions(
     rng: Any = random,
 ) -> tuple[str, list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """Load the District movie page once and collect dates + sessions across all date pills."""
+    if not is_district_https_url(movie_url):
+        raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
     resp = await page.goto(movie_url, wait_until="domcontentloaded")
     await page.wait_for_timeout(1200)
     await _check_page_block_or_transient(page, resp.status if resp else None)
@@ -1574,13 +1587,16 @@ async def run_pattern_tracker(
                 )
 
             current_movie_id = _extract_movie_id(movie_url)
-            movie_snapshots = [
-                snap
-                for snap in all_snapshots
-                if not current_movie_id
-                or not _extract_movie_id(str(snap.get("movie_url") or ""))
-                or _extract_movie_id(str(snap.get("movie_url") or "")) == current_movie_id
-            ]
+            movie_snapshots: deque[dict[str, Any]] = deque(
+                (
+                    snap
+                    for snap in all_snapshots
+                    if not current_movie_id
+                    or not _extract_movie_id(str(snap.get("movie_url") or ""))
+                    or _extract_movie_id(str(snap.get("movie_url") or "")) == current_movie_id
+                ),
+                maxlen=500,
+            )
             prev_snapshot = movie_snapshots[-1] if movie_snapshots else None
 
             attempt = 0
@@ -1764,3 +1780,4 @@ async def run_pattern_tracker(
                 await asyncio.sleep(sleep_s)
         finally:
             await context.close()
+            await close_shared_http_client()

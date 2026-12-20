@@ -39,7 +39,7 @@ object SunlightAlarmDispatcher {
     private val pendingFallbackRunnables = LinkedHashMap<Long, Runnable>()
     private var seededFromPrefs = false
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val checkoutUrlRegex = Regex("""(?:https|district)://[^\s<>"')\]]+""", RegexOption.IGNORE_CASE)
 
     fun ensureNotificationChannels(context: Context) {
@@ -114,6 +114,7 @@ object SunlightAlarmDispatcher {
         var timelineUpdate: JSONObject? = null
         val payload = synchronized(stateLock) {
             ensureSeededLocked(appContext)
+            val hasStoredAuthKey = AlarmPreferences.hasStoredAuthKey(appContext)
             val remotePin = AlarmPreferences.getRemotePin(appContext)
             val requireSigned = AlarmPreferences.isRequireSignedAlerts(appContext)
             val strictV2Only = AlarmPreferences.isStrictV2Only(appContext)
@@ -128,6 +129,7 @@ object SunlightAlarmDispatcher {
                 expectedTopic = topic,
                 expectedChannel = "ntfy-alert",
                 requireContextBinding = strictV2Only,
+                hasStoredAuthKey = hasStoredAuthKey,
                 onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(appContext, nonce) },
                 onTimelineUpdate = { msgId, obj ->
                     if (msgId.isBlank() || !seenIds.contains(msgId)) {
@@ -471,7 +473,7 @@ object SunlightAlarmDispatcher {
 
         if (!canFullScreenIntent) {
             Log.w(TAG, "USE_FULL_SCREEN_INTENT denied on API 34+; launching fallback alarm presentation")
-            if (canOverlay) {
+            if (shouldUseOverlayFallback(canOverlay, km.isKeyguardLocked)) {
                 SunlightOverlayManager.show(
                     context = appContext,
                     alertId = session.alertId,
@@ -495,7 +497,7 @@ object SunlightAlarmDispatcher {
                 !SunlightAlarmCoordinator.isActivityShowing(session.alertId)
             ) {
                 Log.w(TAG, "FullScreenIntent did not open AlarmActivity within ${FSI_FALLBACK_DELAY_MS}ms; triggering fallback")
-                if (canOverlay) {
+                if (shouldUseOverlayFallback(canOverlay, km.isKeyguardLocked)) {
                     SunlightOverlayManager.show(
                         context = appContext,
                         alertId = session.alertId,
@@ -515,6 +517,9 @@ object SunlightAlarmDispatcher {
         }
         mainHandler.postDelayed(fallbackRunnable, FSI_FALLBACK_DELAY_MS)
     }
+
+    internal fun shouldUseOverlayFallback(canOverlay: Boolean, isKeyguardLocked: Boolean): Boolean =
+        canOverlay && !isKeyguardLocked
 
     fun cancelPendingFallback(alertId: Long) {
         val toRemove = synchronized(stateLock) {

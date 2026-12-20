@@ -790,4 +790,105 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(popupJs, /document\.activeElement !== els\.ntfyServer/);
     assert.match(popupJs, /if \(rewritten\)/);
   });
+
+  it("redacts secrets in errors (C3), fails whatsappBridge on HTTP 200 ok:false (C5), times out fetches, and handles null theatresMod", async () => {
+    const secretErr = "Failed https://api.telegram.org/bot999:SUPERSECRET/sendMessage?apikey=k1&token=t2&key=k3&secret=s4";
+    const redacted = multiNotifier.redactSecrets(secretErr);
+    assert.equal(redacted.includes("999:SUPERSECRET"), false);
+    assert.equal(redacted.includes("k1"), false);
+    assert.equal(redacted.includes("t2"), false);
+    assert.equal(redacted.includes("k3"), false);
+    assert.equal(redacted.includes("s4"), false);
+    assert.match(redacted, /\/bot<REDACTED>\/sendMessage\?apikey=<REDACTED>&token=<REDACTED>&key=<REDACTED>&secret=<REDACTED>/);
+
+    const dispatchRes = await multiNotifier.dispatchAlerts(
+      {
+        telegramEnabled: true,
+        telegramBotToken: "999:SUPERSECRET",
+        telegramChatId: "123",
+        whatsappBridgeEnabled: true,
+        whatsappBridgeUrl: "http://127.0.0.1:8787/send",
+        whatsappBridgeToken: "tok",
+        whatsappBridgeRecipients: "+919876543210"
+      },
+      { title: "T", body: "M" },
+      {
+        fetchFn: async (url, opts) => {
+          assert.ok(opts.signal, "Expected AbortController signal passed to fetchFn");
+          if (url.includes("api.telegram.org")) {
+            throw new Error(secretErr);
+          }
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({ ok: false, error: "Bridge offline https://127.0.0.1:8787/send?token=abc123" });
+            }
+          };
+        }
+      }
+    );
+    assert.equal(dispatchRes.results.telegram.ok, false);
+    assert.equal(dispatchRes.results.telegram.error.includes("SUPERSECRET"), false);
+    assert.equal(dispatchRes.results.whatsappBridge.ok, false);
+    assert.match(dispatchRes.results.whatsappBridge.error, /Bridge offline https:\/\/127\.0\.0\.1:8787\/send\?token=<REDACTED>/);
+
+    // AbortError translates cleanly to timeout message
+    const abortRes = await multiNotifier.dispatchAlerts(
+      {
+        pushoverEnabled: true,
+        pushoverAppToken: "app",
+        pushoverUserKey: "usr"
+      },
+      { title: "T", body: "M" },
+      {
+        fetchFn: async () => {
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          throw e;
+        }
+      }
+    );
+    assert.equal(abortRes.results.pushover.ok, false);
+    assert.match(abortRes.results.pushover.error, /timed out/i);
+
+    // Path backslash rejected (C6)
+    assert.equal(theatres.isStrictHttpsUrl("https://ntfy.sh/foo\\bar"), false);
+    assert.equal(multiNotifier.isHttpsUrl("https://ntfy.sh/foo\\bar"), false);
+
+    // Fallback URL validators work when theatresMod is null
+    const vm = require("node:vm");
+    const multiCode = fs.readFileSync(path.join(__dirname, "../lib/multi_notifier.js"), "utf8");
+    const cryptoCode = fs.readFileSync(path.join(__dirname, "../lib/crypto_auth.js"), "utf8");
+    const sandbox = {
+      URL,
+      URLSearchParams,
+      TextEncoder,
+      TextDecoder,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      crypto: globalThis.crypto,
+      btoa: globalThis.btoa,
+      atob: globalThis.atob,
+      console
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(multiCode, sandbox);
+    vm.runInNewContext(cryptoCode, sandbox);
+    assert.equal(sandbox.DistrictMultiNotifier.isHttpsUrl("https://ntfy.sh"), true);
+    assert.equal(sandbox.DistrictMultiNotifier.isHttpsUrl("http://ntfy.sh"), false);
+    assert.equal(sandbox.DistrictMultiNotifier.isHttpsUrl("https://ntfy.sh/a\\b"), false);
+    assert.equal(sandbox.DistrictMultiNotifier.isLoopbackBridgeUrl("http://127.0.0.1:8787/send"), true);
+    assert.equal(sandbox.DistrictMultiNotifier.isLoopbackBridgeUrl("http://192.168.1.5:8787/send"), false);
+    const parsed = sandbox.DistrictCryptoAuth.parsePairingPayload(
+      JSON.stringify({ v: 2, topic: "t", key: "dtk_" + "ab".repeat(32), server: "https://ntfy.sh" })
+    );
+    assert.equal(parsed.server, "https://ntfy.sh");
+    assert.throws(() => {
+      sandbox.DistrictCryptoAuth.parsePairingPayload(
+        JSON.stringify({ v: 2, topic: "t", key: "dtk_" + "ab".repeat(32), server: "http://ntfy.sh" })
+      );
+    }, /https:\/\//);
+  });
 });

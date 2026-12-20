@@ -19,6 +19,15 @@ function createMockEnvironment(initialStorage = {}) {
   const eventSources = [];
   const scheduledTimers = new Map();
   let nextTimerId = 1;
+  const tabUpdatedListeners = new Set();
+  const tabRemovedListeners = new Set();
+  let autoEmitTabEvents = true;
+
+  function emitTabUpdated(tabId, changeInfo, tabInfo) {
+    for (const fn of Array.from(tabUpdatedListeners)) {
+      fn(tabId, changeInfo, tabInfo);
+    }
+  }
 
   class FakeEventSource {
     constructor(url) {
@@ -103,7 +112,12 @@ function createMockEnvironment(initialStorage = {}) {
       },
       async update(id, patch) {
         tabUpdates.push({ id, patch });
-        return { id, url: patch.url || "https://www.district.in/movies/test", status: "complete" };
+        const nextUrl = patch.url || "https://www.district.in/movies/test";
+        if (autoEmitTabEvents && patch.url) {
+          emitTabUpdated(id, { status: "loading", url: nextUrl }, { id, url: nextUrl, status: "loading" });
+          emitTabUpdated(id, { status: "complete", url: nextUrl }, { id, url: nextUrl, status: "complete" });
+        }
+        return { id, url: nextUrl, status: "complete" };
       },
       async create(opts) {
         const tab = { id: 10 + createdTabs.length, url: opts.url, status: "complete" };
@@ -136,8 +150,22 @@ function createMockEnvironment(initialStorage = {}) {
           }
         };
       },
-      onUpdated: { addListener() {}, removeListener() {} },
-      onRemoved: { addListener() {}, removeListener() {} }
+      onUpdated: {
+        addListener(fn) {
+          tabUpdatedListeners.add(fn);
+        },
+        removeListener(fn) {
+          tabUpdatedListeners.delete(fn);
+        }
+      },
+      onRemoved: {
+        addListener(fn) {
+          tabRemovedListeners.add(fn);
+        },
+        removeListener(fn) {
+          tabRemovedListeners.delete(fn);
+        }
+      }
     }
   };
 
@@ -164,6 +192,12 @@ function createMockEnvironment(initialStorage = {}) {
     eventSources,
     scheduledTimers,
     notifications,
+    tabUpdatedListeners,
+    tabRemovedListeners,
+    emitTabUpdated,
+    setAutoEmitTabEvents(flag) {
+      autoEmitTabEvents = Boolean(flag);
+    },
     fakeBrowser,
     FakeEventSource,
     fakeFetch,
@@ -207,7 +241,7 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
 
     await controller.init();
     assert.equal(env.eventSources.length, 1);
-    assert.equal(env.eventSources[0].url, "https://ntfy.sh/my-dune-topic-cmd/sse");
+    assert.equal(env.eventSources[0].url, "https://ntfy.sh/my-dune-topic-cmd/sse?since=30s");
 
     env.eventSources[0].emitOpen();
     assert.equal(env.storageData.remoteState.status, "LISTENING");
@@ -828,6 +862,221 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     );
     assert.equal(startBlocked.ok, false);
     assert.match(startBlocked.error, /district\.in/i);
+
+    controller.shutdown();
+  });
+
+  it("attaches tabs.onUpdated before tabs.update and ignores stale complete events until loading or target URL match", async () => {
+    const cfg = {
+      ntfyTopic: "race-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    env.setAutoEmitTabEvents(false);
+
+    let listenerCountDuringUpdate = 0;
+    const origUpdate = env.fakeBrowser.tabs.update;
+    env.fakeBrowser.tabs.update = async (id, patch) => {
+      listenerCountDuringUpdate = env.tabUpdatedListeners.size;
+      return origUpdate(id, patch);
+    };
+
+    let pollResolved = false;
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    await controller.init();
+    const navPromise = controller.handleContentResult(
+      { status: "NAVIGATE", url: "https://www.district.in/movies/dune-MV207332?fromdate=2026-12-27" },
+      cfg,
+      7,
+      0,
+      "chennai",
+      0
+    ).then((r) => {
+      pollResolved = true;
+      return r;
+    });
+
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+    assert.equal(listenerCountDuringUpdate, 1);
+    assert.equal(pollResolved, false);
+
+    // Stale "complete" from prior page (no loading, wrong URL) must NOT resolve
+    env.emitTabUpdated(7, { status: "complete" }, { id: 7, url: "https://www.district.in/movies/other-MV1" });
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+    assert.equal(pollResolved, false);
+
+    // Real transition: loading -> complete resolves cleanly
+    env.emitTabUpdated(7, { status: "loading" }, { id: 7 });
+    env.emitTabUpdated(7, { status: "complete" }, { id: 7 });
+    await navPromise;
+    assert.equal(pollResolved, true);
+    assert.equal(env.tabUpdatedListeners.size, 0);
+
+    controller.shutdown();
+  });
+
+  it("serializes es.onmessage via FIFO remoteCmdQueue, tracks ?since=lastRemoteEventId, and guards SSE reconnect backoff", async () => {
+    const fixedNow = 1797300000000;
+    const cfg = {
+      ntfyTopic: "fifo-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: true,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
+    });
+
+    await controller.init();
+    const es = env.eventSources[0];
+    assert.equal(es.url, "https://ntfy.sh/fifo-topic-cmd/sse?since=30s");
+    es.emitOpen();
+    controller.runtimeState.status = "WATCHING";
+
+    const pauseCmd = await cryptoAuth.signEnvelope(
+      { cmd: "PAUSE", source: "android" },
+      TEST_MASTER_KEY,
+      { nowMs: fixedNow, topic: "fifo-topic-cmd", channel: "remote-cmd" }
+    );
+    const resumeCmd = await cryptoAuth.signEnvelope(
+      { cmd: "RESUME", source: "android" },
+      TEST_MASTER_KEY,
+      { nowMs: fixedNow, topic: "fifo-topic-cmd", channel: "remote-cmd" }
+    );
+
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      es.emitMessage("not-json");
+      es.emitMessage(JSON.stringify({ id: "evt-1", event: "message", message: pauseCmd }));
+      es.emitMessage(JSON.stringify({ id: "evt-2", event: "message", message: resumeCmd }));
+      await controller.flushPendingAlerts();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    assert.equal(unhandled.length, 0);
+    assert.equal(controller.remoteState.lastCommand, "RESUME");
+
+    // Reconnect after error preserves lastRemoteEventId in ?since=
+    es.emitError();
+    assert.equal(env.storageData.remoteState.status, "RECONNECTING");
+    const timerBefore = Array.from(env.scheduledTimers.entries())[0];
+    assert.equal(timerBefore[1].delayMs, 2000);
+
+    // Unrelated CONFIG_UPDATED while reconnect timer is pending must NOT reset backoff or open a new EventSource
+    await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: Object.assign({}, cfg, { movieNames: "Updated Title" })
+    });
+    assert.equal(env.eventSources.length, 1);
+    assert.equal(env.scheduledTimers.has(timerBefore[0]), true);
+
+    timerBefore[1].fn();
+    assert.equal(env.eventSources.length, 2);
+    assert.equal(env.eventSources[1].url, "https://ntfy.sh/fifo-topic-cmd/sse?since=evt-2");
+
+    // storage.onChanged debounces rapid topic edits
+    await env.fakeBrowser.storage.local.set({
+      watcherConfig: Object.assign({}, cfg, { ntfyTopic: "debounce-1" })
+    });
+    await env.fakeBrowser.storage.local.set({
+      watcherConfig: Object.assign({}, cfg, { ntfyTopic: "debounce-2" })
+    });
+    assert.equal(env.eventSources.length, 2);
+    const debounceTimers = Array.from(env.scheduledTimers.values()).filter((t) => t.delayMs === 300);
+    assert.equal(debounceTimers.length, 1);
+    debounceTimers[0].fn();
+    assert.equal(env.eventSources.length, 3);
+    assert.equal(env.eventSources[2].url, "https://ntfy.sh/debounce-2-cmd/sse?since=30s");
+
+    // Verify popup.js debounces input events by 300ms
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const popupJs = fs.readFileSync(path.join(__dirname, "../popup.js"), "utf8");
+    assert.match(popupJs, /scheduleDebouncedPersist/);
+    assert.match(popupJs, /300/);
+
+    controller.shutdown();
+  });
+
+  it("caches watcherLogs in memory (cap 80), avoids storage.local.get per log, syncs clears, and redacts secrets", async () => {
+    const seededLogs = Array.from({ length: 79 }, (_, i) => ({
+      time: "00:00:00",
+      level: "info",
+      message: `seed-${i}`
+    }));
+    const env = createMockEnvironment({
+      watcherConfig: {
+        ntfyTopic: "log-topic",
+        ntfyServer: "https://ntfy.sh",
+        remoteControlEnabled: false,
+        authKey: TEST_MASTER_KEY
+      },
+      watcherLogs: seededLogs
+    });
+    let getCountAfterInit = 0;
+    let tracking = false;
+    const origGet = env.fakeBrowser.storage.local.get;
+    env.fakeBrowser.storage.local.get = async (keys) => {
+      if (tracking && (keys === "watcherLogs" || (Array.isArray(keys) && keys.includes("watcherLogs")))) {
+        getCountAfterInit += 1;
+      }
+      return origGet(keys);
+    };
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: async () => {
+        throw new Error("https://api.telegram.org/bot12345:SECRET/sendMessage?apikey=xyz&token=abc");
+      },
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    await controller.init();
+    tracking = true;
+
+    const testRes = await controller.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: env.storageData.watcherConfig
+    });
+    assert.equal(testRes.ok, false);
+    assert.equal(testRes.error.includes("12345:SECRET"), false);
+    assert.match(testRes.error, /\/bot<REDACTED>\//);
+    assert.match(testRes.error, /apikey=<REDACTED>/);
+    assert.match(testRes.error, /token=<REDACTED>/);
+
+    await controller.stopWatcher("Stopped", "log-after-1");
+    await controller.stopWatcher("Stopped", "log-after-2");
+    await controller.flushPendingAlerts();
+
+    assert.equal(getCountAfterInit, 0);
+    assert.equal(env.storageData.watcherLogs.length, 80);
+    assert.equal(env.storageData.watcherLogs[env.storageData.watcherLogs.length - 1].message, "log-after-2");
+
+    // External Clear Logs syncs in-memory buffer
+    await env.fakeBrowser.storage.local.set({ watcherLogs: [] });
+    await controller.stopWatcher("Stopped", "fresh-after-clear");
+    await controller.flushPendingAlerts();
+    assert.equal(env.storageData.watcherLogs.length, 1);
+    assert.equal(env.storageData.watcherLogs[0].message, "fresh-after-clear");
 
     controller.shutdown();
   });

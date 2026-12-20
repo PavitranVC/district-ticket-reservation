@@ -870,3 +870,166 @@ class TestPhoneTimelineRelayAndAtomicReport:
         assert args.relay_interval_seconds == RELAY_DEFAULT_INTERVAL_SECONDS
         with pytest.raises(ValueError):
             asyncio.run(track_pattern._async_main(parser.parse_args(["--track-seats", "--relay-interval-seconds", "0"])))
+
+    def test_relay_prime_reopens_sold_out_cadence_budget_button_warn_and_perf(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from src import crypto_auth, seat_timeline
+
+        db = tmp_path / "perf.db"
+        master_key = generate_auth_key()
+        ncfg = NotificationConfig(ntfy_topic="palazzo-relay-topic", auth_key=master_key, remote_pin=master_key)
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+
+        def make_frame(open_ids: set[str]) -> list[dict]:
+            ids = [("A", 1), ("A", 2), ("A", 3), ("H", 10), ("H", 11), ("F", 5)]
+            return [_make_seat(f"{r}{c}", r, c, state=STATE_OPEN if f"{r}{c}" in open_ids else STATE_BOOKED) for r, c in ids]
+
+        with SeatTimelineStore(db) as store:
+            # Frame 0: all booked (SOLD_OUT in show_meta!)
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame(set()), captured_at_ms=t0,
+            )
+            assert store.get_show_meta(sk)["status"] == "SOLD_OUT"
+
+            # P1-7(a): filter reads show_meta SOLD_OUT status (60-120m cadence) and maps is_available=="0" -> SOLD_OUT
+            due_sold_out = filter_and_prioritize_palazzo_shows(
+                [{"show_key": sk, "theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "show_date": "2026-12-20", "show_time": "07:45 PM"}],
+                store,
+                now_ms=t0 + 1800_000,  # 30m < 60m sold-out cadence
+            )
+            assert due_sold_out == []
+            due_after_60m = filter_and_prioritize_palazzo_shows(
+                [{"show_key": sk, "theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "show_date": "2026-12-20", "show_time": "07:45 PM"}],
+                store,
+                now_ms=t0 + 3600_000,
+            )
+            assert len(due_after_60m) == 1
+
+            # P1-2(Py): 5-seat wave including H10, H11 populates prime_reopened_seats without BLOCK_OPENED masking
+            ing1 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"A1", "A2", "A3", "H10", "H11"}), captured_at_ms=t0 + 25 * 60_000,
+            )
+            summaries = store.get_recent_event_summaries(sk, limit=3)
+            assert summaries[0]["event_type"] == "BLOCK_OPENED"
+            assert summaries[0]["prime_reopened_seats"] == ["H10", "H11"]
+            assert summaries[0]["seat_ids"][:2] == ["H10", "H11"]
+
+            # P2-3(a): Incremental rollup matches full analytics
+            an = store.compute_show_analytics(sk)
+            ro = store.get_rollup(sk)
+            assert ro is not None
+            assert ro["t50_ms"] == an["t50_ms"]
+            assert ro["t90_ms"] == an["t90_ms"]
+            assert ro["h_survival_ms"] == an["row_survival_ms"]["H"]
+            assert ro["total_reopens"] == an["total_reopens"] == 5
+
+            # P1-7(b): count_recent_fetches = max(sweep_runs_sum, keyframes_count_1h)
+            assert store.count_recent_fetches(t0 + 30 * 60_000) == 2
+
+            # P2-3(b): Relay sizes deterministically and calls sign_envelope EXACTLY ONCE
+            sign_calls = {"n": 0}
+            orig_sign = crypto_auth.sign_envelope
+
+            def spy_sign(*args, **kwargs):
+                sign_calls["n"] += 1
+                return orig_sign(*args, **kwargs)
+
+            monkeypatch.setattr("src.notifier.sign_envelope", spy_sign)
+            sent = []
+
+            async def fake_send(p) -> bool:
+                sent.append(p)
+                return True
+
+            relay_dict = build_timeline_relay_payload(store, sk, keyframe_id=ing1.keyframe_id, auth_key=master_key, topic="palazzo-relay-topic")
+            assert relay_dict["prime_reopened_seats"] == ["H10", "H11"]
+            assert sign_calls["n"] == 0
+
+            est_bytes = seat_timeline._measure_relay_bytes(relay_dict, auth_key=master_key, topic="palazzo-relay-topic")
+            ok = asyncio.run(send_timeline_relay_if_eligible(store, ncfg, ing1, sender=fake_send))
+            assert ok is True
+            assert sign_calls["n"] == 1
+            actual_bytes = len(sent[0].body.encode("utf-8"))
+            assert abs(est_bytes - actual_bytes) <= 2
+
+            # P2-3(c): generate_timeline_html accepts store= and _HTML_TEMPLATE updates cursor in O(1)
+            report_path = tmp_path / "reuse.html"
+            generate_timeline_html(db, report_path, store=store)
+            html_text = report_path.read_text(encoding="utf-8")
+            assert "updateTimelineCursor" in html_text
+            assert "renderMarkers();" in html_text and "renderCurve();" in html_text
+
+            # is_available=="0" forces SOLD_OUT cadence even when DB status is OPEN
+            due_avail0 = filter_and_prioritize_palazzo_shows(
+                [{"show_key": sk, "theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "show_date": "2026-12-20", "show_time": "07:45 PM", "is_available": "0"}],
+                store,
+                now_ms=t0 + 40 * 60_000,
+            )
+            assert due_avail0 == []
+
+        # P2-3(c): run_palazzo_seat_sweep skips report regen when wake_scanned==0 and report file exists
+        regen_calls = {"n": 0}
+        monkeypatch.setattr(seat_timeline, "generate_timeline_html", lambda *a, **kw: regen_calls.__setitem__("n", regen_calls["n"] + 1))
+
+        class EmptySweepPage:
+            url = "https://www.district.in/movies/dune-MV1"
+            async def goto(self, url: str, **_kw):
+                self.url = url
+                return type("Resp", (), {"status": 200})()
+            async def wait_for_timeout(self, _ms: int) -> None:
+                pass
+            async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                pass
+            async def evaluate(self, script: str):
+                if "edgesuite" in script:
+                    return None
+                if "rate_limit" in script:
+                    return {"rate_limit": False, "empty_hydration": False}
+                if "document.querySelector('h1')" in script:
+                    return "Dune 3"
+                if "data-bot-date-idx" in script:
+                    return [{"text": "20 Sun", "href": "?fromdate=2026-12-20", "is_active": True, "dom_idx": 0}]
+                if "data-bot-show-idx" in script:
+                    return [{"theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "time_text": "07:45 PM", "format_text": "IMAX 2D", "href": ""}]
+                return []
+
+        # P1-7(c): warn on Palazzo button lacking href
+        cfg = load_config("config.prod.json", headless_override=True)
+        with caplog.at_level("WARNING", logger="ticket_bot.seat_timeline"):
+            _, links = asyncio.run(seat_timeline._collect_palazzo_show_links(EmptySweepPage(), cfg, "https://www.district.in/movies/dune-MV1"))
+        assert links == []
+        assert "lacking href" in caplog.text
+
+        # Skip regen on wake_scanned==0 when file already exists
+        class FakeCtx:
+            pages = [EmptySweepPage()]
+            async def close(self) -> None:
+                pass
+        class FakePW:
+            async def __aenter__(self):
+                return object()
+            async def __aexit__(self, *_a):
+                pass
+        async def fake_launch(*_a, **_kw):
+            return FakeCtx()
+        async def fake_primary(ctx, _cfg):
+            return ctx.pages[0]
+        async def fake_discover(*_a, **_kw):
+            return "https://www.district.in/movies/dune-MV1"
+
+        existing_report = tmp_path / "existing.html"
+        existing_report.write_text("<html></html>", encoding="utf-8")
+        monkeypatch.setattr("src.seat_timeline.async_playwright", lambda: FakePW())
+        monkeypatch.setattr("src.seat_timeline._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.seat_timeline._get_primary_page", fake_primary)
+        monkeypatch.setattr("src.seat_timeline._discover_movie_url", fake_discover)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+        asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, report_path=existing_report, once=True))
+        assert regen_calls["n"] == 0

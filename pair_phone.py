@@ -123,7 +123,9 @@ def merge_shared_prefs_xml(existing_xml: str | None, *, topic: str, auth_key: st
 
     set_string("ntfy_topic", topic)
     set_string("auth_key", auth_key)
-    set_string("remote_pin", auth_key)
+    for child in list(root.findall("string")):
+        if child.get("name") == "remote_pin":
+            root.remove(child)
     set_boolean("topic_locked", True)
     set_boolean("require_signed_alerts", True)
     set_boolean("strict_v2_only", True)
@@ -151,7 +153,17 @@ def update_config_files(
         notif["auth_key"] = auth_key
         notif["strict_v2_only"] = True
         notif.pop("remote_pin", None)
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        try:
+            tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_path, path)
+        except BaseException:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
         updated.append(path)
     return updated
 
@@ -346,7 +358,6 @@ def main(argv: list[str] | None = None) -> int:
     if updated_files:
         print("Configs:     " + ", ".join(str(p.name) for p in updated_files))
 
-    adb_ok = False
     if not args.no_adb:
         adb_path = find_adb_executable()
         if not adb_path:
@@ -366,10 +377,10 @@ def main(argv: list[str] | None = None) -> int:
                 if not matching:
                     print(f"ADB:         Device '{args.serial}' not ready (check USB debugging).")
                 else:
-                    adb_ok, msg = provision_android_via_adb(adb_path, args.serial, topic=topic, auth_key=auth_key)
+                    _adb_ok, msg = provision_android_via_adb(adb_path, args.serial, topic=topic, auth_key=auth_key)
                     print(f"ADB:         {msg}")
             elif len(ready_devices) == 1:
-                adb_ok, msg = provision_android_via_adb(
+                _adb_ok, msg = provision_android_via_adb(
                     adb_path, ready_devices[0].serial, topic=topic, auth_key=auth_key
                 )
                 print(f"ADB:         [{ready_devices[0].serial}] {msg}")
@@ -387,8 +398,6 @@ def main(argv: list[str] | None = None) -> int:
         print(pairing_json)
         print("---------------------------------------------------------------------------------------------------")
 
-    if not args.no_adb and not adb_ok:
-        return 0
     return 0
 
 

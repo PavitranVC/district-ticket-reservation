@@ -370,6 +370,27 @@
     };
   }
 
+  function isStrictHttpsUrlSafe(url) {
+    if (theatresMod && typeof theatresMod.isStrictHttpsUrl === "function") {
+      return theatresMod.isStrictHttpsUrl(url);
+    }
+    const clean = String(url ?? "").trim();
+    if (!clean || !/^https:\/\//i.test(clean) || /\s|\\/.test(clean)) return false;
+    const authMatch = clean.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/);
+    if (authMatch && authMatch[1].includes("@")) return false;
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "https:" || !parsed.hostname) return false;
+      if (parsed.port !== "") {
+        const portNum = Number(parsed.port);
+        if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false;
+      }
+      return !parsed.username && !parsed.password;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function parsePairingPayload(rawText) {
     const clean = String(rawText ?? "").trim();
     if (!clean) {
@@ -402,7 +423,7 @@
     const topic = typeof rawTopic === "string" && rawTopic.trim() ? rawTopic.trim() : null;
     const rawServer = obj.server || obj.ntfy_server || obj.ntfyServer;
     const server = typeof rawServer === "string" && rawServer.trim() ? rawServer.trim().replace(/\/+$/, "") : null;
-    if (server !== null && !theatresMod.isStrictHttpsUrl(server)) {
+    if (server !== null && !isStrictHttpsUrlSafe(server)) {
       throw new Error("Pairing JSON 'server' must use https://.");
     }
     const rawV = obj.v !== undefined ? obj.v : ENVELOPE_VERSION_V2;

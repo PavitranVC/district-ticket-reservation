@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Process
 
 /**
  * Debug-only ADB pairing receiver so `pair_phone.py` can provision a 256-bit
@@ -12,10 +14,23 @@ import android.content.Intent
 class AdbPairingReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_ADB_PAIR = "com.ticketreservation.sunlightalarm.ACTION_ADB_PAIR"
+
+        internal fun isAuthorizedSenderUid(sdkInt: Int, senderUid: Int): Boolean =
+            sdkInt < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                senderUid == Process.SHELL_UID ||
+                senderUid == Process.ROOT_UID
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_ADB_PAIR) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val senderUid = sentFromUid
+            if (!isAuthorizedSenderUid(Build.VERSION.SDK_INT, senderUid)) {
+                resultCode = Activity.RESULT_CANCELED
+                resultData = "ERROR:Unauthorized sender UID ($senderUid)"
+                return
+            }
+        }
 
         val rawPayload = intent.getStringExtra("payload")?.trim().orEmpty()
         val rawKey = intent.getStringExtra("key")?.trim().orEmpty()
@@ -37,6 +52,7 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 resolvedKey = normalized
                 resolvedTopic = rawTopic.takeIf { it.isNotEmpty() }
             }
+            AlarmPreferences.setAuthKey(context, resolvedKey)
         } catch (e: Exception) {
             resultCode = Activity.RESULT_CANCELED
             resultData = "ERROR:${e.message ?: "Invalid pairing input"}"
@@ -46,7 +62,6 @@ class AdbPairingReceiver : BroadcastReceiver() {
         if (!resolvedTopic.isNullOrEmpty()) {
             AlarmPreferences.setTopic(context, resolvedTopic)
         }
-        AlarmPreferences.setAuthKey(context, resolvedKey)
         AlarmPreferences.setRequireSignedAlerts(context, intent.getBooleanExtra("require_signed", true))
         AlarmPreferences.setStrictV2Only(
             context,

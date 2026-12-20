@@ -1,10 +1,10 @@
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory(require("./theatres.js"));
+    module.exports = factory(require("./theatres.js"), require("./hold_hygiene.js"));
   } else {
-    root.DistrictMultiNotifier = factory(root.DistrictTheatres || null);
+    root.DistrictMultiNotifier = factory(root.DistrictTheatres || null, root.DistrictHoldHygiene || null);
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod) {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod, holdHygieneMod) {
   "use strict";
 
   const CHANNEL_SPECS = [
@@ -19,14 +19,47 @@
   ];
 
   const DISCORD_WEBHOOK_HOSTS = new Set(["discord.com", "discordapp.com"]);
-  const CHIME_FREQUENCIES_HZ = [523.25, 659.25, 783.99, 1046.5];
+  const CHIME_FREQUENCIES_HZ = (holdHygieneMod && holdHygieneMod.CHIME_FREQUENCIES_HZ) || [523.25, 659.25, 783.99, 1046.5];
+  const FALLBACK_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+  const FETCH_TIMEOUT_MS = 10000;
 
   function cleanStr(value) {
     return String(value ?? "").trim();
   }
 
+  function redactSecrets(value) {
+    return String(value ?? "")
+      .replace(/\/bot[^/\s?#]+/gi, "/bot<REDACTED>")
+      .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>");
+  }
+
+  function fallbackHasAuthorityUserinfoOrBackslash(clean) {
+    const match = clean.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/);
+    return Boolean(match && (match[1].includes("@") || match[1].includes("\\")));
+  }
+
+  function fallbackIsValidPort(parsed) {
+    if (!parsed || parsed.port === "") return true;
+    const portNum = Number(parsed.port);
+    return Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+  }
+
   function isHttpsUrl(url) {
-    return theatresMod.isStrictHttpsUrl(url);
+    if (theatresMod && typeof theatresMod.isStrictHttpsUrl === "function") {
+      return theatresMod.isStrictHttpsUrl(url);
+    }
+    const clean = cleanStr(url);
+    if (!clean || !/^https:\/\//i.test(clean) || /\s|\\/.test(clean) || fallbackHasAuthorityUserinfoOrBackslash(clean)) {
+      return false;
+    }
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "https:" || !parsed.hostname) return false;
+      if (!fallbackIsValidPort(parsed)) return false;
+      return !parsed.username && !parsed.password;
+    } catch (_) {
+      return false;
+    }
   }
 
   function isDiscordWebhookUrl(url) {
@@ -61,7 +94,22 @@
   }
 
   function isLoopbackBridgeUrl(url) {
-    return theatresMod.isLoopbackBridgeUrl(url);
+    if (theatresMod && typeof theatresMod.isLoopbackBridgeUrl === "function") {
+      return theatresMod.isLoopbackBridgeUrl(url);
+    }
+    const clean = cleanStr(url);
+    if (!clean || !/^https?:\/\//i.test(clean) || /\s|\\/.test(clean) || fallbackHasAuthorityUserinfoOrBackslash(clean)) {
+      return false;
+    }
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (!fallbackIsValidPort(parsed)) return false;
+      if (parsed.username || parsed.password) return false;
+      return FALLBACK_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+    } catch (_) {
+      return false;
+    }
   }
 
   function isAllowedChannelUrl(channel, url) {
@@ -762,24 +810,60 @@
       fetchOpts.body = spec.body;
     }
 
-    const resp = await fetchFn(spec.url, fetchOpts);
-    if (!resp || !resp.ok) {
-      const code = resp && resp.status !== undefined ? resp.status : "unknown";
-      throw new Error(`HTTP ${code}`);
+    let controller = null;
+    let timeoutId = null;
+    if (typeof AbortController === "function") {
+      controller = new AbortController();
+      timeoutId = setTimeout(() => {
+        try { controller.abort(); } catch (_) {}
+      }, FETCH_TIMEOUT_MS);
+      if (timeoutId && typeof timeoutId.unref === "function") {
+        timeoutId.unref();
+      }
+      fetchOpts.signal = controller.signal;
     }
 
-    if (channel === "gmailWebhook" && typeof resp.text === "function") {
-      const rawText = await resp.text();
-      if (rawText) {
+    let resp;
+    try {
+      resp = await fetchFn(spec.url, fetchOpts);
+      if (!resp || !resp.ok) {
+        const code = resp && resp.status !== undefined ? resp.status : "unknown";
+        throw new Error(`HTTP ${code}`);
+      }
+
+      if (channel === "gmailWebhook" || channel === "whatsappBridge") {
         let parsed = null;
-        try {
-          parsed = JSON.parse(rawText);
-        } catch (_) {
-          parsed = null;
+        if (typeof resp.text === "function") {
+          const rawText = await resp.text();
+          if (rawText) {
+            try {
+              parsed = JSON.parse(rawText);
+            } catch (_) {
+              parsed = null;
+            }
+          }
+        } else if (typeof resp.json === "function") {
+          try {
+            parsed = await resp.json();
+          } catch (_) {
+            parsed = null;
+          }
         }
         if (parsed && parsed.ok === false) {
-          throw new Error(parsed.error || "Gmail Webhook returned ok=false");
+          const fallbackMsg = channel === "whatsappBridge"
+            ? "WhatsApp Bridge returned ok=false"
+            : "Gmail Webhook returned ok=false";
+          throw new Error(redactSecrets(parsed.error || fallbackMsg));
         }
+      }
+    } catch (err) {
+      const msg = err && err.name === "AbortError"
+        ? `Request timed out after ${FETCH_TIMEOUT_MS}ms`
+        : (err && err.message ? err.message : String(err || "Request failed"));
+      throw new Error(redactSecrets(msg));
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
       }
     }
 
@@ -860,9 +944,11 @@
         }
       } else {
         failedCount += 1;
-        const msg = outcome.reason && outcome.reason.message
-          ? outcome.reason.message
-          : String(outcome.reason || "Request failed");
+        const msg = redactSecrets(
+          outcome.reason && outcome.reason.message
+            ? outcome.reason.message
+            : String(outcome.reason || "Request failed")
+        );
         targetRes = {
           channel: key,
           label,
@@ -887,8 +973,8 @@
       const failedTargets = outcomes.filter((o) => !o.ok).length + invalidErrors.length;
       const targetCount = outcomes.length + invalidErrors.length;
       const allErrors = [
-        ...outcomes.filter((o) => !o.ok).map((o) => o.error || "Request failed"),
-        ...invalidErrors
+        ...outcomes.filter((o) => !o.ok).map((o) => redactSecrets(o.error || "Request failed")),
+        ...invalidErrors.map((e) => redactSecrets(e))
       ];
 
       let res;
@@ -932,91 +1018,17 @@
   }
 
   async function playChime(options = {}) {
-    const AudioContextCtor =
-      options.AudioContextCtor ||
-      (typeof globalThis !== "undefined" ? (globalThis.AudioContext || globalThis.webkitAudioContext) : null);
-
-    if (typeof AudioContextCtor !== "function") {
-      return { ok: false, played: false, reason: "AudioContext unavailable" };
+    if (holdHygieneMod && typeof holdHygieneMod.playChime === "function") {
+      return holdHygieneMod.playChime(options);
     }
-
-    let ctx = null;
-    try {
-      ctx = new AudioContextCtor();
-      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-        try {
-          await ctx.resume();
-        } catch (_) {
-          // Ignore resume rejection; check state below
-        }
-      }
-      if (ctx.state === "suspended") {
-        if (typeof ctx.close === "function") {
-          try {
-            await ctx.close();
-          } catch (_) {
-            // Ignore close errors
-          }
-        }
-        return { ok: false, played: false, reason: "AudioContext suspended" };
-      }
-
-      const baseTime = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
-      const stepSec = 0.11;
-      const noteDurSec = 0.34;
-
-      for (let i = 0; i < CHIME_FREQUENCIES_HZ.length; i++) {
-        const freq = CHIME_FREQUENCIES_HZ[i];
-        const startAt = baseTime + i * stepSec;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = i === CHIME_FREQUENCIES_HZ.length - 1 ? "sine" : "triangle";
-        osc.frequency.setValueAtTime(freq, startAt);
-
-        gain.gain.setValueAtTime(0.0001, startAt);
-        gain.gain.linearRampToValueAtTime(0.22, startAt + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + noteDurSec);
-
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(startAt);
-        osc.stop(startAt + noteDurSec + 0.02);
-      }
-
-      const closeDelayMs = Number.isFinite(options.closeDelayMs) ? options.closeDelayMs : 1200;
-      if (typeof ctx.close === "function" && closeDelayMs > 0) {
-        const closeTimer = setTimeout(() => {
-          try {
-            ctx.close();
-          } catch (_) {
-            // Ignore close errors
-          }
-        }, closeDelayMs);
-        if (closeTimer && typeof closeTimer.unref === "function") {
-          closeTimer.unref();
-        }
-      }
-
-      return { ok: true, played: true, notes: CHIME_FREQUENCIES_HZ.length };
-    } catch (err) {
-      if (ctx && typeof ctx.close === "function") {
-        try {
-          await ctx.close();
-        } catch (_) {
-          // Ignore close errors
-        }
-      }
-      return {
-        ok: false,
-        played: false,
-        reason: err && err.message ? err.message : String(err || "Audio playback failed")
-      };
-    }
+    return { ok: false, played: false, reason: "Audio chime helper unavailable" };
   }
 
   return {
     CHANNEL_SPECS,
     CHIME_FREQUENCIES_HZ,
+    FETCH_TIMEOUT_MS,
+    redactSecrets,
     isHttpsUrl,
     isLoopbackBridgeUrl,
     splitMultiValues,
