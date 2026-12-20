@@ -223,10 +223,10 @@ class SeatTimelineStoreTest {
                 chronoFile.delete()
             }
 
-            // Insert a stale show whose showDate is > 7 days before nowMs -> pruned on ingest.
+            // Insert a stale show whose showDate is > 14 days before nowMs -> pruned on ingest.
             SeatTimelineStore.ingestIntoFile(
                 tempFile,
-                makeTimelineJson(showKey = "stale-show", showDate = "2026-12-01", capturedAtMs = base + 50_000L),
+                makeTimelineJson(showKey = "stale-show", showDate = "2026-11-30", capturedAtMs = base + 50_000L),
                 nowMs = base + 50_000L
             )
             val showsAfterPrune = SeatTimelineStore.listShowsFromFile(tempFile)
@@ -476,5 +476,55 @@ class SeatTimelineStoreTest {
             tempFile.delete()
             SeatTimelineStore.clearCacheForTesting()
         }
+    }
+
+    @Test
+    fun isShowPastUsesIstGraceAndRetainsFourteenDaysAndHonorsExplicitEmptySuppression() {
+        val ist = java.time.ZoneId.of("Asia/Kolkata")
+        fun istMs(y: Int, mo: Int, d: Int, h: Int, mn: Int): Long =
+            java.time.ZonedDateTime.of(y, mo, d, h, mn, 0, 0, ist).toInstant().toEpochMilli()
+
+        val beforeStart = istMs(2026, 12, 20, 12, 50)
+        val withinGrace = istMs(2026, 12, 20, 13, 34)
+        val atGrace = istMs(2026, 12, 20, 13, 35)
+        val afterGrace = istMs(2026, 12, 20, 14, 0)
+
+        assertEquals(14L, SeatTimelineStore.SHOW_RETENTION_DAYS)
+        assertFalse(SeatTimelineStore.isShowPast("2026-12-20", "13:05", beforeStart))
+        assertFalse(SeatTimelineStore.isShowPast("2026-12-20", "1:05 PM", withinGrace))
+        assertTrue(SeatTimelineStore.isShowPast("2026-12-20", "13:05", atGrace))
+        assertTrue(SeatTimelineStore.isShowPast("2026-12-20", "01:05 PM", afterGrace))
+        assertFalse(SeatTimelineStore.isShowPast("bad-date", "13:05", afterGrace))
+        assertFalse(SeatTimelineStore.isShowPast("2026-12-20", "bad-time", afterGrace))
+
+        // 14-day retention keeps a 10-day-old show and prunes a 15-day-old show.
+        val tempFile = File.createTempFile("seat_timeline_ret14_", ".json")
+        tempFile.deleteOnExit()
+        try {
+            val nowMs = istMs(2026, 12, 20, 10, 0)
+            SeatTimelineStore.ingestIntoFile(
+                tempFile,
+                makeTimelineJson(showKey = "keep-10d", showDate = "2026-12-10", capturedAtMs = nowMs - 10_000L),
+                nowMs = nowMs
+            )
+            SeatTimelineStore.ingestIntoFile(
+                tempFile,
+                makeTimelineJson(showKey = "prune-15d", showDate = "2026-12-05", capturedAtMs = nowMs - 5_000L),
+                nowMs = nowMs
+            )
+            val keys = SeatTimelineStore.listShowsFromFile(tempFile).map { it.showKey }
+            assertTrue(keys.contains("keep-10d"))
+            assertFalse(keys.contains("prune-15d"))
+        } finally {
+            tempFile.delete()
+            SeatTimelineStore.clearCacheForTesting()
+        }
+
+        // Explicit empty prime_reopened_seats: [] suppresses phone alert derivation even on PRIME_ROW_OPENED event.
+        val suppressedObj = makeTimelineJson(capturedAtMs = beforeStart, includeGrid = false)
+            .put("prime_reopened_seats", JSONArray())
+        val parsedSuppressed = SeatTimelineStore.parseUpdate(suppressedObj)
+        assertNotNull(parsedSuppressed)
+        assertTrue(parsedSuppressed!!.primeReopenedSeats.isEmpty())
     }
 }

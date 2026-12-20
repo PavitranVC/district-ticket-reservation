@@ -128,6 +128,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt-in silent default-priority encrypted v2 ntfy alert when Palazzo rows H/F/I reopen (30m cooldown/show).",
     )
     parser.add_argument(
+        "--alert-date",
+        default=None,
+        help="Restrict seat/prime-reopen alerts strictly to this show date (YYYY-MM-DD).",
+    )
+    parser.add_argument(
+        "--alert-time",
+        default=None,
+        help="Restrict seat/prime-reopen alerts strictly to this show time (HH:MM or 12h AM/PM, e.g. 13:05).",
+    )
+    parser.add_argument(
         "--phone-relay",
         action="store_true",
         help="Relay compact E2E-encrypted v2 SEAT_TIMELINE_UPDATE payloads to the paired Android app.",
@@ -227,6 +237,8 @@ async def _async_main(args: argparse.Namespace) -> int:
             once=args.once,
             seat_alerts=args.seat_alerts,
             phone_relay=args.phone_relay,
+            alert_show_date=args.alert_date,
+            alert_show_time=args.alert_time,
             relay_interval_seconds=args.relay_interval_seconds,
             profile_dir_override=args.profile_dir,
         )

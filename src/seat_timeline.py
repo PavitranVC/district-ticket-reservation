@@ -92,6 +92,7 @@ HOLD_RELEASE_WINDOW_MS = 18 * 60 * 1000
 BLOCK_OPEN_THRESHOLD = 4
 HEAVY_BOOKING_THRESHOLD = 6
 PRIME_REOPEN_COOLDOWN_MS = 30 * 60 * 1000
+PAST_GRACE_MS = 30 * 60_000
 MAX_SEAT_FETCHES_PER_HOUR = 24
 UNCHANGED_HEARTBEAT_MS = 6 * 3600_000
 PAUSE_GAP_THRESHOLD_MS = 45 * 60_000
@@ -1647,6 +1648,28 @@ class SeatTimelineStore:
                 break
         return summaries
 
+    def mark_past_shows(self, now_ms: int | None = None) -> int:
+        """Flip status='PAST' for ended shows without deleting archived data."""
+        ref_ms = _now_ms() if now_ms is None else int(now_ms)
+        rows = self._conn.execute(
+            "SELECT show_key, show_date, show_time, status FROM show_meta"
+        ).fetchall()
+        to_mark: list[str] = []
+        for row in rows:
+            status = str(row["status"] or "").strip().upper()
+            if status in {"PAST", "EXPIRED"}:
+                continue
+            if is_show_past(str(row["show_date"] or ""), str(row["show_time"] or ""), ref_ms):
+                to_mark.append(str(row["show_key"]))
+        if not to_mark:
+            return 0
+        with self._conn:
+            self._conn.executemany(
+                "UPDATE show_meta SET status = 'PAST' WHERE show_key = ?",
+                [(sk,) for sk in to_mark],
+            )
+        return len(to_mark)
+
     def get_resume_state(self, now_ms: int | None = None) -> dict[str, int | None]:
         """Return DB resume metrics: show_count, last_activity_ms, paused_ms, next_due_in_ms."""
         ref_ms = _now_ms() if now_ms is None else int(now_ms)
@@ -1664,6 +1687,8 @@ class SeatTimelineStore:
         for show in shows:
             status = str(show.get("status") or "OPEN").strip().upper()
             if status in {"EXPIRED", "PAST"}:
+                continue
+            if is_show_past(str(show.get("show_date") or ""), str(show.get("show_time") or ""), ref_ms):
                 continue
             sk = show["show_key"]
             last_kf_ms = self.get_latest_keyframe_time(sk)
@@ -1686,11 +1711,18 @@ class SeatTimelineStore:
             "next_due_in_ms": next_due_in_ms,
         }
 
-    def export_report_payload(self, selected_show_key: str | None = None) -> dict[str, Any]:
+    def export_report_payload(
+        self,
+        selected_show_key: str | None = None,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
         """Build the self-contained JSON payload consumed by the offline HTML visualizer."""
+        ref_ms = _now_ms() if now_ms is None else int(now_ms)
         shows = self.list_shows()
         layouts_out: dict[str, dict[str, Any]] = {}
-        shows_out: list[dict[str, Any]] = []
+        live_out: list[dict[str, Any]] = []
+        past_out: list[dict[str, Any]] = []
         layout_cache: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
 
         for show in shows:
@@ -1701,27 +1733,48 @@ class SeatTimelineStore:
                 layouts_out=layouts_out,
                 layout_cache=layout_cache,
             )
+            status_upper = str(show["status"] or "").strip().upper()
+            past_flag = status_upper in {"PAST", "EXPIRED"} or is_show_past(
+                str(show["show_date"] or ""),
+                str(show["show_time"] or ""),
+                ref_ms,
+            )
+            item = {
+                "show_key": sk,
+                "theatre_name": show["theatre_name"],
+                "movie_name": show["movie_name"],
+                "format_label": show["format_label"],
+                "show_date": show["show_date"],
+                "show_time": show["show_time"],
+                "status": show["status"],
+                "is_past": past_flag,
+                "analytics": analytics,
+                "frames": frames,
+            }
+            if past_flag:
+                past_out.append(item)
+            else:
+                live_out.append(item)
 
-            shows_out.append(
-                {
-                    "show_key": sk,
-                    "theatre_name": show["theatre_name"],
-                    "movie_name": show["movie_name"],
-                    "format_label": show["format_label"],
-                    "show_date": show["show_date"],
-                    "show_time": show["show_time"],
-                    "status": show["status"],
-                    "analytics": analytics,
-                    "frames": frames,
-                }
+        def _sort_key(s: Mapping[str, Any]) -> tuple[str, int, str]:
+            mins = parse_time_to_minutes(str(s.get("show_time") or ""))
+            return (
+                str(s.get("show_date") or "9999-99-99"),
+                mins if mins is not None else 10**6,
+                str(s.get("show_key") or ""),
             )
 
+        live_out.sort(key=_sort_key)
+        past_out.sort(key=_sort_key)
+        shows_out = live_out + past_out
+
+        default_selected = live_out[0]["show_key"] if live_out else (past_out[0]["show_key"] if past_out else "")
         selected = selected_show_key if (
             selected_show_key and any(s["show_key"] == selected_show_key for s in shows_out)
-        ) else (shows_out[0]["show_key"] if shows_out else "")
+        ) else default_selected
 
         return {
-            "generated_at_ist": format_ist_ms(_now_ms()),
+            "generated_at_ist": format_ist_ms(ref_ms),
             "selected_show_key": selected,
             "prime_rows": list(PRIME_ROWS),
             "layouts": layouts_out,
@@ -1817,6 +1870,8 @@ def build_timeline_relay_payload(
     topic: str | None = None,
     max_bytes: int = MAX_RELAY_PAYLOAD_BYTES,
     max_events: int = 6,
+    alert_show_date: str | None = None,
+    alert_show_time: str | None = None,
 ) -> dict[str, Any]:
     """Build a bounded-size ``SEAT_TIMELINE_UPDATE`` JSON payload guaranteed under ``max_bytes`` when encrypted."""
     show = store.get_show_meta(show_key)
@@ -1834,29 +1889,38 @@ def build_timeline_relay_payload(
     captured_at_ms = int(kf["captured_at_ms"])
     occ_b64, layout_rows, row_counts, prime_rows = _pack_row_major_summary(layout_seats, rows_order, states)
     recent_events = store.get_recent_event_summaries(show_key, limit=max(1, max_events), max_seats_per_event=10)
-    prime_rows_placeholders = ",".join("?" for _ in ALERT_PRIME_ROWS)
-    prime_reopen_rows = store._conn.execute(
-        f"""
-        SELECT seat_id
-        FROM seat_transitions
-        WHERE show_key = ?
-          AND captured_at_ms = ?
-          AND to_state = ?
-          AND from_state IN (?, ?)
-          AND UPPER(row_label) IN ({prime_rows_placeholders})
-        ORDER BY id ASC
-        """,
-        [show_key, captured_at_ms, STATE_OPEN, STATE_BOOKED, STATE_BLOCKED, *ALERT_PRIME_ROWS],
-    ).fetchall()
-    current_prime_reopened = list(
-        dict.fromkeys(
-            s[:12]
-            for s in sorted(
-                {str(r["seat_id"]) for r in prime_reopen_rows},
-                key=_seat_natural_sort_key,
+    allow_prime_alerts = matches_alert_target(
+        str(show["show_date"] or ""),
+        str(show["show_time"] or ""),
+        alert_show_date=alert_show_date,
+        alert_show_time=alert_show_time,
+    )
+    if allow_prime_alerts:
+        prime_rows_placeholders = ",".join("?" for _ in ALERT_PRIME_ROWS)
+        prime_reopen_rows = store._conn.execute(
+            f"""
+            SELECT seat_id
+            FROM seat_transitions
+            WHERE show_key = ?
+              AND captured_at_ms = ?
+              AND to_state = ?
+              AND from_state IN (?, ?)
+              AND UPPER(row_label) IN ({prime_rows_placeholders})
+            ORDER BY id ASC
+            """,
+            [show_key, captured_at_ms, STATE_OPEN, STATE_BOOKED, STATE_BLOCKED, *ALERT_PRIME_ROWS],
+        ).fetchall()
+        current_prime_reopened = list(
+            dict.fromkeys(
+                s[:12]
+                for s in sorted(
+                    {str(r["seat_id"]) for r in prime_reopen_rows},
+                    key=_seat_natural_sort_key,
+                )
             )
         )
-    )
+    else:
+        current_prime_reopened = []
 
     def _trim_events(evs: Sequence[Mapping[str, Any]], cap: int, seat_cap: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1868,9 +1932,10 @@ def build_timeline_relay_payload(
                 "delta_booked": int(ev.get("delta_booked") or 0),
                 "ts": int(ev.get("ts") or 0),
             }
-            ev_prime = [str(s)[:12] for s in list(ev.get("prime_reopened_seats") or [])[:seat_cap]]
-            if ev_prime:
-                item["prime_reopened_seats"] = ev_prime
+            if allow_prime_alerts:
+                ev_prime = [str(s)[:12] for s in list(ev.get("prime_reopened_seats") or [])[:seat_cap]]
+                if ev_prime:
+                    item["prime_reopened_seats"] = ev_prime
             out.append(item)
         return out
 
@@ -1978,6 +2043,8 @@ async def send_timeline_relay_if_eligible(
     interval_seconds: float = RELAY_DEFAULT_INTERVAL_SECONDS,
     min_gap_seconds: float = RELAY_MIN_GAP_SECONDS,
     sender: Any = None,
+    alert_show_date: str | None = None,
+    alert_show_time: str | None = None,
 ) -> bool:
     """Send a silent E2E-encrypted v2 ``SEAT_TIMELINE_UPDATE`` relay when eligible."""
     auth_key = (cfg.effective_auth_key or "").strip()
@@ -2007,6 +2074,8 @@ async def send_timeline_relay_if_eligible(
         auth_key=auth_key,
         topic=topic,
         max_bytes=MAX_RELAY_PAYLOAD_BYTES,
+        alert_show_date=alert_show_date,
+        alert_show_time=alert_show_time,
     )
     ntfy_payload = build_encrypted_data_payload(
         cfg,
@@ -2168,6 +2237,37 @@ def _parse_show_start_ms(show_date: str, show_time: str) -> int | None:
     return int(dt.timestamp() * 1000)
 
 
+def is_show_past(show_date: str, show_time: str, now_ms: int | None = None) -> bool:
+    """Return True when parsed IST show start time + ``PAST_GRACE_MS`` <= ``now_ms``."""
+    start_ms = _parse_show_start_ms(show_date, show_time)
+    if start_ms is None:
+        return False
+    ref_ms = _now_ms() if now_ms is None else int(now_ms)
+    return (start_ms + PAST_GRACE_MS) <= ref_ms
+
+
+def matches_alert_target(
+    show_date: str,
+    show_time: str,
+    *,
+    alert_show_date: str | None = None,
+    alert_show_time: str | None = None,
+) -> bool:
+    """Return True iff show matches configured target alert date/time (if specified)."""
+    target_date = _clean_space(alert_show_date)
+    target_time = _clean_space(alert_show_time)
+    if not target_date and not target_time:
+        return True
+    if target_date and _clean_space(show_date) != target_date:
+        return False
+    if target_time:
+        target_mins = parse_time_to_minutes(target_time)
+        show_mins = parse_time_to_minutes(show_time)
+        if target_mins is None or show_mins is None or target_mins != show_mins:
+            return False
+    return True
+
+
 def _safe_json_for_script(data: Any) -> str:
     """Serialize JSON safely for inline ``<script type="application/json">`` with zero breakout risk."""
     raw = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
@@ -2232,6 +2332,10 @@ body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-a
 .brand h1{margin:0;font-size:18px;letter-spacing:.2px}
 .brand p{margin:2px 0 0;color:var(--muted);font-size:12px}
 .select-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tab-group{display:inline-flex;gap:4px;background:var(--panel2);border:1px solid #334155;border-radius:8px;padding:2px}
+.tab-btn{background:transparent;border:none;color:var(--muted);padding:5px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer}
+.tab-btn:hover{color:var(--text)}
+.tab-btn.active{background:#0284c7;color:#fff}
 select,button{background:var(--panel2);color:var(--text);border:1px solid #334155;border-radius:8px;padding:7px 11px;font-size:13px;cursor:pointer}
 button:hover,select:hover{border-color:#64748b}
 button.primary{background:#0284c7;border-color:#0284c7;color:#fff;font-weight:600}
@@ -2301,6 +2405,10 @@ tr.show-row.selected{background:#0c2d48}
       <p id="subtitle">Offline read-only replay &amp; weekly booking trends</p>
     </div>
     <div class="select-row">
+      <div class="tab-group" role="tablist" aria-label="Show archive filter">
+        <button id="tab-live" type="button" class="tab-btn active" role="tab" aria-selected="true">Live (0)</button>
+        <button id="tab-past" type="button" class="tab-btn" role="tab" aria-selected="false">Past Archive (0)</button>
+      </div>
       <label for="show-select" style="color:var(--muted);font-size:12px">Showtime:</label>
       <select id="show-select" aria-label="Select Palazzo showtime"></select>
     </div>
@@ -2408,6 +2516,8 @@ tr.show-row.selected{background:#0c2d48}
 
   const els = {
     subtitle: document.getElementById("subtitle"),
+    tabLive: document.getElementById("tab-live"),
+    tabPast: document.getElementById("tab-past"),
     showSelect: document.getElementById("show-select"),
     empty: document.getElementById("empty-state"),
     body: document.getElementById("app-body"),
@@ -2671,6 +2781,78 @@ tr.show-row.selected{background:#0c2d48}
     }
   }
 
+  const LIVE_SHOWS = SHOWS.filter(s => !s.is_past);
+  const PAST_SHOWS = SHOWS.filter(s => !!s.is_past);
+  let activeTab = "live";
+  function currentShows(){ return activeTab === "past" ? PAST_SHOWS : LIVE_SHOWS; }
+
+  function renderShowListControls(){
+    els.tabLive.textContent = "Live (" + LIVE_SHOWS.length + ")";
+    els.tabPast.textContent = "Past Archive (" + PAST_SHOWS.length + ")";
+    const isPast = activeTab === "past";
+    els.tabLive.classList.toggle("active", !isPast);
+    els.tabLive.setAttribute("aria-selected", String(!isPast));
+    els.tabPast.classList.toggle("active", isPast);
+    els.tabPast.setAttribute("aria-selected", String(isPast));
+    const list = currentShows();
+    clearEl(els.showSelect);
+    if(list.length === 0){
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.disabled = true;
+      opt.textContent = isPast ? "No archived shows yet" : "No live shows";
+      els.showSelect.appendChild(opt);
+      els.showSelect.disabled = true;
+    } else {
+      els.showSelect.disabled = false;
+      for(const s of list){
+        const opt = document.createElement("option");
+        opt.value = s.show_key;
+        const sa = s.analytics || {};
+        const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
+        opt.textContent = fmtShortDate(s.show_date) + " • " + fmtShortTime(s.show_time) + " · " + s.format_label + " · Open " + (sa.latest_open_count||0) + "/" + tot;
+        els.showSelect.appendChild(opt);
+      }
+    }
+  }
+
+  function switchTab(tab){
+    stopPlay();
+    activeTab = tab === "past" ? "past" : "live";
+    renderShowListControls();
+    const list = currentShows();
+    if(list.length > 0){
+      selectShow(list[0].show_key);
+    } else {
+      renderShowsTable();
+    }
+  }
+
+  function renderShowsTable(){
+    clearEl(els.showsTbody);
+    const list = currentShows();
+    for(const s of list){
+      const sa = s.analytics || {};
+      const rs = sa.row_survival_ms || {};
+      const tr = document.createElement("tr");
+      tr.className = "show-row" + (curShow && s.show_key === curShow.show_key ? " selected" : "");
+      const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
+      const cols = [
+        fmtShortDate(s.show_date), fmtShortTime(s.show_time), s.format_label,
+        (sa.latest_open_count||0) + "/" + tot,
+        fmtDur(sa.t50_ms), fmtDur(sa.t90_ms),
+        fmtDur(rs.H) + " / " + fmtDur(rs.F) + " / " + fmtDur(rs.I),
+        String(sa.total_reopens||0),
+        (sa.best_time_score ?? 0) + "/100"
+      ];
+      for(const val of cols){
+        const td = document.createElement("td"); td.textContent = val; tr.appendChild(td);
+      }
+      tr.addEventListener("click", ()=>selectShow(s.show_key));
+      els.showsTbody.appendChild(tr);
+    }
+  }
+
   function renderAnalytics(){
     if(!curShow) return;
     const an = curShow.analytics || {};
@@ -2694,28 +2876,7 @@ tr.show-row.selected{background:#0c2d48}
       els.trendCards.appendChild(c);
     }
     els.recLine.textContent = "Verdict: " + (an.recommendation || "—");
-
-    clearEl(els.showsTbody);
-    for(const s of SHOWS){
-      const sa = s.analytics || {};
-      const rs = sa.row_survival_ms || {};
-      const tr = document.createElement("tr");
-      tr.className = "show-row" + (s.show_key === curShow.show_key ? " selected" : "");
-      const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
-      const cols = [
-        fmtShortDate(s.show_date), fmtShortTime(s.show_time), s.format_label,
-        (sa.latest_open_count||0) + "/" + tot,
-        fmtDur(sa.t50_ms), fmtDur(sa.t90_ms),
-        fmtDur(rs.H) + " / " + fmtDur(rs.F) + " / " + fmtDur(rs.I),
-        String(sa.total_reopens||0),
-        (sa.best_time_score ?? 0) + "/100"
-      ];
-      for(const val of cols){
-        const td = document.createElement("td"); td.textContent = val; tr.appendChild(td);
-      }
-      tr.addEventListener("click", ()=>selectShow(s.show_key));
-      els.showsTbody.appendChild(tr);
-    }
+    renderShowsTable();
   }
 
   function setFrame(idx){
@@ -2812,10 +2973,11 @@ tr.show-row.selected{background:#0c2d48}
 
   function selectShow(showKey){
     stopPlay();
-    const found = SHOWS.find(s => s.show_key === showKey) || SHOWS[0];
+    const list = currentShows();
+    const found = list.find(s => s.show_key === showKey) || SHOWS.find(s => s.show_key === showKey) || list[0] || SHOWS[0];
     if(!found) return;
     curShow = found;
-    els.showSelect.value = found.show_key;
+    if(els.showSelect.value !== found.show_key) els.showSelect.value = found.show_key;
     renderedLayoutHash = "";
     curIdx = Math.max(0, found.frames.length - 1);
     renderAnalytics();
@@ -2860,15 +3022,17 @@ tr.show-row.selected{background:#0c2d48}
     }
     els.empty.style.display = "none";
     els.body.style.display = "flex";
-    clearEl(els.showSelect);
-    for(const s of SHOWS){
-      const opt = document.createElement("option");
-      opt.value = s.show_key;
-      const sa = s.analytics || {};
-      const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
-      opt.textContent = fmtShortDate(s.show_date) + " • " + fmtShortTime(s.show_time) + " · " + s.format_label + " · Open " + (sa.latest_open_count||0) + "/" + tot;
-      els.showSelect.appendChild(opt);
+    const initialShow = SHOWS.find(s => s.show_key === DATA.selected_show_key);
+    if(LIVE_SHOWS.length === 0 && PAST_SHOWS.length > 0){
+      activeTab = "past";
+    } else if(initialShow && initialShow.is_past){
+      activeTab = "past";
+    } else {
+      activeTab = "live";
     }
+    renderShowListControls();
+    els.tabLive.addEventListener("click", ()=>switchTab("live"));
+    els.tabPast.addEventListener("click", ()=>switchTab("past"));
     els.showSelect.addEventListener("change", ()=>selectShow(els.showSelect.value));
     els.slider.addEventListener("input", ()=>{ stopPlay(); setFrame(parseInt(els.slider.value, 10) || 0); });
     els.btnPlay.addEventListener("click", ()=>{ if(playTimer !== null) stopPlay(); else startPlay(); });
@@ -2881,7 +3045,11 @@ tr.show-row.selected{background:#0c2d48}
       else if(ev.key === "ArrowLeft"){ stopPlay(); setFrame(curIdx - 1); }
       else if(ev.key === "ArrowRight"){ stopPlay(); setFrame(curIdx + 1); }
     });
-    selectShow(DATA.selected_show_key || SHOWS[0].show_key);
+    const activeList = currentShows();
+    const initialKey = (initialShow && ((activeTab === "past") === !!initialShow.is_past))
+      ? initialShow.show_key
+      : (activeList[0] ? activeList[0].show_key : SHOWS[0].show_key);
+    selectShow(initialKey);
   }
   init();
 })();
@@ -3214,27 +3382,34 @@ def filter_and_prioritize_palazzo_shows(
     now_ms: int,
     target: TargetConfig | None = None,
 ) -> list[dict[str, Any]]:
-    """Filter strictly to Palazzo shows and order due shows stalest-first."""
+    """Filter strictly to live Palazzo shows and order due shows stalest-first."""
     due: list[tuple[int, dict[str, Any]]] = []
     for show in shows:
         theatre_name = str(show.get("theatre_name") or "")
         if not is_palazzo_theatre(theatre_name, target):
             continue
         sk = str(show.get("show_key") or "")
+        show_date = str(show.get("show_date") or "")
+        show_time = str(show.get("show_time") or "")
+        meta = store.get_show_meta(sk)
+        raw_status = str(show.get("status") or "").strip().upper()
+        meta_status = str(meta["status"]).strip().upper() if (meta and meta.get("status")) else ""
+        if raw_status in {"PAST", "EXPIRED"} or meta_status in {"PAST", "EXPIRED"}:
+            continue
+        if is_show_past(show_date, show_time, now_ms):
+            continue
         last_kf_ms = store.get_latest_keyframe_time(sk)
         if last_kf_ms is None:
             due.append((0, dict(show)))
             continue
-        meta = store.get_show_meta(sk)
         last_seen_raw = meta.get("last_seen_ms") if meta else None
         last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
         last_ms = max(last_kf_ms, last_seen_ms)
-        raw_status = str(show.get("status") or "").strip().upper()
         if str(show.get("is_available") or "").strip() == "0":
             raw_status = "SOLD_OUT"
         elif not raw_status:
-            raw_status = str(meta["status"]).strip().upper() if (meta and meta.get("status")) else "OPEN"
-        start_ms = _parse_show_start_ms(str(show.get("show_date") or ""), str(show.get("show_time") or ""))
+            raw_status = meta_status or "OPEN"
+        start_ms = _parse_show_start_ms(show_date, show_time)
         min_s, _max_s = compute_show_recheck_interval_seconds(
             start_ms, now_ms, status=raw_status
         )
@@ -3252,6 +3427,8 @@ async def run_palazzo_seat_sweep(
     once: bool = True,
     seat_alerts: bool = False,
     phone_relay: bool = False,
+    alert_show_date: str | None = None,
+    alert_show_time: str | None = None,
     relay_interval_seconds: float = RELAY_DEFAULT_INTERVAL_SECONDS,
     max_fetches_per_hour: int = MAX_SEAT_FETCHES_PER_HOUR,
     max_shows_per_wake: int = 6,
@@ -3277,6 +3454,9 @@ async def run_palazzo_seat_sweep(
 
     with SeatTimelineStore(resolved_db) as store:
         resume_now_ms = _now_ms()
+        archived_startup = store.mark_past_shows(resume_now_ms)
+        if archived_startup > 0:
+            logger.info("[ARCHIVE] Marked %d ended show(s) as PAST at startup.", archived_startup)
         resume_state = store.get_resume_state(resume_now_ms)
         resume_used = store.count_recent_fetches(resume_now_ms)
         last_ago = _fmt_duration(resume_state["paused_ms"]) if resume_state["paused_ms"] is not None else "never"
@@ -3315,6 +3495,9 @@ async def run_palazzo_seat_sweep(
                 while True:
                     attempt += 1
                     started_ms = _now_ms()
+                    archived_wake = store.mark_past_shows(started_ms)
+                    if archived_wake > 0:
+                        logger.info("[ARCHIVE] Marked %d ended show(s) as PAST.", archived_wake)
                     try:
                         vault_creds, new_vault_mtime_ns = load_vault_if_changed(vault_mtime_ns)
                         if new_vault_mtime_ns != vault_mtime_ns:
@@ -3478,7 +3661,12 @@ async def run_palazzo_seat_sweep(
                                 len(ingest.transitions),
                                 ingest.wave_tags or "none",
                             )
-                            if seat_alerts and ingest.prime_alert_seats:
+                            if seat_alerts and ingest.prime_alert_seats and matches_alert_target(
+                                show["show_date"],
+                                show["show_time"],
+                                alert_show_date=alert_show_date,
+                                alert_show_time=alert_show_time,
+                            ):
                                 sent = await send_prime_reopen_alert_if_eligible(
                                     store,
                                     cfg.notifications,
@@ -3501,6 +3689,8 @@ async def run_palazzo_seat_sweep(
                                     cfg.notifications,
                                     ingest,
                                     interval_seconds=relay_interval_seconds,
+                                    alert_show_date=alert_show_date,
+                                    alert_show_time=alert_show_time,
                                 )
                                 if relayed:
                                     total_relays += 1

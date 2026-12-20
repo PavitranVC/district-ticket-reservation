@@ -16,7 +16,7 @@ import java.util.Locale
  * Local store for PC -> Phone E2E-encrypted `SEAT_TIMELINE_UPDATE` telemetry.
  *
  * Retains all active/upcoming Palazzo shows using age-based pruning (shows older
- * than 7 days past `showDate` are pruned), keeping at most [MAX_FRAMES_PER_SHOW]
+ * than 14 days past `showDate` are pruned), keeping at most [MAX_FRAMES_PER_SHOW]
  * keyframes and [MAX_EVENTS_PER_SHOW] events per show in app-private storage (`filesDir`).
  */
 object SeatTimelineStore {
@@ -25,7 +25,8 @@ object SeatTimelineStore {
     const val ACTION_TIMELINE_UPDATED = "com.ticketreservation.sunlightalarm.TIMELINE_UPDATED"
     const val STORE_FILENAME = "seat_timeline_store.json"
 
-    const val SHOW_RETENTION_DAYS = 7L
+    const val SHOW_RETENTION_DAYS = 14L
+    const val PAST_GRACE_MS = 30L * 60L * 1000L
     const val UNPARSEABLE_SHOW_RETENTION_MS = 14L * 24L * 60L * 60L * 1000L
     const val COOLDOWN_RETENTION_MS = 24L * 60L * 60L * 1000L
     const val PAUSE_GAP_THRESHOLD_MS = 45L * 60L * 1000L
@@ -258,6 +259,42 @@ object SeatTimelineStore {
         }
     }
 
+    fun isShowPast(
+        showDate: String,
+        showTime: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val mDate = ISO_DATE_REGEX.matchEntire(showDate.trim()) ?: return false
+        val date = try {
+            java.time.LocalDate.of(
+                mDate.groupValues[1].toInt(),
+                mDate.groupValues[2].toInt(),
+                mDate.groupValues[3].toInt()
+            )
+        } catch (_: Exception) {
+            return false
+        }
+        val timeClean = showTime.trim()
+        val time = run {
+            val m12 = TIME_12_REGEX.matchEntire(timeClean)
+            if (m12 != null) {
+                val h = m12.groupValues[1].toIntOrNull() ?: return false
+                val mn = m12.groupValues[2].toIntOrNull() ?: return false
+                if (h !in 1..12 || mn !in 0..59) return false
+                val h24 = (h % 12) + if (m12.groupValues[3].equals("PM", ignoreCase = true)) 12 else 0
+                java.time.LocalTime.of(h24, mn)
+            } else {
+                val m24 = TIME_24_REGEX.matchEntire(timeClean) ?: return false
+                val h = m24.groupValues[1].toIntOrNull() ?: return false
+                val mn = m24.groupValues[2].toIntOrNull() ?: return false
+                if (h !in 0..23 || mn !in 0..59) return false
+                java.time.LocalTime.of(h, mn)
+            }
+        }
+        val startMs = date.atTime(time).atZone(IST_ZONE).toInstant().toEpochMilli()
+        return (startMs + PAST_GRACE_MS) <= nowMs
+    }
+
     fun formatDuration(ms: Long?): String {
         if (ms == null || ms < 0L) return "—"
         val totalMinutes = ((ms + 30_000L) / 60_000L).coerceAtLeast(0L)
@@ -460,10 +497,15 @@ object SeatTimelineStore {
         val dotEventType = topFrameEvent?.eventType
             ?: if (explicitPrimeReopened.isNotEmpty()) "PRIME_ROW_OPENED" else ""
         val dotLabel = dotLabelForEvent(dotEventType)
-        val derivedPrimeReopened = frameEvents
-            .filter { it.eventType == "PRIME_ROW_OPENED" }
-            .flatMap { it.seatIds }
-            .filter { extractRowPrefix(it) in ALERT_PRIME_ROWS }
+        val explicitlySuppressed = explicitPrimeArr != null && explicitPrimeArr.length() == 0
+        val derivedPrimeReopened = if (explicitlySuppressed) {
+            emptyList()
+        } else {
+            frameEvents
+                .filter { it.eventType == "PRIME_ROW_OPENED" }
+                .flatMap { it.seatIds }
+                .filter { extractRowPrefix(it) in ALERT_PRIME_ROWS }
+        }
         val primeReopened = (explicitPrimeReopened + derivedPrimeReopened).distinct()
         val aggregatedDeltaOpen = frameEvents.sumOf { it.deltaOpen }
         val aggregatedDeltaBooked = frameEvents.sumOf { it.deltaBooked }

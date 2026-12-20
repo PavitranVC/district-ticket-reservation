@@ -18,6 +18,7 @@ from src.seat_timeline import (
     HOLD_RELEASE_WINDOW_MS,
     MAX_RELAY_PAYLOAD_BYTES,
     MAX_SEAT_FETCHES_PER_HOUR,
+    PAST_GRACE_MS,
     PRIME_REOPEN_COOLDOWN_MS,
     PRIME_ROWS,
     RELAY_DEFAULT_INTERVAL_SECONDS,
@@ -34,6 +35,8 @@ from src.seat_timeline import (
     generate_timeline_html,
     is_district_https_url,
     is_palazzo_theatre,
+    is_show_past,
+    matches_alert_target,
     pack_occupancy,
     run_palazzo_seat_sweep,
     send_prime_reopen_alert_if_eligible,
@@ -1820,3 +1823,123 @@ class TestResumeStatePauseGapsAndFormatting:
 
             rs = store.get_resume_state(now_ms=dedup_ts + 5 * 60_000)
             assert rs["next_due_in_ms"] == 0  # show B is overdue right now
+
+
+class TestArchiveSplitAndTargetAlerts:
+    def test_is_show_past_and_mark_past_shows_preserves_archive(self, tmp_path: Path) -> None:
+        from datetime import datetime
+        from src.pattern_tracker import IST
+
+        def _ist_ms(y: int, mo: int, d: int, h: int, mn: int) -> int:
+            return int(datetime(y, mo, d, h, mn, tzinfo=IST).timestamp() * 1000)
+
+        # 2026-12-20 13:05 IST -> past grace boundary at 13:35 IST
+        before_start = _ist_ms(2026, 12, 20, 12, 50)
+        within_grace = _ist_ms(2026, 12, 20, 13, 34)
+        at_grace = _ist_ms(2026, 12, 20, 13, 35)
+        after_grace = _ist_ms(2026, 12, 20, 14, 0)
+
+        assert PAST_GRACE_MS == 30 * 60_000
+        assert is_show_past("2026-12-20", "13:05", before_start) is False
+        assert is_show_past("2026-12-20", "1:05 PM", within_grace) is False
+        assert is_show_past("2026-12-20", "13:05", at_grace) is True
+        assert is_show_past("2026-12-20", "01:05 PM", after_grace) is True
+        assert is_show_past("bad-date", "13:05", after_grace) is False
+        assert is_show_past("2026-12-20", "bad-time", after_grace) is False
+
+        db = tmp_path / "archive.db"
+        sk_past = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "13:05", "IMAX 2D")
+        sk_live = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "13:05", "IMAX 2D")
+        seats = [_make_seat("H1", "H", 1, state=STATE_OPEN)]
+
+        with SeatTimelineStore(db) as store:
+            store.record_snapshot(
+                show_key=sk_past, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="01:05 PM",
+                raw_seats=seats, captured_at_ms=before_start,
+            )
+            store.record_snapshot(
+                show_key=sk_live, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-27", show_time="01:05 PM",
+                raw_seats=seats, captured_at_ms=before_start,
+            )
+
+            flipped = store.mark_past_shows(after_grace)
+            assert flipped == 1
+            assert store.mark_past_shows(after_grace) == 0  # idempotent
+
+            # Past show stays archived with keyframes intact.
+            assert store.get_show_meta(sk_past)["status"] == "PAST"
+            assert store.get_latest_keyframe_time(sk_past) == before_start
+            assert store.get_show_meta(sk_live)["status"] == "OPEN"
+
+            # Skipped by filter_and_prioritize_palazzo_shows (even for unseen past show).
+            candidates = [
+                {"show_key": sk_past, "theatre_name": "PVR Palazzo", "show_date": "2026-12-20", "show_time": "01:05 PM"},
+                {"show_key": "unseen-past", "theatre_name": "PVR Palazzo", "show_date": "2026-12-19", "show_time": "09:40 AM"},
+                {"show_key": sk_live, "theatre_name": "PVR Palazzo", "show_date": "2026-12-27", "show_time": "01:05 PM"},
+            ]
+            due = filter_and_prioritize_palazzo_shows(candidates, store, now_ms=after_grace)
+            assert [s["show_key"] for s in due] == [sk_live]
+
+            # Skipped by get_resume_state().
+            rs = store.get_resume_state(now_ms=after_grace)
+            assert rs["show_count"] == 2
+            assert rs["next_due_in_ms"] is not None
+
+            # Export payload tags is_past accurately and defaults selected_show_key to first live show.
+            payload = store.export_report_payload(now_ms=after_grace)
+            by_key = {s["show_key"]: s for s in payload["shows"]}
+            assert by_key[sk_past]["is_past"] is True
+            assert by_key[sk_live]["is_past"] is False
+            assert payload["selected_show_key"] == sk_live
+
+            out_html = tmp_path / "archive_report.html"
+            generate_timeline_html(db, out_html, store=store)
+            html_text = out_html.read_text(encoding="utf-8")
+            assert 'id="tab-live"' in html_text
+            assert 'id="tab-past"' in html_text
+            assert "Past Archive" in html_text
+
+    def test_target_only_alert_filter_suppresses_non_target_and_allows_match(self, tmp_path: Path) -> None:
+        assert matches_alert_target("2026-12-27", "13:05", alert_show_date="2026-12-27", alert_show_time="13:05") is True
+        assert matches_alert_target("2026-12-27", "1:05 PM", alert_show_date="2026-12-27", alert_show_time="13:05") is True
+        assert matches_alert_target("2026-12-27", "13:05", alert_show_date="2026-12-27", alert_show_time="1:05 PM") is True
+        assert matches_alert_target("2026-12-26", "13:05", alert_show_date="2026-12-27", alert_show_time="13:05") is False
+        assert matches_alert_target("2026-12-27", "16:30", alert_show_date="2026-12-27", alert_show_time="13:05") is False
+        assert matches_alert_target("2026-12-27", "invalid", alert_show_date="2026-12-27", alert_show_time="13:05") is False
+        assert matches_alert_target("2026-12-26", "16:30") is True
+
+        db = tmp_path / "target_alert.db"
+        t0 = 1_797_700_000_000
+        sk_other = build_show_key("Dune 3", "PVR Palazzo", "2026-12-26", "13:05", "IMAX 2D")
+        sk_target = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "13:05", "IMAX 2D")
+
+        with SeatTimelineStore(db) as store:
+            # Create booked baseline then reopen H12 on both shows.
+            for sk, sd, st in [(sk_other, "2026-12-26", "01:05 PM"), (sk_target, "2026-12-27", "01:05 PM")]:
+                store.record_snapshot(
+                    show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                    format_label="IMAX 2D", show_date=sd, show_time=st,
+                    raw_seats=[_make_seat("H12", "H", 12, state=STATE_BOOKED)],
+                    captured_at_ms=t0,
+                )
+                store.record_snapshot(
+                    show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                    format_label="IMAX 2D", show_date=sd, show_time=st,
+                    raw_seats=[_make_seat("H12", "H", 12, state=STATE_OPEN)],
+                    captured_at_ms=t0 + 60_000,
+                )
+
+            non_target_payload = build_timeline_relay_payload(
+                store, sk_other, alert_show_date="2026-12-27", alert_show_time="13:05"
+            )
+            assert non_target_payload["prime_reopened_seats"] == []
+            assert all("prime_reopened_seats" not in ev for ev in non_target_payload["events"])
+            assert non_target_payload["open_count"] == 1
+
+            target_payload = build_timeline_relay_payload(
+                store, sk_target, alert_show_date="2026-12-27", alert_show_time="13:05"
+            )
+            assert target_payload["prime_reopened_seats"] == ["H12"]
+            assert any(ev.get("prime_reopened_seats") == ["H12"] for ev in target_payload["events"])

@@ -38,6 +38,8 @@ class SeatTrendsActivity : AppCompatActivity() {
     private lateinit var trendsSubtitle: TextView
     private lateinit var trendsEmptyCard: View
     private lateinit var trendsBody: View
+    private lateinit var tabLiveShowsBtn: Button
+    private lateinit var tabPastShowsBtn: Button
     private lateinit var showChipsContainer: LinearLayout
     private lateinit var frameTimestampText: TextView
     private lateinit var frameCounterText: TextView
@@ -60,6 +62,10 @@ class SeatTrendsActivity : AppCompatActivity() {
     private lateinit var syncBatteryBtn: Button
 
     private var shows: List<SeatTimelineStore.ShowTimelineRecord> = emptyList()
+    private var liveShows: List<SeatTimelineStore.ShowTimelineRecord> = emptyList()
+    private var pastShows: List<SeatTimelineStore.ShowTimelineRecord> = emptyList()
+    private var showPastArchive: Boolean = false
+    private var hasAutoSelectedTab: Boolean = false
     private var selectedShowKey: String = ""
     private var currentShow: SeatTimelineStore.ShowTimelineRecord? = null
     private var currentFrameIdx: Int = 0
@@ -108,6 +114,8 @@ class SeatTrendsActivity : AppCompatActivity() {
         trendsSubtitle = findViewById(R.id.trendsSubtitle)
         trendsEmptyCard = findViewById(R.id.trendsEmptyCard)
         trendsBody = findViewById(R.id.trendsBody)
+        tabLiveShowsBtn = findViewById(R.id.tabLiveShowsBtn)
+        tabPastShowsBtn = findViewById(R.id.tabPastShowsBtn)
         showChipsContainer = findViewById(R.id.showChipsContainer)
         frameTimestampText = findViewById(R.id.frameTimestampText)
         frameCounterText = findViewById(R.id.frameCounterText)
@@ -146,6 +154,10 @@ class SeatTrendsActivity : AppCompatActivity() {
         syncBalancedBtn.setOnClickListener { updateSyncWindow(AlarmPreferences.RelaySyncWindow.BALANCED) }
         syncBatteryBtn.setOnClickListener { updateSyncWindow(AlarmPreferences.RelaySyncWindow.BATTERY_SAVER) }
 
+        tabLiveShowsBtn.setOnClickListener { switchArchiveTab(past = false) }
+        tabPastShowsBtn.setOnClickListener { switchArchiveTab(past = true) }
+
+        renderArchiveTabButtons()
         renderSyncWindowButtons()
         reloadData(preserveFrameIfPossible = false)
     }
@@ -208,6 +220,41 @@ class SeatTrendsActivity : AppCompatActivity() {
         timelineScrubber.onFrameSelectedListener = null
         storeExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun switchArchiveTab(past: Boolean) {
+        if (showPastArchive == past) return
+        stopPlayback()
+        showPastArchive = past
+        hasAutoSelectedTab = true
+        val targetList = if (showPastArchive) pastShows else liveShows
+        if (targetList.none { it.showKey == selectedShowKey }) {
+            selectedShowKey = targetList.firstOrNull()?.showKey.orEmpty()
+        }
+        renderArchiveTabButtons()
+        reloadData(preserveFrameIfPossible = false)
+    }
+
+    private fun renderArchiveTabButtons() {
+        val density = resources.displayMetrics.density
+        tabLiveShowsBtn.text = "Live (${liveShows.size})"
+        tabPastShowsBtn.text = "Past Archive (${pastShows.size})"
+        val pairs = listOf(
+            tabLiveShowsBtn to !showPastArchive,
+            tabPastShowsBtn to showPastArchive
+        )
+        for ((btn, active) in pairs) {
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 10f * density
+                setColor(if (active) 0xFF0C4A6E.toInt() else 0xFF10141C.toInt())
+                setStroke(
+                    (1f * density).toInt().coerceAtLeast(1),
+                    if (active) 0xFF38BDF8.toInt() else 0xFF2E384D.toInt()
+                )
+            }
+            btn.setTextColor(if (active) Color.parseColor("#E0F2FE") else Color.parseColor("#94A3B8"))
+        }
     }
 
     private fun updateSyncWindow(window: AlarmPreferences.RelaySyncWindow) {
@@ -284,8 +331,13 @@ class SeatTrendsActivity : AppCompatActivity() {
         wasAtLatest: Boolean
     ) {
         shows = loadedShows
+        val nowMs = System.currentTimeMillis()
+        liveShows = loadedShows.filter { !SeatTimelineStore.isShowPast(it.showDate, it.showTime, nowMs) }
+        pastShows = loadedShows.filter { SeatTimelineStore.isShowPast(it.showDate, it.showTime, nowMs) }
+
         if (shows.isEmpty()) {
             currentShow = null
+            renderArchiveTabButtons()
             trendsEmptyCard.visibility = View.VISIBLE
             trendsBody.visibility = View.GONE
             trendsSubtitle.text = "E2E-encrypted PC relay • Waiting for first update"
@@ -296,10 +348,39 @@ class SeatTrendsActivity : AppCompatActivity() {
         trendsBody.visibility = View.VISIBLE
 
         val effectiveKey = selectedShowKey.ifBlank { requestedShowKey }
-        val chosen = shows.firstOrNull { it.showKey == effectiveKey } ?: shows.first()
+        if (!hasAutoSelectedTab) {
+            showPastArchive = when {
+                effectiveKey.isNotEmpty() && pastShows.any { it.showKey == effectiveKey } -> true
+                liveShows.isNotEmpty() -> false
+                else -> pastShows.isNotEmpty()
+            }
+            hasAutoSelectedTab = true
+        }
+        renderArchiveTabButtons()
+
+        val activeList = if (showPastArchive) pastShows else liveShows
+        if (activeList.isEmpty()) {
+            currentShow = null
+            renderShowChips()
+            frameTimestampText.text = "—"
+            frameCounterText.text = "0 / 0"
+            frameEventDetailText.text = if (showPastArchive) "No archived past shows yet." else "No live shows right now."
+            miniSeatMapView.setFrame(null)
+            statOpenText.text = "0"
+            statBookedText.text = "0"
+            statBlockedText.text = "0"
+            primeRowsSummaryText.text = "Prime rows (H/F/I/G/E): —"
+            analyticsSummaryText.text = "Score: — • t50: — • t90: —"
+            verdictText.text = "Verdict: —"
+            recentEventsContainer.removeAllViews()
+            trendsSubtitle.text = "Live: ${liveShows.size} • Archived: ${pastShows.size}"
+            return
+        }
+
+        val chosen = activeList.firstOrNull { it.showKey == effectiveKey } ?: activeList.first()
         selectedShowKey = chosen.showKey
         currentShow = chosen
-        trendsSubtitle.text = "Synced: ${shows.size} show(s) • ${SeatTimelineStore.formatIstTimestamp(chosen.lastUpdatedMs)}"
+        trendsSubtitle.text = "Live: ${liveShows.size} • Past: ${pastShows.size} • ${SeatTimelineStore.formatIstTimestamp(chosen.lastUpdatedMs)}"
 
         renderShowChips()
 
@@ -320,7 +401,8 @@ class SeatTrendsActivity : AppCompatActivity() {
     private fun renderShowChips() {
         showChipsContainer.removeAllViews()
         val density = resources.displayMetrics.density
-        for (show in shows) {
+        val activeList = if (showPastArchive) pastShows else liveShows
+        for (show in activeList) {
             val active = show.showKey == selectedShowKey
             val chip = Button(this).apply {
                 isAllCaps = false

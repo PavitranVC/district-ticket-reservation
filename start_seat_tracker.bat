@@ -33,13 +33,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "  $backoff = 15; $maxBackoff = 120; " ^
   "  while ($true) { " ^
   "    $started = Get-Date; " ^
-  "    $banner = ('[{0}] [START] Launching track_pattern.py --track-seats --seat-alerts --seat-report --phone-relay --headless' -f $started.ToString('yyyy-MM-dd HH:mm:ss')); " ^
+  "    $banner = ('[{0}] [START] Launching track_pattern.py --track-seats --seat-alerts --alert-date 2026-12-27 --alert-time 13:05 --seat-report --phone-relay --headless' -f $started.ToString('yyyy-MM-dd HH:mm:ss')); " ^
   "    Write-Host $banner; Add-Content -LiteralPath $log -Value $banner -Encoding UTF8; " ^
   "    $writer = [System.IO.StreamWriter]::new($log, $true, [System.Text.Encoding]::UTF8); " ^
   "    $writer.AutoFlush = $true; " ^
   "    $exitCode = 1; " ^
   "    try { " ^
-  "      & $py -u track_pattern.py --track-seats --seat-alerts --seat-report --phone-relay --headless 2>&1 | ForEach-Object { $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }; Write-Host $line; $writer.WriteLine($line) }; " ^
+  "      & $py -u track_pattern.py --track-seats --seat-alerts --alert-date 2026-12-27 --alert-time 13:05 --seat-report --phone-relay --headless 2>&1 | ForEach-Object { $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }; Write-Host $line; $writer.WriteLine($line) }; " ^
   "      $exitCode = $LASTEXITCODE; " ^
   "    } finally { " ^
   "      $writer.Dispose(); " ^
