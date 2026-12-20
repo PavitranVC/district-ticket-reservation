@@ -1404,10 +1404,31 @@ class SeatTimelineStore:
             SELECT show_key, theatre_name, movie_name, format_label,
                    show_date, show_time, seat_url, first_seen_ms, last_seen_ms, status
             FROM show_meta
-            ORDER BY show_date ASC, show_time ASC, show_key ASC
             """
         ).fetchall()
-        return [dict(r) for r in rows]
+        shows = [dict(r) for r in rows]
+
+        def _sort_key(show: dict[str, Any]) -> tuple[str, int, str, str]:
+            raw_date = _clean_space(show.get("show_date")) or "9999-99-99"
+            raw_time = _clean_space(show.get("show_time"))
+            minutes = 10**6
+            m12 = re.match(r"^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$", raw_time)
+            if m12:
+                h, mn = int(m12.group(1)), int(m12.group(2))
+                if 1 <= h <= 12 and 0 <= mn <= 59:
+                    ampm = m12.group(3).upper()
+                    h24 = (h % 12) + (12 if ampm == "PM" else 0)
+                    minutes = h24 * 60 + mn
+            else:
+                m24 = re.match(r"^(\d{1,2}):(\d{2})$", raw_time)
+                if m24:
+                    h, mn = int(m24.group(1)), int(m24.group(2))
+                    if 0 <= h <= 23 and 0 <= mn <= 59:
+                        minutes = h * 60 + mn
+            return (raw_date, minutes, raw_time, str(show.get("show_key") or ""))
+
+        shows.sort(key=_sort_key)
+        return shows
 
     def get_latest_keyframe_time(self, show_key: str) -> int | None:
         row = self._conn.execute(

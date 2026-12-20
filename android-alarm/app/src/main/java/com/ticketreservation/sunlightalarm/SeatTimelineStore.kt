@@ -583,9 +583,7 @@ object SeatTimelineStore {
                 shows = Collections.unmodifiableMap(nextShows),
                 primeAlertCooldowns = Collections.unmodifiableMap(nextCooldowns)
             )
-            val sortedShows = Collections.unmodifiableList(
-                nextShows.values.sortedByDescending { it.lastUpdatedMs }
-            )
+            val sortedShows = Collections.unmodifiableList(sortShowsChronologically(nextShows.values))
             saveSnapshotLocked(file, nextSnapshot)
             putCachedLocked(file, nextSnapshot, sortedShows)
             return TimelineIngestOutcome(
@@ -608,6 +606,34 @@ object SeatTimelineStore {
     fun getShow(context: Context, showKey: String): ShowTimelineRecord? = synchronized(storeLock) {
         getOrLoadCachedLocked(storeFile(context)).snapshot.shows[showKey]
     }
+
+    private fun showChronoSortKey(rec: ShowTimelineRecord): Triple<String, Int, String> {
+        val dateKey = rec.showDate.trim().ifEmpty { "9999-99-99" }
+        val timeClean = rec.showTime.trim()
+        var minutes = 1_000_000
+        val m12 = TIME_12_REGEX.matchEntire(timeClean)
+        if (m12 != null) {
+            val h = m12.groupValues[1].toIntOrNull()
+            val mn = m12.groupValues[2].toIntOrNull()
+            if (h != null && mn != null && h in 1..12 && mn in 0..59) {
+                val h24 = (h % 12) + if (m12.groupValues[3].equals("PM", ignoreCase = true)) 12 else 0
+                minutes = h24 * 60 + mn
+            }
+        } else {
+            val m24 = TIME_24_REGEX.matchEntire(timeClean)
+            if (m24 != null) {
+                val h = m24.groupValues[1].toIntOrNull()
+                val mn = m24.groupValues[2].toIntOrNull()
+                if (h != null && mn != null && h in 0..23 && mn in 0..59) {
+                    minutes = h * 60 + mn
+                }
+            }
+        }
+        return Triple(dateKey, minutes, rec.showKey)
+    }
+
+    private fun sortShowsChronologically(shows: Collection<ShowTimelineRecord>): List<ShowTimelineRecord> =
+        shows.sortedWith(compareBy({ showChronoSortKey(it).first }, { showChronoSortKey(it).second }, { showChronoSortKey(it).third }))
 
     private fun mergeFrames(existing: List<TimelineFrame>, incoming: TimelineFrame): List<TimelineFrame> {
         val byTs = LinkedHashMap<Long, TimelineFrame>()
@@ -690,7 +716,7 @@ object SeatTimelineStore {
             return existing
         }
         val loaded = loadSnapshotLocked(file)
-        val sorted = Collections.unmodifiableList(loaded.shows.values.sortedByDescending { it.lastUpdatedMs })
+        val sorted = Collections.unmodifiableList(sortShowsChronologically(loaded.shows.values))
         val entry = CachedStore(
             snapshot = loaded,
             sortedShows = sorted,
@@ -768,7 +794,7 @@ object SeatTimelineStore {
     private fun saveSnapshotLocked(file: File, snap: StoreSnapshot) {
         val root = JSONObject()
         val showsArr = JSONArray()
-        for (rec in snap.shows.values.sortedByDescending { it.lastUpdatedMs }) {
+        for (rec in sortShowsChronologically(snap.shows.values)) {
             showsArr.put(encodeShow(rec))
         }
         root.put("shows", showsArr)

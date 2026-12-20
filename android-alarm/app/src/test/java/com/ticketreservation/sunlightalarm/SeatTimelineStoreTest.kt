@@ -195,7 +195,33 @@ class SeatTimelineStoreTest {
             }
             val showsAfterAll = SeatTimelineStore.listShowsFromFile(tempFile)
             assertEquals(totalShows, showsAfterAll.size)
-            assertEquals("show-${totalShows - 1}", showsAfterAll.first().showKey)
+            assertEquals("show-0", showsAfterAll.first().showKey)
+
+            // Verify chronological ordering by showDate + parsed 24h showTime (never jumbled by lastUpdatedMs).
+            val chronoFile = File.createTempFile("seat_timeline_chrono_", ".json")
+            chronoFile.deleteOnExit()
+            try {
+                val entries = listOf(
+                    Triple("k-21-late", "2026-12-21", "11:00 PM"),
+                    Triple("k-20-eve", "2026-12-20", "07:45 PM"),
+                    Triple("k-21-am", "2026-12-21", "09:40 AM"),
+                    Triple("k-20-pm", "2026-12-20", "01:05 PM"),
+                    Triple("k-20-aft", "2026-12-20", "04:30 PM")
+                )
+                entries.forEachIndexed { idx, (k, d, t) ->
+                    SeatTimelineStore.ingestIntoFile(
+                        chronoFile,
+                        makeTimelineJson(showKey = k, showDate = d, showTime = t, capturedAtMs = base + idx * 1000L),
+                        nowMs = base + idx * 1000L
+                    )
+                }
+                assertEquals(
+                    listOf("k-20-pm", "k-20-aft", "k-20-eve", "k-21-am", "k-21-late"),
+                    SeatTimelineStore.listShowsFromFile(chronoFile).map { it.showKey }
+                )
+            } finally {
+                chronoFile.delete()
+            }
 
             // Insert a stale show whose showDate is > 7 days before nowMs -> pruned on ingest.
             SeatTimelineStore.ingestIntoFile(
