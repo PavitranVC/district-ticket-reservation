@@ -52,10 +52,15 @@ function buildIsFuncMap(version, size) {
     isFunc[6][i] = true;
     isFunc[i][6] = true;
   }
-  const coords = ALIGNMENT_COORDS[version];
-  for (const r of coords) {
-    for (const c of coords) {
-      if (isFunc[r][c]) continue;
+  const coords = ALIGNMENT_COORDS[version] || [];
+  const lastIdx = coords.length - 1;
+  for (let ri = 0; ri < coords.length; ri++) {
+    for (let ci = 0; ci < coords.length; ci++) {
+      if ((ri === 0 && ci === 0) || (ri === 0 && ci === lastIdx) || (ri === lastIdx && ci === 0)) {
+        continue;
+      }
+      const r = coords[ri];
+      const c = coords[ci];
       for (let dr = -2; dr <= 2; dr++) {
         for (let dc = -2; dc <= 2; dc++) {
           isFunc[r + dr][c + dc] = true;
@@ -254,5 +259,36 @@ describe("Zero-dependency local QR generator (lib/qrcode.js)", () => {
     assert.equal(cleared, true);
     assert.equal(fakeCanvas.width, 0);
     assert.equal(fakeCanvas.height, 0);
+  });
+
+  it("places timing-row/col alignment patterns intact on Version 7+ pairing payloads and round-trips JSON", () => {
+    const payload = JSON.stringify({
+      v: 2,
+      topic: "district-palazzo-dune3-chennai-alert",
+      key: "dtk_" + "a1".repeat(32),
+      server: "https://ntfy.sh"
+    });
+    const qr = qrCode.generateMatrix(payload);
+    assert.ok(qr.version >= 7, `Expected Version 7+, got V${qr.version}`);
+
+    const coords = ALIGNMENT_COORDS[qr.version];
+    assert.ok(coords.length >= 3);
+    const mid = coords[1];
+    // Verify both middle alignment patterns centered on timing row 6 and timing col 6
+    for (const [r, c] of [[6, mid], [mid, 6]]) {
+      assert.equal(qr.modules[r][c], true);
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const expectedDark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+          assert.equal(
+            qr.modules[r + dr][c + dc],
+            expectedDark,
+            `Alignment ring mismatch at (${r + dr}, ${c + dc}) for center (${r}, ${c})`
+          );
+        }
+      }
+    }
+
+    assert.equal(decodeQrMatrixForTest(qr), payload);
   });
 });

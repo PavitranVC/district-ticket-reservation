@@ -241,9 +241,14 @@
 
     // Alignment patterns
     const coords = ALIGNMENT_COORDS[version] || [];
-    for (const r of coords) {
-      for (const c of coords) {
-        if (isFunc[r][c]) continue;
+    const lastIdx = coords.length - 1;
+    for (let ri = 0; ri < coords.length; ri++) {
+      for (let ci = 0; ci < coords.length; ci++) {
+        if ((ri === 0 && ci === 0) || (ri === 0 && ci === lastIdx) || (ri === lastIdx && ci === 0)) {
+          continue;
+        }
+        const r = coords[ri];
+        const c = coords[ci];
         for (let dr = -2; dr <= 2; dr++) {
           for (let dc = -2; dc <= 2; dc++) {
             const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
