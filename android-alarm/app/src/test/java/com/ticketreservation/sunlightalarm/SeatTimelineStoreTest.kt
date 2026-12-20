@@ -182,8 +182,9 @@ class SeatTimelineStoreTest {
         tempFile.deleteOnExit()
         try {
             val base = 1_797_300_000_000L
-            // Insert 10 distinct shows -> cap at MAX_SHOWS (8), keeping newest 8.
-            for (i in 0 until 10) {
+            // Insert MAX_SHOWS + 2 distinct shows -> cap at MAX_SHOWS (24), keeping newest 24.
+            val totalShows = SeatTimelineStore.MAX_SHOWS + 2
+            for (i in 0 until totalShows) {
                 SeatTimelineStore.ingestIntoFile(
                     tempFile,
                     makeTimelineJson(showKey = "show-$i", capturedAtMs = base + i * 1000L),
@@ -192,7 +193,7 @@ class SeatTimelineStoreTest {
             }
             val showsAfterTrim = SeatTimelineStore.listShowsFromFile(tempFile)
             assertEquals(SeatTimelineStore.MAX_SHOWS, showsAfterTrim.size)
-            assertEquals("show-9", showsAfterTrim.first().showKey)
+            assertEquals("show-${totalShows - 1}", showsAfterTrim.first().showKey)
             assertFalse(showsAfterTrim.any { it.showKey == "show-0" || it.showKey == "show-1" })
 
             // Insert 95 frames + distinct events on show-9 -> cap at 80 frames / 60 events.

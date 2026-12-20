@@ -91,7 +91,7 @@ HOLD_RELEASE_WINDOW_MS = 18 * 60 * 1000
 BLOCK_OPEN_THRESHOLD = 4
 HEAVY_BOOKING_THRESHOLD = 6
 PRIME_REOPEN_COOLDOWN_MS = 30 * 60 * 1000
-MAX_SEAT_FETCHES_PER_HOUR = 18
+MAX_SEAT_FETCHES_PER_HOUR = 24
 UNCHANGED_HEARTBEAT_MS = 6 * 3600_000
 
 RELAY_MESSAGE_TYPE = "SEAT_TIMELINE_UPDATE"
@@ -3118,7 +3118,7 @@ async def run_palazzo_seat_sweep(
     phone_relay: bool = False,
     relay_interval_seconds: float = RELAY_DEFAULT_INTERVAL_SECONDS,
     max_fetches_per_hour: int = MAX_SEAT_FETCHES_PER_HOUR,
-    max_shows_per_wake: int = 2,
+    max_shows_per_wake: int = 6,
     min_wake_seconds: float = 600.0,
     max_wake_seconds: float = 900.0,
     profile_dir_override: str | None = None,
@@ -3205,7 +3205,7 @@ async def run_palazzo_seat_sweep(
 
                         for idx, show in enumerate(wake_targets):
                             if idx > 0:
-                                await asyncio.sleep(compute_triangular_jitter_seconds(6.0, 14.0, poll_count=attempt + idx))
+                                await asyncio.sleep(compute_triangular_jitter_seconds(10.0, 18.0, poll_count=attempt + idx))
                             raw_candidate = _clean_space(show.get("seat_url"))
                             if not raw_candidate or not is_district_https_url(raw_candidate):
                                 meta = store.get_show_meta(show["show_key"])

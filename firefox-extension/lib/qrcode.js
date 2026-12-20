@@ -324,20 +324,19 @@
   function writeFormatInfo(modules, size, maskPattern) {
     const bits = computeFormatBitsLevelM(maskPattern);
     for (let i = 0; i < 6; i++) {
-      modules[8][i] = ((bits >>> i) & 1) !== 0;
+      modules[i][8] = ((bits >>> i) & 1) !== 0;
     }
-    modules[8][7] = ((bits >>> 6) & 1) !== 0;
+    modules[7][8] = ((bits >>> 6) & 1) !== 0;
     modules[8][8] = ((bits >>> 7) & 1) !== 0;
-    modules[7][8] = ((bits >>> 8) & 1) !== 0;
+    modules[8][7] = ((bits >>> 8) & 1) !== 0;
     for (let i = 9; i < 15; i++) {
-      modules[14 - i][8] = ((bits >>> i) & 1) !== 0;
+      modules[8][14 - i] = ((bits >>> i) & 1) !== 0;
     }
-
     for (let i = 0; i < 8; i++) {
-      modules[8][size - 1 - i] = ((bits >>> (14 - i)) & 1) !== 0;
+      modules[8][size - 1 - i] = ((bits >>> i) & 1) !== 0;
     }
-    for (let i = 0; i < 7; i++) {
-      modules[size - 1 - i][8] = ((bits >>> i) & 1) !== 0;
+    for (let i = 8; i < 15; i++) {
+      modules[size - 15 + i][8] = ((bits >>> i) & 1) !== 0;
     }
   }
 

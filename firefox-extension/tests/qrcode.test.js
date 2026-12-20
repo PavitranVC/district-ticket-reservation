@@ -89,19 +89,27 @@ function decodeQrMatrixForTest(qr) {
   assert.ok(spec, `Unknown version ${version}`);
   const [, totalCodewords, ecPerBlock, g1Blocks, g1DataCw, g2Blocks, g2DataCw] = spec;
 
-  // Read format bits from top-left copy
+  // Read format bits from top-left copy (ISO/IEC 18004)
   let fmtBits = 0;
-  for (let i = 0; i < 6; i++) fmtBits |= (modules[8][i] ? 1 : 0) << i;
-  fmtBits |= (modules[8][7] ? 1 : 0) << 6;
+  for (let i = 0; i < 6; i++) fmtBits |= (modules[i][8] ? 1 : 0) << i;
+  fmtBits |= (modules[7][8] ? 1 : 0) << 6;
   fmtBits |= (modules[8][8] ? 1 : 0) << 7;
-  fmtBits |= (modules[7][8] ? 1 : 0) << 8;
-  for (let i = 9; i < 15; i++) fmtBits |= (modules[14 - i][8] ? 1 : 0) << i;
+  fmtBits |= (modules[8][7] ? 1 : 0) << 8;
+  for (let i = 9; i < 15; i++) fmtBits |= (modules[8][14 - i] ? 1 : 0) << i;
 
   const unmaskedFmt = fmtBits ^ 0x5412;
   const ecLevelBits = (unmaskedFmt >>> 13) & 3;
   const maskPattern = (unmaskedFmt >>> 10) & 7;
   assert.equal(ecLevelBits, 0); // Level M = 00
-  assert.equal(fmtBits, qrCode._internal.computeFormatBitsLevelM(maskPattern));
+  const expectedFmt = qrCode._internal.computeFormatBitsLevelM(maskPattern);
+  assert.equal(fmtBits, expectedFmt);
+  // Explicit ISO/IEC 18004 bit placement: bit 0 at (0,8) & (8,size-1), bit 14 at (8,0) & (size-1,8)
+  const bit0 = (expectedFmt & 1) !== 0;
+  const bit14 = ((expectedFmt >>> 14) & 1) !== 0;
+  assert.equal(modules[0][8], bit0);
+  assert.equal(modules[8][size - 1], bit0);
+  assert.equal(modules[8][0], bit14);
+  assert.equal(modules[size - 1][8], bit14);
 
   // Unmask & read codewords in zig-zag
   const isFunc = buildIsFuncMap(version, size);

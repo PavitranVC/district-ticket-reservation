@@ -24,7 +24,7 @@ object SeatTimelineStore {
     const val ACTION_TIMELINE_UPDATED = "com.ticketreservation.sunlightalarm.TIMELINE_UPDATED"
     const val STORE_FILENAME = "seat_timeline_store.json"
 
-    const val MAX_SHOWS = 8
+    const val MAX_SHOWS = 24
     const val MAX_FRAMES_PER_SHOW = 80
     const val MAX_EVENTS_PER_SHOW = 60
     const val MAX_COOLDOWN_ENTRIES = 16
