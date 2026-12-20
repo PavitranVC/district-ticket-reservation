@@ -11,8 +11,8 @@ android {
         applicationId = "com.ticketreservation.sunlightalarm"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.8.3"
+        versionCode = 5
+        versionName = "2.9.0"
     }
 
     buildTypes {

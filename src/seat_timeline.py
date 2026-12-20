@@ -93,6 +93,7 @@ HEAVY_BOOKING_THRESHOLD = 6
 PRIME_REOPEN_COOLDOWN_MS = 30 * 60 * 1000
 MAX_SEAT_FETCHES_PER_HOUR = 24
 UNCHANGED_HEARTBEAT_MS = 6 * 3600_000
+PAUSE_GAP_THRESHOLD_MS = 45 * 60_000
 
 RELAY_MESSAGE_TYPE = "SEAT_TIMELINE_UPDATE"
 MAX_RELAY_PAYLOAD_BYTES = 3500
@@ -217,9 +218,43 @@ def build_show_key(
 
 
 def format_ist_ms(epoch_ms: int) -> str:
-    """Format epoch milliseconds into readable IST timestamp string."""
+    """Format epoch milliseconds into readable IST timestamp string (no year)."""
     dt = datetime.fromtimestamp(epoch_ms / 1000.0, tz=timezone.utc).astimezone(IST)
-    return dt.strftime("%Y-%m-%d %H:%M:%S IST")
+    hour_12 = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{dt.day} {dt.strftime('%b')}, {hour_12}:{dt.minute:02d}:{dt.second:02d} {ampm}"
+
+
+def format_short_show_date(raw_date: str) -> str:
+    """Format ISO YYYY-MM-DD as '23 Dec' (no year); return input unchanged otherwise."""
+    clean = _clean_space(raw_date)
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", clean)
+    if not m:
+        return clean
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return clean
+    return f"{dt.day} {dt.strftime('%b')}"
+
+
+def format_short_show_time(raw_time: str) -> str:
+    """Format '19:45' or '07:45 PM' as '7:45 PM'; return input unchanged otherwise."""
+    clean = _clean_space(raw_time)
+    m12 = re.match(r"^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$", clean)
+    if m12:
+        h, mn = int(m12.group(1)), int(m12.group(2))
+        if 1 <= h <= 12 and 0 <= mn <= 59:
+            return f"{h}:{mn:02d} {m12.group(3).upper()}"
+        return clean
+    m24 = re.match(r"^(\d{1,2}):(\d{2})$", clean)
+    if m24:
+        h, mn = int(m24.group(1)), int(m24.group(2))
+        if 0 <= h <= 23 and 0 <= mn <= 59:
+            hour_12 = h % 12 or 12
+            ampm = "AM" if h < 12 else "PM"
+            return f"{hour_12}:{mn:02d} {ampm}"
+    return clean
 
 
 def pack_occupancy(states: Sequence[int]) -> bytes:
@@ -1121,10 +1156,19 @@ class SeatTimelineStore:
                     for rl in PRIME_ROWS
                     if rl in row_state_lists
                 }
+                prev_frame_ts = int(frames[-1]["ts"]) if frames else None
+                gap_from_prev_ms = (ts - prev_frame_ts) if (prev_frame_ts is not None and ts >= prev_frame_ts) else 0
+                paused_gap_label = (
+                    f"Paused {_fmt_duration(gap_from_prev_ms)}"
+                    if (prev_frame_ts is not None and gap_from_prev_ms >= PAUSE_GAP_THRESHOLD_MS)
+                    else ""
+                )
                 frames.append(
                     {
                         "ts": ts,
                         "ist": format_ist_ms(ts),
+                        "gapFromPrevMs": gap_from_prev_ms,
+                        "pausedGapLabel": paused_gap_label,
                         "lh": lh,
                         "occ": base64.b64encode(bytes(kf["occupancy_blob"])).decode("ascii"),
                         "open": open_cnt,
@@ -1580,6 +1624,42 @@ class SeatTimelineStore:
             if len(summaries) >= max(1, limit):
                 break
         return summaries
+
+    def get_resume_state(self, now_ms: int | None = None) -> dict[str, int | None]:
+        """Return DB resume metrics: show_count, last_activity_ms, paused_ms, next_due_in_ms."""
+        ref_ms = _now_ms() if now_ms is None else int(now_ms)
+        show_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM show_meta").fetchone()
+        show_count = int(show_row["cnt"]) if show_row else 0
+        sr_row = self._conn.execute("SELECT MAX(finished_at_ms) AS max_ts FROM sweep_runs").fetchone()
+        kf_row = self._conn.execute("SELECT MAX(captured_at_ms) AS max_ts FROM seat_keyframes").fetchone()
+        sr_ts = int(sr_row["max_ts"]) if (sr_row and sr_row["max_ts"] is not None) else 0
+        kf_ts = int(kf_row["max_ts"]) if (kf_row and kf_row["max_ts"] is not None) else 0
+        last_activity_ms = max(sr_ts, kf_ts) or None
+        paused_ms = max(0, ref_ms - last_activity_ms) if last_activity_ms is not None else None
+
+        next_due_in_ms: int | None = None
+        shows = self.list_shows()
+        for show in shows:
+            status = str(show.get("status") or "OPEN").strip().upper()
+            if status in {"EXPIRED", "PAST"}:
+                continue
+            sk = show["show_key"]
+            last_ms = self.get_latest_keyframe_time(sk)
+            if last_ms is None:
+                next_due_in_ms = 0
+                break
+            start_ms = _parse_show_start_ms(str(show.get("show_date") or ""), str(show.get("show_time") or ""))
+            min_s, _max_s = compute_show_recheck_interval_seconds(start_ms, ref_ms, status=status)
+            remaining_ms = max(0, (last_ms + int(min_s * 1000)) - ref_ms)
+            if next_due_in_ms is None or remaining_ms < next_due_in_ms:
+                next_due_in_ms = remaining_ms
+
+        return {
+            "show_count": show_count,
+            "last_activity_ms": last_activity_ms,
+            "paused_ms": paused_ms,
+            "next_due_in_ms": next_due_in_ms,
+        }
 
     def export_report_payload(self, selected_show_key: str | None = None) -> dict[str, Any]:
         """Build the self-contained JSON payload consumed by the offline HTML visualizer."""
@@ -2096,7 +2176,7 @@ def format_seat_timeline_summary(store: SeatTimelineStore) -> str:
         surv = an["row_survival_ms"]
         fill_pct = round(an["latest_fill_ratio"] * 100.0, 1)
         lines.append(
-            f"- {show['show_date']} {show['show_time']} [{show['format_label']}] | "
+            f"- {format_short_show_date(show['show_date'])} {format_short_show_time(show['show_time'])} [{show['format_label']}] | "
             f"open={an['latest_open_count']} booked={an['latest_booked_count']} ({fill_pct}% full) | "
             f"t50={_fmt_duration(an['t50_ms'])} t90={_fmt_duration(an['t90_ms'])} | "
             f"H={_fmt_duration(surv.get('H'))} F={_fmt_duration(surv.get('F'))} I={_fmt_duration(surv.get('I'))} | "
@@ -2598,7 +2678,7 @@ tr.show-row.selected{background:#0c2d48}
       tr.className = "show-row" + (s.show_key === curShow.show_key ? " selected" : "");
       const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
       const cols = [
-        s.show_date, s.show_time, s.format_label,
+        fmtShortDate(s.show_date), fmtShortTime(s.show_time), s.format_label,
         (sa.latest_open_count||0) + "/" + tot,
         fmtDur(sa.t50_ms), fmtDur(sa.t90_ms),
         fmtDur(rs.H) + " / " + fmtDur(rs.F) + " / " + fmtDur(rs.I),
@@ -2625,7 +2705,8 @@ tr.show-row.selected{background:#0c2d48}
     els.thumb.style.left = pct.toFixed(3) + "%";
     els.frameIst.textContent = fr.ist;
     els.frameCounter.textContent = "Frame " + (curIdx + 1) + " / " + curShow.frames.length;
-    els.frameNote.textContent = fr.dotLabel ? (fr.dotLabel + " • +" + fr.dOpen + " open / -" + fr.dClose + " booked") : ("+" + fr.dOpen + " open / -" + fr.dClose + " booked");
+    const baseNote = fr.dotLabel ? (fr.dotLabel + " • +" + fr.dOpen + " open / -" + fr.dClose + " booked") : ("+" + fr.dOpen + " open / -" + fr.dClose + " booked");
+    els.frameNote.textContent = fr.pausedGapLabel ? (fr.pausedGapLabel + " • " + baseNote) : baseNote;
 
     if(renderedLayoutHash !== fr.lh){ buildSeatGrid(fr.lh); }
     const states = decodeOcc(fr.occ, seatRects.length);
@@ -2718,6 +2799,33 @@ tr.show-row.selected{background:#0c2d48}
     setFrame(curIdx);
   }
 
+  const MONTHS_SHORT = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  function fmtShortDate(raw){
+    const s = String(raw||"").trim();
+    const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);
+    if(!m) return s;
+    const mi = parseInt(m[2], 10) - 1;
+    const day = parseInt(m[3], 10);
+    if(mi < 0 || mi > 11 || !day) return s;
+    return day + " " + MONTHS_SHORT[mi];
+  }
+  function fmtShortTime(raw){
+    const s = String(raw||"").trim();
+    const m12 = /^(\\d{1,2}):(\\d{2})\\s*([AaPp][Mm])$/.exec(s);
+    if(m12){
+      const h = parseInt(m12[1], 10), mn = m12[2];
+      if(h >= 1 && h <= 12) return h + ":" + mn + " " + m12[3].toUpperCase();
+    }
+    const m24 = /^(\\d{1,2}):(\\d{2})$/.exec(s);
+    if(m24){
+      const h24 = parseInt(m24[1], 10), mn = m24[2];
+      if(h24 >= 0 && h24 <= 23){
+        const h12 = (h24 % 12) || 12;
+        return h12 + ":" + mn + " " + (h24 < 12 ? "AM" : "PM");
+      }
+    }
+    return s;
+  }
   function init(){
     els.subtitle.textContent = "Offline read-only replay & weekly trends • Generated " + (DATA.generated_at_ist || "");
     if(SHOWS.length === 0){
@@ -2733,7 +2841,7 @@ tr.show-row.selected{background:#0c2d48}
       opt.value = s.show_key;
       const sa = s.analytics || {};
       const tot = (sa.latest_open_count||0) + (sa.latest_booked_count||0);
-      opt.textContent = s.show_date + " " + s.show_time + " · " + s.format_label + " · Open " + (sa.latest_open_count||0) + "/" + tot;
+      opt.textContent = fmtShortDate(s.show_date) + " • " + fmtShortTime(s.show_time) + " · " + s.format_label + " · Open " + (sa.latest_open_count||0) + "/" + tot;
       els.showSelect.appendChild(opt);
     }
     els.showSelect.addEventListener("change", ()=>selectShow(els.showSelect.value));
@@ -3140,6 +3248,26 @@ async def run_palazzo_seat_sweep(
     consecutive_failures = 0
 
     with SeatTimelineStore(resolved_db) as store:
+        resume_now_ms = _now_ms()
+        resume_state = store.get_resume_state(resume_now_ms)
+        resume_used = store.count_recent_fetches(resume_now_ms)
+        last_ago = _fmt_duration(resume_state["paused_ms"]) if resume_state["paused_ms"] is not None else "never"
+        logger.info(
+            "[RESUME] Loaded DB: %d show(s) | last activity %s ago | budget %d/%d",
+            resume_state["show_count"],
+            last_ago,
+            resume_used,
+            cap,
+        )
+        if resume_state["paused_ms"] is not None and resume_state["paused_ms"] >= PAUSE_GAP_THRESHOLD_MS:
+            store.record_sweep_run(
+                started_at_ms=resume_now_ms,
+                finished_at_ms=resume_now_ms,
+                shows_scanned=0,
+                fetch_count=0,
+                status="RESUME",
+                note=f"Resumed after {_fmt_duration(resume_state['paused_ms'])} pause",
+            )
         async with async_playwright() as p:
             context = await _launch_firefox_context(p, cfg)
             try:
@@ -3440,7 +3568,16 @@ async def run_palazzo_seat_sweep(
                         await asyncio.sleep(backoff_s)
                         continue
 
-                    sleep_s = compute_triangular_jitter_seconds(min_wake_seconds, max_wake_seconds, poll_count=attempt)
+                    jitter_s = compute_triangular_jitter_seconds(min_wake_seconds, max_wake_seconds, poll_count=attempt)
+                    if not due_shows:
+                        rs = store.get_resume_state(_now_ms())
+                        nd_ms = rs.get("next_due_in_ms")
+                        if nd_ms is not None:
+                            sleep_s = min(jitter_s, max(30.0, (nd_ms / 1000.0) + 5.0))
+                        else:
+                            sleep_s = jitter_s
+                    else:
+                        sleep_s = jitter_s
                     logger.info("[SEAT] Sleeping %.1fs before next Palazzo sweep wake...", sleep_s)
                     await asyncio.sleep(sleep_s)
             finally:

@@ -63,6 +63,8 @@ class SeatTimelineStoreTest {
     private fun makeTimelineJson(
         showKey: String = "dune-part-three|pvr-palazzo|2026-12-20|19:45|IMAX 2D",
         movieName: String = "Dune: Part Three",
+        showDate: String = "2026-12-20",
+        showTime: String = "07:45 PM",
         capturedAtMs: Long = 1_797_300_000_000L,
         eventType: String = "PRIME_ROW_OPENED",
         seatIds: List<String> = listOf("H12", "H13"),
@@ -74,8 +76,8 @@ class SeatTimelineStoreTest {
             .put("theatre_name", "PVR Palazzo, Nexus Vijaya Mall")
             .put("movie_name", movieName)
             .put("format_label", "IMAX 2D")
-            .put("show_date", "2026-12-20")
-            .put("show_time", "07:45 PM")
+            .put("show_date", showDate)
+            .put("show_time", showTime)
             .put("captured_at_ms", capturedAtMs)
             .put("open_count", 2)
             .put("booked_count", 4)
@@ -182,19 +184,38 @@ class SeatTimelineStoreTest {
         tempFile.deleteOnExit()
         try {
             val base = 1_797_300_000_000L
-            // Insert MAX_SHOWS + 2 distinct shows -> cap at MAX_SHOWS (24), keeping newest 24.
-            val totalShows = SeatTimelineStore.MAX_SHOWS + 2
+            // Insert 32 active shows -> ALL 32 retained (no hard count cap).
+            val totalShows = 32
             for (i in 0 until totalShows) {
                 SeatTimelineStore.ingestIntoFile(
                     tempFile,
-                    makeTimelineJson(showKey = "show-$i", capturedAtMs = base + i * 1000L),
+                    makeTimelineJson(showKey = "show-$i", showDate = "2026-12-20", capturedAtMs = base + i * 1000L),
                     nowMs = base + i * 1000L
                 )
             }
-            val showsAfterTrim = SeatTimelineStore.listShowsFromFile(tempFile)
-            assertEquals(SeatTimelineStore.MAX_SHOWS, showsAfterTrim.size)
-            assertEquals("show-${totalShows - 1}", showsAfterTrim.first().showKey)
-            assertFalse(showsAfterTrim.any { it.showKey == "show-0" || it.showKey == "show-1" })
+            val showsAfterAll = SeatTimelineStore.listShowsFromFile(tempFile)
+            assertEquals(totalShows, showsAfterAll.size)
+            assertEquals("show-${totalShows - 1}", showsAfterAll.first().showKey)
+
+            // Insert a stale show whose showDate is > 7 days before nowMs -> pruned on ingest.
+            SeatTimelineStore.ingestIntoFile(
+                tempFile,
+                makeTimelineJson(showKey = "stale-show", showDate = "2026-12-01", capturedAtMs = base + 50_000L),
+                nowMs = base + 50_000L
+            )
+            val showsAfterPrune = SeatTimelineStore.listShowsFromFile(tempFile)
+            assertEquals(totalShows, showsAfterPrune.size)
+            assertFalse(showsAfterPrune.any { it.showKey == "stale-show" })
+
+            // Verify show chip label & short timestamp formatting (no year, 12-hour AM/PM).
+            assertEquals("23 Dec", SeatTimelineStore.formatShortShowDate("2026-12-23"))
+            assertEquals("7:45 PM", SeatTimelineStore.formatShortShowTime("19:45"))
+            assertEquals("7:45 PM", SeatTimelineStore.formatShortShowTime("07:45 PM"))
+            assertEquals("23 Dec • 7:45 PM", SeatTimelineStore.formatShowChipLabel("2026-12-23", "19:45"))
+            val dec20_1730IstMs = java.time.ZonedDateTime.of(
+                2026, 12, 20, 17, 30, 0, 0, java.time.ZoneId.of("Asia/Kolkata")
+            ).toInstant().toEpochMilli()
+            assertEquals("20 Dec, 5:30 PM", SeatTimelineStore.formatIstTimestamp(dec20_1730IstMs))
 
             // Insert 95 frames + distinct events on show-9 -> cap at 80 frames / 60 events.
             for (f in 1..95) {
@@ -357,9 +378,9 @@ class SeatTimelineStoreTest {
     @Test
     fun aggregatesMultiEventFramesWithPriorityRankReadsExplicitPrimeReopensAndCachesImmutably() {
         SeatTimelineStore.clearCacheForTesting()
-        val t0 = 1_797_300_000_000L // 2026-12-15 08:50:00 IST
+        val t0 = 1_797_300_000_000L // 2026-12-15 07:30:00 IST
         val formatted = SeatTimelineStore.formatIstTimestamp(t0)
-        assertTrue("Expected IST suffix, got $formatted", formatted.endsWith(" IST"))
+        assertEquals("15 Dec, 7:30 AM", formatted)
         assertEquals("—", SeatTimelineStore.formatIstTimestamp(0L))
 
         val multiObj = makeTimelineJson(capturedAtMs = t0, includeGrid = false)

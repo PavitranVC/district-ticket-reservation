@@ -325,7 +325,7 @@ class SeatTrendsActivity : AppCompatActivity() {
             val chip = Button(this).apply {
                 isAllCaps = false
                 textSize = 12f
-                text = "${show.showDate} • ${show.showTime}"
+                text = SeatTimelineStore.formatShowChipLabel(show.showDate, show.showTime)
                 setPadding((12 * density).toInt(), (6 * density).toInt(), (12 * density).toInt(), (6 * density).toInt())
                 setTextColor(if (active) Color.parseColor("#0F1219") else Color.parseColor("#CBD5E1"))
                 background = GradientDrawable().apply {
@@ -372,13 +372,20 @@ class SeatTrendsActivity : AppCompatActivity() {
 
         val deltaSummary = "+${fr.deltaOpen} open / -${fr.deltaBooked} booked"
         val detail = SpannableStringBuilder()
+        if (currentFrameIdx > 0) {
+            val gapMs = fr.capturedAtMs - frames[currentFrameIdx - 1].capturedAtMs
+            if (gapMs >= SeatTimelineStore.PAUSE_GAP_THRESHOLD_MS) {
+                detail.append("Paused ${SeatTimelineStore.formatDuration(gapMs)} • ")
+            }
+        }
         if (fr.dotLabel.isNotEmpty()) {
+            val dotStart = detail.length
             val dotStr = "● ${fr.dotLabel}"
             detail.append(dotStr)
             detail.setSpan(
                 ForegroundColorSpan(SeatTimelineStore.dotColorForEvent(fr.dotEventType)),
-                0,
-                dotStr.length,
+                dotStart,
+                dotStart + dotStr.length,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
             detail.append(" • ")

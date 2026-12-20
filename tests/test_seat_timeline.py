@@ -1636,3 +1636,152 @@ class TestButtonOnlyClickFallback:
         assert res4.status == "CAPTCHA_PAUSE"
         assert len(ntfy_sent) == 1
         assert "CAPTCHA" in ntfy_sent[0].headers["Title"]
+
+
+class TestResumeStatePauseGapsAndFormatting:
+    def test_short_formatting_and_ist_timestamp_no_year(self) -> None:
+        from datetime import datetime
+        from src.seat_timeline import (
+            IST,
+            format_ist_ms,
+            format_short_show_date,
+            format_short_show_time,
+            format_seat_timeline_summary,
+        )
+
+        assert format_short_show_date("2026-12-23") == "23 Dec"
+        assert format_short_show_date("invalid") == "invalid"
+        assert format_short_show_time("19:45") == "7:45 PM"
+        assert format_short_show_time("07:45 PM") == "7:45 PM"
+        assert format_short_show_time("00:15") == "12:15 AM"
+
+        ms = int(datetime(2026, 12, 20, 17, 30, 3, tzinfo=IST).timestamp() * 1000)
+        assert format_ist_ms(ms) == "20 Dec, 5:30:03 PM"
+
+        with SeatTimelineStore(":memory:") as store:
+            sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-23", "19:45", "IMAX 2D")
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-23", show_time="19:45",
+                raw_seats=[_make_seat("H1", "H", 1, state=STATE_OPEN)],
+                captured_at_ms=ms,
+            )
+            summary = format_seat_timeline_summary(store)
+            assert "23 Dec 7:45 PM" in summary
+            assert "2026-12-23" not in summary
+
+    def test_resume_state_pause_gap_labels_and_smart_cooldown_sleep(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src import seat_timeline
+        from src.seat_timeline import PAUSE_GAP_THRESHOLD_MS
+
+        db = tmp_path / "resume_v29.db"
+        t0 = 1_797_700_000_000  # ~2026-12-19
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-23", "19:45", "IMAX 2D")
+        with SeatTimelineStore(db) as store:
+            empty_rs = store.get_resume_state(now_ms=t0)
+            assert empty_rs["show_count"] == 0
+            assert empty_rs["last_activity_ms"] is None
+            assert empty_rs["paused_ms"] is None
+            assert empty_rs["next_due_in_ms"] is None
+
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-23", show_time="19:45",
+                raw_seats=[_make_seat("H1", "H", 1, state=STATE_OPEN)],
+                captured_at_ms=t0,
+            )
+            # Second frame 90m later triggers Paused 1h 30m label.
+            t1 = t0 + 90 * 60_000
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-23", show_time="19:45",
+                raw_seats=[_make_seat("H1", "H", 1, state=STATE_BOOKED)],
+                captured_at_ms=t1,
+            )
+            payload = store.export_report_payload(selected_show_key=sk)
+            frames = payload["shows"][0]["frames"]
+            assert frames[0]["gapFromPrevMs"] == 0
+            assert frames[0]["pausedGapLabel"] == ""
+            assert frames[1]["gapFromPrevMs"] == 90 * 60_000
+            assert frames[1]["pausedGapLabel"] == "Paused 1h 30m"
+
+            rs = store.get_resume_state(now_ms=t1 + 60_000)
+            assert rs["show_count"] == 1
+            assert rs["last_activity_ms"] == t1
+            assert rs["paused_ms"] == 60_000
+            assert rs["next_due_in_ms"] is not None and rs["next_due_in_ms"] > 0
+
+        # Verify smart cooldown sleep + RESUME sweep_runs entry when paused >= 45m.
+        sleep_calls: list[float] = []
+        now_box = {"ms": t1 + PAUSE_GAP_THRESHOLD_MS + 10_000}
+
+        class _FakeCtx:
+            async def close(self) -> None:
+                pass
+
+        class _FakePW:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *_a):
+                return False
+
+        async def _fake_launch(_p, _cfg):
+            return _FakeCtx()
+
+        async def _fake_page(_ctx, _cfg):
+            return object()
+
+        async def _fake_discover(_page, _cfg):
+            return "https://www.district.in/movies/dune-3-MV207332"
+
+        async def _fake_collect(_page, _cfg, _url):
+            return 1, [{"show_key": sk, "theatre_name": "PVR Palazzo", "movie_name": "Dune 3",
+                        "format_label": "IMAX 2D", "show_date": "2026-12-23", "show_time": "19:45",
+                        "seat_url": "", "is_available": "1"}]
+
+        async def _fake_sleep(secs: float) -> None:
+            sleep_calls.append(secs)
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(seat_timeline, "_now_ms", lambda: now_box["ms"])
+        monkeypatch.setattr(seat_timeline, "async_playwright", lambda: _FakePW())
+        monkeypatch.setattr(seat_timeline, "_launch_firefox_context", _fake_launch)
+        monkeypatch.setattr(seat_timeline, "_get_primary_page", _fake_page)
+        monkeypatch.setattr(seat_timeline, "_discover_movie_url", _fake_discover)
+        monkeypatch.setattr(seat_timeline, "_collect_palazzo_show_links", _fake_collect)
+        monkeypatch.setattr(seat_timeline, "filter_and_prioritize_palazzo_shows", lambda *_a, **_k: [])
+        monkeypatch.setattr(seat_timeline, "compute_triangular_jitter_seconds", lambda *_a, **_k: 900.0)
+        monkeypatch.setattr(seat_timeline.asyncio, "sleep", _fake_sleep)
+        # Put show just 90s away from being due so smart sleep picks ~95s instead of 900s!
+        with SeatTimelineStore(db) as store:
+            store.get_resume_state = lambda now_ms=None: {
+                "show_count": 1, "last_activity_ms": t1,
+                "paused_ms": PAUSE_GAP_THRESHOLD_MS + 10_000, "next_due_in_ms": 90_000,
+            }
+            orig_cls = seat_timeline.SeatTimelineStore
+
+        # Run via monkeypatched get_resume_state on class
+        monkeypatch.setattr(
+            seat_timeline.SeatTimelineStore,
+            "get_resume_state",
+            lambda self, now_ms=None: {
+                "show_count": 1, "last_activity_ms": t1,
+                "paused_ms": PAUSE_GAP_THRESHOLD_MS + 10_000, "next_due_in_ms": 90_000,
+            },
+        )
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=False))
+
+        assert len(sleep_calls) == 1
+        assert sleep_calls[0] == pytest.approx(95.0, abs=0.5)
+        with orig_cls(db) as store:
+            row = store._conn.execute(
+                "SELECT status, note FROM sweep_runs WHERE status = 'RESUME' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert row is not None
+            assert "Resumed after" in row["note"]

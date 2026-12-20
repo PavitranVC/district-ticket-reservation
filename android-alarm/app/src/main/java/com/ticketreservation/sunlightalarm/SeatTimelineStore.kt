@@ -13,10 +13,11 @@ import java.util.Collections
 import java.util.Locale
 
 /**
- * Bounded local store for PC -> Phone E2E-encrypted `SEAT_TIMELINE_UPDATE` telemetry.
+ * Local store for PC -> Phone E2E-encrypted `SEAT_TIMELINE_UPDATE` telemetry.
  *
- * Keeps at most [MAX_SHOWS] Palazzo shows, [MAX_FRAMES_PER_SHOW] keyframes per show,
- * and [MAX_EVENTS_PER_SHOW] events per show in app-private storage (`filesDir`).
+ * Retains all active/upcoming Palazzo shows using age-based pruning (shows older
+ * than 7 days past `showDate` are pruned), keeping at most [MAX_FRAMES_PER_SHOW]
+ * keyframes and [MAX_EVENTS_PER_SHOW] events per show in app-private storage (`filesDir`).
  */
 object SeatTimelineStore {
 
@@ -24,10 +25,12 @@ object SeatTimelineStore {
     const val ACTION_TIMELINE_UPDATED = "com.ticketreservation.sunlightalarm.TIMELINE_UPDATED"
     const val STORE_FILENAME = "seat_timeline_store.json"
 
-    const val MAX_SHOWS = 24
+    const val SHOW_RETENTION_DAYS = 7L
+    const val UNPARSEABLE_SHOW_RETENTION_MS = 14L * 24L * 60L * 60L * 1000L
+    const val COOLDOWN_RETENTION_MS = 24L * 60L * 60L * 1000L
+    const val PAUSE_GAP_THRESHOLD_MS = 45L * 60L * 1000L
     const val MAX_FRAMES_PER_SHOW = 80
     const val MAX_EVENTS_PER_SHOW = 60
-    const val MAX_COOLDOWN_ENTRIES = 16
     const val PRIME_ALERT_COOLDOWN_MS = 30L * 60L * 1000L
 
     const val STATE_OPEN = 0
@@ -49,7 +52,14 @@ object SeatTimelineStore {
     private val ROW_PREFIX_REGEX = Regex("""^([A-Za-z]{1,3})\d""")
     private val IST_ZONE: ZoneId = ZoneId.of("Asia/Kolkata")
     private val IST_TIMESTAMP_FORMATTER: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).withZone(IST_ZONE)
+        DateTimeFormatter.ofPattern("d MMM, h:mm a", Locale.US).withZone(IST_ZONE)
+    private val SHORT_DATE_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("d MMM", Locale.US)
+    private val SHORT_TIME_12H_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("h:mm a", Locale.US)
+    private val ISO_DATE_REGEX = Regex("""^(\d{4})-(\d{2})-(\d{2})$""")
+    private val TIME_24_REGEX = Regex("""^(\d{1,2}):(\d{2})$""")
+    private val TIME_12_REGEX = Regex("""^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$""")
     private const val MAX_CACHED_FILES = 4
     private val storeLock = Any()
     private val snapshotCache = object : LinkedHashMap<String, CachedStore>(MAX_CACHED_FILES, 0.75f, true) {
@@ -201,6 +211,51 @@ object SeatTimelineStore {
     fun formatIstTimestamp(epochMs: Long): String {
         if (epochMs <= 0L) return "—"
         return IST_TIMESTAMP_FORMATTER.format(Instant.ofEpochMilli(epochMs))
+    }
+
+    fun formatShortShowDate(rawDate: String): String {
+        val clean = rawDate.trim()
+        val m = ISO_DATE_REGEX.matchEntire(clean) ?: return clean
+        return try {
+            val d = java.time.LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+            SHORT_DATE_FORMATTER.format(d)
+        } catch (_: Exception) {
+            clean
+        }
+    }
+
+    fun formatShortShowTime(rawTime: String): String {
+        val clean = rawTime.trim()
+        val m12 = TIME_12_REGEX.matchEntire(clean)
+        if (m12 != null) {
+            val h = m12.groupValues[1].toIntOrNull() ?: return clean
+            val min = m12.groupValues[2].toIntOrNull() ?: return clean
+            if (h in 1..12 && min in 0..59) {
+                val ampm = m12.groupValues[3].uppercase(Locale.US)
+                return String.format(Locale.US, "%d:%02d %s", h, min, ampm)
+            }
+            return clean
+        }
+        val m24 = TIME_24_REGEX.matchEntire(clean)
+        if (m24 != null) {
+            return try {
+                val t = java.time.LocalTime.of(m24.groupValues[1].toInt(), m24.groupValues[2].toInt())
+                SHORT_TIME_12H_FORMATTER.format(t)
+            } catch (_: Exception) {
+                clean
+            }
+        }
+        return clean
+    }
+
+    fun formatShowChipLabel(showDate: String, showTime: String): String {
+        val d = formatShortShowDate(showDate)
+        val t = formatShortShowTime(showTime)
+        return when {
+            d.isNotEmpty() && t.isNotEmpty() -> "$d • $t"
+            d.isNotEmpty() -> d
+            else -> t
+        }
     }
 
     fun formatDuration(ms: Long?): String {
@@ -473,7 +528,8 @@ object SeatTimelineStore {
             primeReopenedSeats = emptyList(),
             shouldPostSilentPrimeNotif = false
         )
-        val showTitle = "${parsed.movieName} (${parsed.showDate} ${parsed.showTime})".trim()
+        val chipLabel = formatShowChipLabel(parsed.showDate, parsed.showTime)
+        val showTitle = if (chipLabel.isNotEmpty()) "${parsed.movieName} ($chipLabel)".trim() else parsed.movieName.trim()
 
         synchronized(storeLock) {
             val cached = getOrLoadCachedLocked(file)
@@ -511,7 +567,7 @@ object SeatTimelineStore {
                 events = mergedEvents
             )
             nextShows[parsed.showKey] = updatedRecord
-            trimShowsLocked(nextShows)
+            trimShowsLocked(nextShows, nowMs)
 
             var postSilentNotif = false
             if (parsed.primeReopenedSeats.isNotEmpty()) {
@@ -519,9 +575,9 @@ object SeatTimelineStore {
                 if (lastNotifMs <= 0L || (nowMs - lastNotifMs) >= PRIME_ALERT_COOLDOWN_MS) {
                     postSilentNotif = true
                     nextCooldowns[parsed.showKey] = nowMs
-                    trimCooldownsLocked(nextCooldowns)
                 }
             }
+            trimCooldownsLocked(nextCooldowns, nowMs)
 
             val nextSnapshot = StoreSnapshot(
                 shows = Collections.unmodifiableMap(nextShows),
@@ -578,17 +634,45 @@ object SeatTimelineStore {
         return if (sorted.size > MAX_EVENTS_PER_SHOW) sorted.take(MAX_EVENTS_PER_SHOW) else sorted
     }
 
-    private fun trimShowsLocked(shows: MutableMap<String, ShowTimelineRecord>) {
-        while (shows.size > MAX_SHOWS) {
-            val oldestKey = shows.values.minByOrNull { it.lastUpdatedMs }?.showKey ?: break
-            shows.remove(oldestKey)
+    private fun trimShowsLocked(
+        shows: MutableMap<String, ShowTimelineRecord>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val todayIst = Instant.ofEpochMilli(nowMs).atZone(IST_ZONE).toLocalDate()
+        val it = shows.entries.iterator()
+        while (it.hasNext()) {
+            val rec = it.next().value
+            val m = ISO_DATE_REGEX.matchEntire(rec.showDate.trim())
+            val expired = if (m != null) {
+                try {
+                    val showDay = java.time.LocalDate.of(
+                        m.groupValues[1].toInt(),
+                        m.groupValues[2].toInt(),
+                        m.groupValues[3].toInt()
+                    )
+                    java.time.temporal.ChronoUnit.DAYS.between(showDay, todayIst) > SHOW_RETENTION_DAYS
+                } catch (_: Exception) {
+                    (nowMs - rec.lastUpdatedMs) > UNPARSEABLE_SHOW_RETENTION_MS
+                }
+            } else {
+                (nowMs - rec.lastUpdatedMs) > UNPARSEABLE_SHOW_RETENTION_MS
+            }
+            if (expired) {
+                it.remove()
+            }
         }
     }
 
-    private fun trimCooldownsLocked(cooldowns: MutableMap<String, Long>) {
-        while (cooldowns.size > MAX_COOLDOWN_ENTRIES) {
-            val oldestKey = cooldowns.entries.minByOrNull { it.value }?.key ?: break
-            cooldowns.remove(oldestKey)
+    private fun trimCooldownsLocked(
+        cooldowns: MutableMap<String, Long>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        val it = cooldowns.entries.iterator()
+        while (it.hasNext()) {
+            val ts = it.next().value
+            if ((nowMs - ts) > COOLDOWN_RETENTION_MS) {
+                it.remove()
+            }
         }
     }
 
