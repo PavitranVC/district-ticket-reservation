@@ -248,8 +248,16 @@
         matcher.matchMovieTitle(candidateText, config.movieNames) ||
         matcher.matchMovieTitle(href.replace(/-/g, " "), config.movieNames)
       ) {
-        const full = href.startsWith("http") ? href : new URL(href, window.location.origin).href;
-        return rewriteMovieUrlForCity(full, citySlug);
+        let full = "";
+        try {
+          full = href.startsWith("http") ? new URL(href).href : new URL(href, window.location.origin).href;
+        } catch (_) {
+          continue;
+        }
+        if (theatresMod && typeof theatresMod.isDistrictUrl === "function" && !theatresMod.isDistrictUrl(full)) {
+          continue;
+        }
+        return rewriteMovieUrlForCity(full, citySlug) || null;
       }
     }
     return null;
@@ -448,25 +456,40 @@
     return "";
   }
 
+  function dedupeFormatTokens(text) {
+    const cleaned = cleanSpace(text);
+    if (!cleaned) return "";
+    const seen = new Set();
+    const out = [];
+    for (const token of cleaned.split(" ")) {
+      const key = token.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(token);
+      }
+    }
+    return out.join(" ");
+  }
+
   function resolveFormatText(block, row, timeMatch, activeFormatPill) {
-    const rawWithoutTime = cleanSpace(
+    const rawWithoutTime = dedupeFormatTokens(
       cleanSpace(block.innerText).replace(timeMatch[0], "").replace(STATUS_NOISE_RE, "")
     );
     if (CORE_FORMAT_TOKEN_RE.test(rawWithoutTime)) {
       return rawWithoutTime;
     }
 
-    const ariaWithoutTime = cleanSpace(
+    const ariaWithoutTime = dedupeFormatTokens(
       (block.getAttribute("aria-label") || "").replace(timeMatch[0], "").replace(STATUS_NOISE_RE, "")
     );
     if (CORE_FORMAT_TOKEN_RE.test(ariaWithoutTime)) {
-      return [ariaWithoutTime, rawWithoutTime].filter(Boolean).join(" ").trim();
+      return dedupeFormatTokens([ariaWithoutTime, rawWithoutTime].filter(Boolean).join(" "));
     }
 
     const localFormat = findLocalFormatContext(block, row);
     const contextFormat = localFormat || activeFormatPill || "";
     if (contextFormat) {
-      return cleanSpace([contextFormat, rawWithoutTime].filter(Boolean).join(" "));
+      return dedupeFormatTokens([contextFormat, rawWithoutTime].filter(Boolean).join(" "));
     }
 
     return rawWithoutTime;
@@ -900,9 +923,6 @@
           clickedInterstitials.add(acceptOrSkip);
           acceptOrSkip.click();
           continue;
-        }
-        if (isCheckoutUrl || hasCheckoutUi) {
-          return { ok: true, checkoutUrl: url };
         }
         return null;
       }
@@ -1347,6 +1367,11 @@
             return Promise.resolve({ ok: false, played: false });
           }
           const ctx = new Ctor();
+          const closeCtx = () => {
+            try {
+              Promise.resolve(ctx.close()).catch(() => {});
+            } catch (_) {}
+          };
           const playNotes = () => {
             const freqs = [523.25, 659.25, 783.99, 1046.5];
             const base = ctx.currentTime || 0;
@@ -1364,19 +1389,23 @@
               osc.start(t);
               osc.stop(t + 0.36);
             }
-            const tmr = setTimeout(() => {
-              try { ctx.close(); } catch (_) {}
-            }, 1200);
+            const tmr = setTimeout(closeCtx, 1200);
             if (tmr && typeof tmr.unref === "function") tmr.unref();
           };
           if (ctx.state === "suspended" && typeof ctx.resume === "function") {
             return ctx.resume()
               .then(() => {
-                if (ctx.state === "suspended") return { ok: false, played: false };
+                if (ctx.state === "suspended") {
+                  closeCtx();
+                  return { ok: false, played: false };
+                }
                 playNotes();
                 return { ok: true, played: true };
               })
-              .catch(() => ({ ok: false, played: false }));
+              .catch(() => {
+                closeCtx();
+                return { ok: false, played: false };
+              });
           }
           playNotes();
           return Promise.resolve({ ok: true, played: true });

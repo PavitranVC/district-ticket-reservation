@@ -73,7 +73,7 @@ object RemoteCommandSender {
         require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
             "Remote command ntfy server URL must use https://: $server"
         }
-        val cleanTopic = commandTopic.trim().trimStart('/')
+        val cleanTopic = TopicSanitizer.sanitize(commandTopic, fallback = "")
         require(cleanTopic.isNotEmpty()) { "Command topic cannot be blank." }
         val encodedTopic = URLEncoder.encode(cleanTopic, "UTF-8").replace("+", "%20")
         return "$cleanServer/$encodedTopic"
@@ -108,7 +108,7 @@ object RemoteCommandSender {
             return RemoteCommandResult(false, 0, cmd.trim(), commandTopic.trim(), e.message ?: "Invalid command")
         }
 
-        val cleanTopic = commandTopic.trim().trimStart('/')
+        val cleanTopic = TopicSanitizer.sanitize(commandTopic, fallback = "")
         val urlString = try {
             buildCommandUrl(server, cleanTopic)
         } catch (e: IllegalArgumentException) {

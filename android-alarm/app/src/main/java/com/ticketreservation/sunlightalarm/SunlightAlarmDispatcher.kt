@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +70,19 @@ object SunlightAlarmDispatcher {
             setBypassDnd(true)
         }
         nm.createNotificationChannel(alarmChannel)
+
+        val trendsChannel = NotificationChannel(
+            NtfyListenerService.SEAT_TRENDS_CHANNEL_ID,
+            "Palazzo Seat Trends (Silent)",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Silent default-priority Palazzo prime row reopen updates"
+            setSound(null, null)
+            enableVibration(false)
+            setBypassDnd(false)
+            setShowBadge(true)
+        }
+        nm.createNotificationChannel(trendsChannel)
     }
 
     private fun ensureSeededLocked(appContext: Context) {
@@ -97,6 +111,7 @@ object SunlightAlarmDispatcher {
         sourceLabel: String = "ntfy"
     ): NtfyAlarmPayload? {
         val appContext = context.applicationContext
+        var timelineUpdate: JSONObject? = null
         val payload = synchronized(stateLock) {
             ensureSeededLocked(appContext)
             val remotePin = AlarmPreferences.getRemotePin(appContext)
@@ -112,18 +127,41 @@ object SunlightAlarmDispatcher {
                 strictV2Only = strictV2Only,
                 expectedTopic = topic,
                 expectedChannel = "ntfy-alert",
-                onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(appContext, nonce) }
-            ) ?: return null
+                requireContextBinding = strictV2Only,
+                onVerifiedNonce = { nonce -> AlarmPreferences.recordSeenNonce(appContext, nonce) },
+                onTimelineUpdate = { msgId, obj ->
+                    if (msgId.isBlank() || !seenIds.contains(msgId)) {
+                        if (msgId.isNotBlank()) {
+                            seenIds.add(msgId)
+                            trimSeenIdsLocked()
+                            AlarmPreferences.recordAlertId(appContext, msgId)
+                        }
+                        timelineUpdate = obj
+                    }
+                }
+            )
+            if (parsed == null) {
+                return@synchronized null
+            }
 
             if (parsed.id.isNotBlank()) {
                 if (seenIds.contains(parsed.id)) {
-                    return null
+                    return@synchronized null
                 }
                 seenIds.add(parsed.id)
                 trimSeenIdsLocked()
                 AlarmPreferences.recordAlertId(appContext, parsed.id)
             }
             parsed
+        }
+
+        val capturedTimeline = timelineUpdate
+        if (capturedTimeline != null) {
+            handleTimelineUpdate(appContext, capturedTimeline, sourceLabel)
+            return null
+        }
+        if (payload == null) {
+            return null
         }
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
@@ -139,10 +177,11 @@ object SunlightAlarmDispatcher {
         sourceLabel: String = "ntfy FCM Bridge"
     ): NtfyAlarmPayload? {
         val appContext = context.applicationContext
+        var timelineUpdate: JSONObject? = null
         val payload = synchronized(stateLock) {
             ensureSeededLocked(appContext)
             val authKey = AlarmPreferences.getAuthKey(appContext)
-            if (authKey.isEmpty()) return null
+            if (authKey.isEmpty()) return@synchronized null
             val strictV2Only = AlarmPreferences.isStrictV2Only(appContext)
             val topic = AlarmPreferences.getTopic(appContext)
             val verification = CryptoAuth.verifyEnvelope(
@@ -152,15 +191,21 @@ object SunlightAlarmDispatcher {
                 maxClockSkewMs = maxClockSkewMs,
                 strictV2Only = strictV2Only,
                 expectedTopic = topic,
-                expectedChannel = "ntfy-alert"
+                expectedChannel = "ntfy-alert",
+                requireContextBinding = strictV2Only
             )
-            if (!verification.valid || verification.payload == null) return null
+            if (!verification.valid || verification.payload == null) return@synchronized null
             AlarmPreferences.recordSeenNonce(appContext, verification.nonce)
 
             val payloadObj = verification.payload
-            if (payloadObj.has("cmd")) return null
-            if (payloadObj.optString("type", "").equals("REMOTE_STATUS", ignoreCase = true)) {
-                return null
+            if (payloadObj.has("cmd")) return@synchronized null
+            val payloadType = payloadObj.optString("type", "").trim()
+            if (payloadType.equals("REMOTE_STATUS", ignoreCase = true)) {
+                return@synchronized null
+            }
+            if (SeatTimelineStore.isTimelineUpdateType(payloadType)) {
+                timelineUpdate = payloadObj
+                return@synchronized null
             }
 
             val title = payloadObj.optString("title", "").trim().ifBlank { "Ticket Alert" }
@@ -183,10 +228,91 @@ object SunlightAlarmDispatcher {
             )
         }
 
+        val capturedTimeline = timelineUpdate
+        if (capturedTimeline != null) {
+            handleTimelineUpdate(appContext, capturedTimeline, sourceLabel)
+            return null
+        }
+        if (payload == null) {
+            return null
+        }
+
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(appContext, "Last alert ($ts via $sourceLabel): ${payload.title}")
         triggerSilentSunlightAlarm(appContext, payload)
         return payload
+    }
+
+    private fun handleTimelineUpdate(
+        appContext: Context,
+        payloadObj: JSONObject,
+        sourceLabel: String
+    ) {
+        val outcome = try {
+            SeatTimelineStore.ingestUpdate(appContext, payloadObj)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist SEAT_TIMELINE_UPDATE", e)
+            return
+        }
+        if (!outcome.accepted) {
+            if (outcome.throttled) {
+                Log.d(TAG, "Throttled SEAT_TIMELINE_UPDATE for ${outcome.showKey} per sync window")
+            }
+            return
+        }
+        val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        AlarmPreferences.setLastEvent(
+            appContext,
+            "Seat trend ($ts via $sourceLabel): ${outcome.showTitle}"
+        )
+        appContext.sendBroadcast(
+            Intent(SeatTimelineStore.ACTION_TIMELINE_UPDATED)
+                .setPackage(appContext.packageName)
+                .putExtra(SeatTrendsActivity.EXTRA_SHOW_KEY, outcome.showKey)
+        )
+        appContext.sendBroadcast(
+            Intent(NtfyListenerService.ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+        )
+        if (outcome.shouldPostSilentPrimeNotif) {
+            postSilentPrimeRowNotification(appContext, outcome)
+        }
+    }
+
+    private fun postSilentPrimeRowNotification(
+        appContext: Context,
+        outcome: SeatTimelineStore.TimelineIngestOutcome
+    ) {
+        ensureNotificationChannels(appContext)
+        val openTrendsIntent = Intent(appContext, SeatTrendsActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(SeatTrendsActivity.EXTRA_SHOW_KEY, outcome.showKey)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            appContext,
+            NtfyListenerService.NOTIFICATION_ID_TRENDS,
+            openTrendsIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val seatsPreview = outcome.primeReopenedSeats.take(8).joinToString(", ") +
+            if (outcome.primeReopenedSeats.size > 8) " (+${outcome.primeReopenedSeats.size - 8})" else ""
+        val notification = NotificationCompat.Builder(appContext, NtfyListenerService.SEAT_TRENDS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_sun_alarm)
+            .setContentTitle("Prime Row Open: ${outcome.showTitle}")
+            .setContentText("H/F/I seats available: $seatsPreview (tap for trends)")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setSilent(true)
+            .setSound(null)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+        try {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(outcome.showKey, NtfyListenerService.NOTIFICATION_ID_TRENDS, notification)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to post silent prime row notification", e)
+        }
     }
 
     fun triggerBridgeAlarm(

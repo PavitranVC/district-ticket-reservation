@@ -207,7 +207,13 @@ class MotoG54SimulationTest {
             .put("priority", "urgent")
             .put("tags", JSONArray(listOf("rotating_light", "ticket")))
             .put("click", "https://www.district.in/checkout/doze-catch")
-        val signedEnvelope = CryptoAuth.signEnvelope(inner, secret = authKey, nowMs = alertTimeMs)
+        val signedEnvelope = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            nowMs = alertTimeMs,
+            topic = "district-palazzo-dune3-chennai-alert",
+            channel = "ntfy-alert"
+        )
 
         val ndjsonPayload = listOf(
             """{"id":"op1","event":"open","topic":"district-palazzo-dune3-chennai-alert"}""",

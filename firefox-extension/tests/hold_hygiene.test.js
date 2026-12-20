@@ -162,6 +162,17 @@ describe("checkout hold state detection (BOOKED vs EXPIRED vs ACTIVE)", () => {
       }).state,
       "EXPIRED"
     );
+
+    // External payment gateway with /order-summary in path must NOT falsely mark BOOKED
+    assert.equal(
+      holdHygiene.evaluateCheckoutHoldState({
+        url: "https://api.razorpay.com/v1/checkout/order-summary",
+        bodyText: "Processing UPI payment",
+        nowMs: 1000,
+        holdDeadlineAtMs: 500000
+      }).state,
+      "EXTERNAL_PAYMENT"
+    );
   });
 });
 
@@ -288,7 +299,7 @@ describe("remote command cryptographic verification and status summary formattin
     const encryptedStop = await cryptoAuth.signEnvelope(
       { cmd: "stop", source: "android" },
       authKey,
-      { nowMs: now }
+      { nowMs: now, topic: "dune-cmd", channel: "remote-cmd" }
     );
     assert.equal(encryptedStop.includes("stop"), false);
     const validSse = JSON.stringify({
@@ -300,7 +311,9 @@ describe("remote command cryptographic verification and status summary formattin
     });
     const parsed = await holdHygiene.parseAndValidateRemoteCommand(validSse, authKey, {
       replayCache,
-      nowMs: now + 1000
+      nowMs: now + 1000,
+      expectedTopic: "dune-cmd",
+      expectedChannel: "remote-cmd"
     });
     assert.equal(parsed.valid, true);
     assert.equal(parsed.cmd, "STOP");
@@ -309,17 +322,37 @@ describe("remote command cryptographic verification and status summary formattin
     // Replaying exact same SSE command must fail
     const replayed = await holdHygiene.parseAndValidateRemoteCommand(validSse, authKey, {
       replayCache,
-      nowMs: now + 2000
+      nowMs: now + 2000,
+      expectedTopic: "dune-cmd",
+      expectedChannel: "remote-cmd"
     });
     assert.equal(replayed.valid, false);
     assert.match(replayed.reason, /Replay/i);
 
     for (const cmd of ["PAUSE", "RESUME", "STATUS"]) {
-      const signedCmd = await cryptoAuth.signEnvelope({ cmd, source: "android" }, authKey, { nowMs: now });
-      const ok = await holdHygiene.parseAndValidateRemoteCommand(signedCmd, authKey, { nowMs: now });
+      const signedCmd = await cryptoAuth.signEnvelope(
+        { cmd, source: "android" },
+        authKey,
+        { nowMs: now, topic: "dune-cmd", channel: "remote-cmd" }
+      );
+      const ok = await holdHygiene.parseAndValidateRemoteCommand(signedCmd, authKey, {
+        nowMs: now,
+        expectedTopic: "dune-cmd",
+        expectedChannel: "remote-cmd"
+      });
       assert.equal(ok.valid, true);
       assert.equal(ok.cmd, cmd);
     }
+
+    // Unbound v2 envelope (missing ctx) must be rejected by default for dtk_ master keys
+    const unboundCmd = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, authKey, { nowMs: now });
+    const unboundRejected = await holdHygiene.parseAndValidateRemoteCommand(unboundCmd, authKey, {
+      nowMs: now,
+      expectedTopic: "dune-cmd",
+      expectedChannel: "remote-cmd"
+    });
+    assert.equal(unboundRejected.valid, false);
+    assert.match(unboundRejected.reason, /context binding/i);
 
     // Legacy v1 PIN envelope still accepted cleanly for backward compatibility
     const legacyV1Stop = await cryptoAuth.signEnvelope(
@@ -352,9 +385,16 @@ describe("remote command cryptographic verification and status summary formattin
     const signedWithPlainPin = await cryptoAuth.signEnvelope(
       { cmd: "STOP", pin: "482910" },
       authKey,
-      { nowMs: now }
+      { nowMs: now, topic: "dune-cmd", channel: "remote-cmd" }
     );
-    assert.equal((await holdHygiene.parseAndValidateRemoteCommand(signedWithPlainPin, authKey, { nowMs: now })).valid, false);
+    assert.equal(
+      (await holdHygiene.parseAndValidateRemoteCommand(signedWithPlainPin, authKey, {
+        nowMs: now,
+        expectedTopic: "dune-cmd",
+        expectedChannel: "remote-cmd"
+      })).valid,
+      false
+    );
 
     // Rejects tampered ciphertext, wrong key, expired timestamp, blank key, unsupported command
     const tamperedEnv = JSON.parse(encryptedStop);
@@ -375,9 +415,17 @@ describe("remote command cryptographic verification and status summary formattin
       (await holdHygiene.parseAndValidateRemoteCommand(encryptedStop, "", { nowMs: now })).valid,
       false
     );
-    const badCmd = await cryptoAuth.signEnvelope({ cmd: "KILL" }, authKey, { nowMs: now });
+    const badCmd = await cryptoAuth.signEnvelope(
+      { cmd: "KILL" },
+      authKey,
+      { nowMs: now, topic: "dune-cmd", channel: "remote-cmd" }
+    );
     assert.equal(
-      (await holdHygiene.parseAndValidateRemoteCommand(badCmd, authKey, { nowMs: now })).valid,
+      (await holdHygiene.parseAndValidateRemoteCommand(badCmd, authKey, {
+        nowMs: now,
+        expectedTopic: "dune-cmd",
+        expectedChannel: "remote-cmd"
+      })).valid,
       false
     );
 
@@ -432,5 +480,11 @@ describe("remote command cryptographic verification and status summary formattin
     assert.match(text, /Hold Timer: 04:05 left \(E7, E8\)/);
     assert.match(text, /Open Dates: 20 Sun, 21 Mon/);
     assert.match(text, /Demand Tier: FAST/);
+  });
+
+  it("sanitizes getCommandTopic and prevents -cmd-cmd double suffix", () => {
+    assert.equal(holdHygiene.getCommandTopic("  ///dune topic!!?  "), "dune-topic-cmd");
+    assert.equal(holdHygiene.getCommandTopic("dune-topic-cmd"), "dune-topic-cmd");
+    assert.equal(holdHygiene.getCommandTopic("///!!!///"), "");
   });
 });

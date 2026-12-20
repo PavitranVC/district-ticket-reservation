@@ -7,6 +7,7 @@
     generateAuthKey,
     getTheatresByRegion,
     isStrictHttpsUrl,
+    isDistrictUrl,
     isLoopbackBridgeUrl,
     normalizeConfig,
     sanitizeNtfyTopic,
@@ -447,7 +448,7 @@
     if (!matcher.parseCommaList(normalized.movieNames).length && !normalized.directMovieUrl) {
       return "Enter at least one Movie Title or a Direct District Movie URL.";
     }
-    if (normalized.directMovieUrl && !/^https:\/\/(www\.)?district\.in\//i.test(normalized.directMovieUrl)) {
+    if (normalized.directMovieUrl && !isDistrictUrl(normalized.directMovieUrl)) {
       return "Direct URL must be on https://www.district.in/.";
     }
     const hasTheatres =
@@ -756,6 +757,9 @@
     currentConfig.authKey = parsed.key;
     currentConfig.remotePin = parsed.key;
     currentConfig.strictV2Only = true;
+    if (els.strictV2Only) {
+      els.strictV2Only.checked = true;
+    }
     if (parsed.topic) {
       const cleanTopic = sanitizeNtfyTopic(parsed.topic);
       if (cleanTopic) {
@@ -948,10 +952,15 @@
     els.region.addEventListener("change", () => {
       const regionVal = els.region.value;
       if ((regionVal === "Chennai" || regionVal === "Vellore") && els.directMovieUrl.value.trim()) {
-        els.directMovieUrl.value = rewriteMovieUrlForCity(
+        const rewritten = rewriteMovieUrlForCity(
           els.directMovieUrl.value,
           getCitySlugForRegion(regionVal)
         );
+        if (rewritten) {
+          els.directMovieUrl.value = rewritten;
+        } else {
+          showInlineValidationError("Direct Movie URL must start with https://www.district.in/");
+        }
       }
       renderTheatreList();
       persistConfig();
@@ -982,13 +991,24 @@
         showInlineValidationError(err);
         return;
       }
+      const prevTopicLocked = Boolean(currentConfig.topicLocked);
       currentConfig.topicLocked = true;
       normalized.topicLocked = true;
-      await browser.storage.local.set({ watcherConfig: normalized });
-      renderTopicLockUi(normalized, currentState);
       try {
-        await browser.runtime.sendMessage({ type: "START_WATCHER", config: normalized });
+        const startRes = await browser.runtime.sendMessage({ type: "START_WATCHER", config: normalized });
+        if (startRes && startRes.ok === false) {
+          currentConfig.topicLocked = prevTopicLocked;
+          normalized.topicLocked = prevTopicLocked;
+          renderTopicLockUi(normalized, currentState);
+          showInlineValidationError(startRes.error || "Unable to start watcher.");
+          return;
+        }
+        currentConfig = startRes && startRes.config ? normalizeConfig(startRes.config) : normalized;
+        renderTopicLockUi(currentConfig, currentState);
       } catch (sendErr) {
+        currentConfig.topicLocked = prevTopicLocked;
+        normalized.topicLocked = prevTopicLocked;
+        renderTopicLockUi(normalized, currentState);
         showInlineValidationError(`Unable to start watcher: ${sendErr.message || sendErr}`);
       }
     });
@@ -1043,8 +1063,14 @@
       if (area !== "local") return;
       if (changes.watcherConfig && changes.watcherConfig.newValue) {
         currentConfig = normalizeConfig(changes.watcherConfig.newValue);
-        if (els.ntfyTopic.value !== currentConfig.ntfyTopic) {
+        if (document.activeElement !== els.ntfyTopic && els.ntfyTopic.value !== currentConfig.ntfyTopic) {
           els.ntfyTopic.value = currentConfig.ntfyTopic;
+        }
+        if (els.ntfyServer && document.activeElement !== els.ntfyServer && els.ntfyServer.value !== currentConfig.ntfyServer) {
+          els.ntfyServer.value = currentConfig.ntfyServer;
+        }
+        if (els.strictV2Only) {
+          els.strictV2Only.checked = Boolean(currentConfig.strictV2Only);
         }
         renderTopicLockUi(currentConfig, currentState);
         renderRemoteState(currentRemoteState, currentConfig);
@@ -1065,16 +1091,12 @@
       }
     });
 
+    const countdownTimerId = setInterval(updateCountdown, 1000);
     window.addEventListener("pagehide", () => {
+      clearInterval(countdownTimerId);
       if (els.importKeyInput) els.importKeyInput.value = "";
       clearEphemeralQr();
     });
-    window.addEventListener("unload", () => {
-      if (els.importKeyInput) els.importKeyInput.value = "";
-      clearEphemeralQr();
-    });
-
-    setInterval(updateCountdown, 1000);
   }
 
   init();

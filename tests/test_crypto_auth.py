@@ -426,3 +426,20 @@ class TestSignedNotifierPayloads:
                 ).valid
                 is False
             )
+
+    def test_require_context_binding_without_expected_and_negative_skew_rejected(self) -> None:
+        now = 1_797_300_000_000
+        unbound = sign_envelope({"title": "SEAT LOCKED"}, TEST_MASTER_KEY, now_ms=now)
+        res = verify_envelope(unbound, TEST_MASTER_KEY, now_ms=now, require_context_binding=True)
+        assert res.valid is False
+        assert "context" in res.reason.lower()
+
+        bound = sign_envelope(
+            {"title": "SEAT LOCKED"},
+            TEST_MASTER_KEY,
+            now_ms=now,
+            topic="dune-topic",
+            channel="ntfy-alert",
+        )
+        assert verify_envelope(bound, TEST_MASTER_KEY, now_ms=now, require_context_binding=True).valid is True
+        assert verify_envelope(bound, TEST_MASTER_KEY, now_ms=now, max_clock_skew_ms=-1).valid is False

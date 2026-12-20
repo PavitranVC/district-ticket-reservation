@@ -1,0 +1,872 @@
+"""Tests for Palazzo seat timeline storage, transition classification, analytics, HTML visualizer, alerts, and CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import re
+import subprocess
+import webbrowser
+
+import pytest
+
+from src.config import NotificationConfig, load_config
+from src.crypto_auth import generate_auth_key, verify_envelope
+from src.seat_timeline import (
+    ALERT_PRIME_ROWS,
+    HOLD_RELEASE_WINDOW_MS,
+    MAX_RELAY_PAYLOAD_BYTES,
+    MAX_SEAT_FETCHES_PER_HOUR,
+    PRIME_REOPEN_COOLDOWN_MS,
+    PRIME_ROWS,
+    RELAY_DEFAULT_INTERVAL_SECONDS,
+    RELAY_MESSAGE_TYPE,
+    RELAY_MIN_GAP_SECONDS,
+    STATE_BLOCKED,
+    STATE_BOOKED,
+    STATE_OPEN,
+    STATE_UNKNOWN,
+    SeatTimelineStore,
+    build_show_key,
+    build_timeline_relay_payload,
+    filter_and_prioritize_palazzo_shows,
+    generate_timeline_html,
+    is_district_https_url,
+    is_palazzo_theatre,
+    pack_occupancy,
+    run_palazzo_seat_sweep,
+    send_prime_reopen_alert_if_eligible,
+    send_timeline_relay_if_eligible,
+    should_send_timeline_relay,
+    unpack_occupancy,
+)
+import track_pattern
+
+
+def _make_seat(
+    seat_id: str,
+    row: str,
+    col: int,
+    *,
+    state: int | None = None,
+    is_available: bool | None = True,
+    tier: str = "ELITE",
+    x: float | None = None,
+    y: float | None = None,
+) -> dict:
+    row_idx = ord(row[0].upper()) - ord("A")
+    out: dict = {
+        "label": seat_id,
+        "row_label": row,
+        "col": col,
+        "tier_label": tier,
+        "x": float(col * 28) if x is None else x,
+        "y": float(row_idx * 30) if y is None else y,
+        "width": 22.0,
+        "height": 22.0,
+    }
+    if state is not None:
+        out["state"] = state
+    else:
+        out["is_available"] = is_available
+    return out
+
+
+class TestOccupancyCodecAndLayoutDedup:
+    @pytest.mark.parametrize("size", [0, 1, 2, 3, 4, 5, 7, 13, 442])
+    def test_pack_unpack_roundtrip_all_states_and_odd_sizes(self, size: int) -> None:
+        states = [(i * 3 + 1) % 4 for i in range(size)]
+        blob = pack_occupancy(states)
+        assert len(blob) == (size + 3) // 4
+        assert unpack_occupancy(blob, size) == states
+
+    def test_pack_unpack_explicit_four_states_and_validation(self) -> None:
+        src = [STATE_OPEN, STATE_BOOKED, STATE_BLOCKED, STATE_UNKNOWN, STATE_UNKNOWN]
+        blob = pack_occupancy(src)
+        assert len(blob) == 2
+        assert unpack_occupancy(blob, len(src)) == src
+
+        with pytest.raises(ValueError):
+            pack_occupancy([4])
+        with pytest.raises(ValueError):
+            pack_occupancy([-1])
+        with pytest.raises(ValueError):
+            pack_occupancy([True])  # type: ignore[list-item]
+        with pytest.raises(ValueError):
+            unpack_occupancy(b"\x00", 5)
+
+    def test_layout_deduplication_ignores_dom_order_and_minor_jitter(self, tmp_path: Path) -> None:
+        db = tmp_path / "seat_timeline.db"
+        seats_a = [
+            _make_seat("H1", "H", 1, state=STATE_OPEN, x=28.0, y=210.0),
+            _make_seat("H2", "H", 2, state=STATE_BOOKED, x=56.0, y=210.0),
+            _make_seat("I1", "I", 1, state=STATE_BLOCKED, x=28.0, y=240.0),
+        ]
+        # Same seats reversed and jittered by 1-2px (within 8px quantization bucket).
+        seats_b = [
+            _make_seat("I1", "I", 1, state=STATE_OPEN, x=29.5, y=241.0),
+            _make_seat("H2", "H", 2, state=STATE_OPEN, x=55.0, y=209.0),
+            _make_seat("H1", "H", 1, state=STATE_BOOKED, x=29.0, y=211.0),
+        ]
+        seats_c = seats_a + [_make_seat("I2", "I", 2, state=STATE_OPEN, x=56.0, y=240.0)]
+
+        show_key = build_show_key("Dune: Part Three", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX IMAX 2D")
+        assert show_key.endswith("|2026-12-20|19:45|IMAX 2D")
+
+        with SeatTimelineStore(db) as store:
+            r1 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Dune: Part Three",
+                format_label="IMAX IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=seats_a,
+                captured_at_ms=1_000_000,
+            )
+            r2 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=seats_b,
+                captured_at_ms=1_300_000,
+            )
+            r3 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=seats_c,
+                captured_at_ms=1_600_000,
+            )
+            assert r1.layout_created is True
+            assert r2.layout_created is False
+            assert r2.layout_hash == r1.layout_hash
+            assert r3.layout_created is True
+            assert r3.layout_hash != r1.layout_hash
+
+            layout_count = store._conn.execute("SELECT COUNT(*) FROM seat_layouts").fetchone()[0]
+            assert layout_count == 2
+
+
+class TestTransitionClassificationAndAnalytics:
+    def test_hold_released_vs_cancel_reopen_block_open_heavy_booking_and_prime_rows(self, tmp_path: Path) -> None:
+        db = tmp_path / "classify.db"
+        show_key = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "11:00 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+
+        def build_grid(overrides: dict[str, int]) -> list[dict]:
+            seats = []
+            for row in ("A", "B", "E", "F", "G", "H", "I"):
+                for col in range(1, 5):
+                    sid = f"{row}{col}"
+                    seats.append(_make_seat(sid, row, col, state=overrides.get(sid, STATE_OPEN)))
+            return seats
+
+        with SeatTimelineStore(db) as store:
+            # T0 baseline: A1/A2/H1/F1/I1 open, A3/A4/B1/B2 blocked, E1 unknown.
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid(
+                    {
+                        "A3": STATE_BLOCKED,
+                        "A4": STATE_BLOCKED,
+                        "B1": STATE_BLOCKED,
+                        "B2": STATE_BLOCKED,
+                        "E1": STATE_UNKNOWN,
+                    }
+                ),
+                captured_at_ms=t0,
+            )
+
+            # T1 (+5m): book A1, A2 (single/non-wave -> BOOKED), and E1 UNKNOWN->OPEN (PRIME_ROW_OPENED).
+            r1 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid(
+                    {
+                        "A1": STATE_BOOKED,
+                        "A2": STATE_BOOKED,
+                        "A3": STATE_BLOCKED,
+                        "A4": STATE_BLOCKED,
+                        "B1": STATE_BLOCKED,
+                        "B2": STATE_BLOCKED,
+                        "E1": STATE_OPEN,
+                    }
+                ),
+                captured_at_ms=t0 + 5 * 60_000,
+            )
+            by_id_1 = {tr.seat_id: tr for tr in r1.transitions}
+            assert by_id_1["A1"].event_type == "BOOKED"
+            assert by_id_1["A2"].event_type == "BOOKED"
+            assert by_id_1["E1"].event_type == "PRIME_ROW_OPENED"
+            assert by_id_1["E1"].is_prime_row is True
+            assert "PRIME_ROW_OPENED" in r1.wave_tags
+
+            # T2 (+18m after T1 exact boundary): A1 reopens -> HOLD_RELEASED.
+            r2 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid(
+                    {
+                        "A2": STATE_BOOKED,
+                        "A3": STATE_BLOCKED,
+                        "A4": STATE_BLOCKED,
+                        "B1": STATE_BLOCKED,
+                        "B2": STATE_BLOCKED,
+                    }
+                ),
+                captured_at_ms=t0 + 5 * 60_000 + HOLD_RELEASE_WINDOW_MS,
+            )
+            assert {tr.seat_id: tr.event_type for tr in r2.transitions} == {"A1": "HOLD_RELEASED"}
+
+            # T3 (+19m after T1): A2 reopens -> CANCEL_REOPEN.
+            r3 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid(
+                    {
+                        "A3": STATE_BLOCKED,
+                        "A4": STATE_BLOCKED,
+                        "B1": STATE_BLOCKED,
+                        "B2": STATE_BLOCKED,
+                    }
+                ),
+                captured_at_ms=t0 + 24 * 60_000,
+            )
+            assert {tr.seat_id: tr.event_type for tr in r3.transitions} == {"A2": "CANCEL_REOPEN"}
+
+            # T4 (+30m): 4 blocked seats open together -> BLOCK_OPENED wave.
+            r4 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid({}),
+                captured_at_ms=t0 + 30 * 60_000,
+            )
+            assert "BLOCK_OPENED" in r4.wave_tags
+            assert len(r4.transitions) == 4
+            assert all(tr.event_type == "BLOCK_OPENED" for tr in r4.transitions)
+
+            # T5 (+40m): 6 seats close together -> HEAVY_BOOKING wave.
+            r5 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo",
+                movie_name="Dune 3",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="11:00 PM",
+                raw_seats=build_grid(
+                    {
+                        "H1": STATE_BOOKED,
+                        "H2": STATE_BOOKED,
+                        "H3": STATE_BOOKED,
+                        "H4": STATE_BOOKED,
+                        "F1": STATE_BOOKED,
+                        "F2": STATE_BOOKED,
+                    }
+                ),
+                captured_at_ms=t0 + 40 * 60_000,
+            )
+            assert "HEAVY_BOOKING" in r5.wave_tags
+            assert len(r5.transitions) == 6
+            assert all(tr.event_type == "HEAVY_BOOKING" for tr in r5.transitions)
+            assert all(tr.is_prime_row is True for tr in r5.transitions)
+
+            # Confirm all Palazzo preferred rows recognized.
+            assert set(PRIME_ROWS) == {"H", "F", "I", "G", "E"}
+            assert set(ALERT_PRIME_ROWS) == {"H", "F", "I"}
+
+    def test_t50_t90_survival_analytics_and_palazzo_filtering(self, tmp_path: Path) -> None:
+        assert is_palazzo_theatre("PVR Palazzo, The Nexus Vijaya Mall, Chennai") is True
+        assert is_palazzo_theatre("INOX Phoenix Market City, Velachery, Chennai") is False
+        assert is_palazzo_theatre("PVR VR Mall, Anna Nagar, Chennai") is False
+        assert is_district_https_url("https://www.district.in/movies/dune-MV1") is True
+        assert is_district_https_url("http://www.district.in/movies/dune-MV1") is False
+        assert is_district_https_url("https://www.district.in:8443/movies/dune-MV1") is False
+        assert is_district_https_url("https://user@www.district.in/movies/dune-MV1") is False
+        assert is_district_https_url("https://evil.example/www.district.in") is False
+
+        db = tmp_path / "analytics.db"
+        t0 = 1_700_000_000_000
+        show_key = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        base_ids = [("H", 1), ("H", 2), ("F", 1), ("F", 2), ("I", 1), ("I", 2), ("G", 1), ("E", 1), ("A", 1), ("A", 2)]
+
+        def make_frame(booked_ids: set[str]) -> list[dict]:
+            return [
+                _make_seat(f"{r}{c}", r, c, state=STATE_BOOKED if f"{r}{c}" in booked_ids else STATE_OPEN)
+                for r, c in base_ids
+            ]
+
+        with SeatTimelineStore(db) as store:
+            # 0% booked at T0
+            store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame(set()), captured_at_ms=t0,
+            )
+            # 50% booked at T0 + 15m (H1, H2 sold out; F/I/G/E still open)
+            store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"H1", "H2", "A1", "A2", "G1"}), captured_at_ms=t0 + 15 * 60_000,
+            )
+            # 90% booked at T0 + 45m (only I2 open)
+            store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"H1", "H2", "F1", "F2", "I1", "G1", "E1", "A1", "A2"}),
+                captured_at_ms=t0 + 45 * 60_000,
+            )
+
+            an = store.compute_show_analytics(show_key)
+            rollup = store.get_rollup(show_key)
+            assert an["t50_ms"] == 15 * 60_000
+            assert an["t90_ms"] == 45 * 60_000
+            assert an["row_survival_ms"]["H"] == 0
+            assert an["row_survival_ms"]["F"] == 15 * 60_000
+            assert an["row_survival_ms"]["I"] == 45 * 60_000
+            assert an["row_still_open"]["I"] is True
+            assert an["row_still_open"]["H"] is False
+            assert rollup is not None
+            assert rollup["t50_ms"] == 15 * 60_000
+            assert rollup["t90_ms"] == 45 * 60_000
+            assert rollup["h_survival_ms"] == 0
+            assert rollup["f_survival_ms"] == 15 * 60_000
+            assert rollup["i_survival_ms"] == 45 * 60_000
+
+            # Filtering prioritizes Palazzo only and excludes Phoenix/VR Mall.
+            candidates = [
+                {"show_key": "other1", "theatre_name": "INOX Phoenix Market City", "show_date": "2026-12-20", "show_time": "07:25 PM"},
+                {"show_key": show_key, "theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "show_date": "2026-12-20", "show_time": "07:45 PM"},
+                {"show_key": "other2", "theatre_name": "PVR VR Mall, Anna Nagar", "show_date": "2026-12-20", "show_time": "08:00 PM"},
+                {"show_key": "pal-new", "theatre_name": "PVR Palazzo, Nexus Vijaya Mall", "show_date": "2026-12-21", "show_time": "01:05 PM"},
+            ]
+            due = filter_and_prioritize_palazzo_shows(candidates, store, now_ms=t0 + 120 * 60_000)
+            assert [d["show_key"] for d in due] == ["pal-new", show_key]
+
+
+class TestHtmlReportAndCli:
+    def test_html_report_self_contained_xss_safe_and_valid_js(self, tmp_path: Path) -> None:
+        db = tmp_path / "report.db"
+        out_html = tmp_path / "timeline.html"
+        xss_movie = 'Dune 3 </script><script>window.XSS=1</script><img src=x onerror=alert(1)>'
+        xss_seat = 'H1</script><svg onload=alert(1)>'
+        show_key = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+
+        with SeatTimelineStore(db) as store:
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo <b>Mall</b>",
+                movie_name=xss_movie,
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=[
+                    _make_seat(xss_seat, "H", 1, state=STATE_BOOKED),
+                    _make_seat("F1", "F", 1, state=STATE_OPEN),
+                ],
+                captured_at_ms=t0,
+            )
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo <b>Mall</b>",
+                movie_name=xss_movie,
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=[
+                    _make_seat(xss_seat, "H", 1, state=STATE_OPEN),
+                    _make_seat("F1", "F", 1, state=STATE_OPEN),
+                ],
+                captured_at_ms=t0 + 25 * 60_000,
+            )
+
+        written = generate_timeline_html(db, out_html, show_key=show_key)
+        assert written == out_html
+        content = out_html.read_text(encoding="utf-8")
+
+        # Zero external CDN / network URLs (only W3C SVG namespace literal allowed) or innerHTML usage.
+        stripped = content.replace("http://www.w3.org/2000/svg", "")
+        assert "http://" not in stripped
+        assert "https://" not in stripped
+        assert not re.search(r"<(?:script[^>]+src|link[^>]+href|img[^>]+src)\s*=", content, re.IGNORECASE)
+        assert "innerHTML" not in content
+        assert "Content-Security-Policy" in content
+
+        # YouTube-style scrubber slider & all 5 color-coded dot hex codes exist.
+        assert 'id="timeline-slider"' in content
+        assert 'id="marker-layer"' in content
+        assert 'id="seat-svg"' in content
+        assert 'id="curve-svg"' in content
+        for color in ("#22c55e", "#38bdf8", "#f59e0b", "#a855f7", "#ef4444"):
+            assert color in content
+
+        # Safe JSON escaping prevents </script> breakout and round-trips cleanly.
+        assert "</script><script>window.XSS=1" not in content
+        m_data = re.search(
+            r'<script type="application/json" id="timeline-data">(.*?)</script>',
+            content,
+            flags=re.DOTALL,
+        )
+        assert m_data is not None
+        parsed = json.loads(m_data.group(1))
+        assert parsed["shows"][0]["movie_name"] == xss_movie
+        assert parsed["shows"][0]["frames"][1]["dot"] == "PRIME_ROW_OPENED"
+
+        # Syntax-check inline JS with Node when available.
+        scripts = re.findall(r"<script>(.*?)</script>", content, flags=re.DOTALL)
+        assert len(scripts) == 1
+        node_check = subprocess.run(
+            ["node", "--check", "-e", scripts[0]],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # Fallback if node --check rejects -e: compile via new Function.
+        if node_check.returncode != 0:
+            fn_check = subprocess.run(
+                ["node", "-e", "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{new Function(s);});"],
+                input=scripts[0],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert fn_check.returncode == 0, fn_check.stderr
+
+    def test_empty_db_html_report_and_cli_seat_report_no_browser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        db = tmp_path / "empty.db"
+        out_html = tmp_path / "empty.html"
+        opened_urls: list[str] = []
+        monkeypatch.setattr(webbrowser, "open", lambda url, *a, **kw: opened_urls.append(url))
+
+        exit_code = track_pattern.main(
+            ["--config", "config.prod.json", "--seat-db", str(db), "--seat-report", str(out_html)]
+        )
+        assert exit_code == 0
+        assert opened_urls == []
+        assert out_html.exists()
+        assert "No Palazzo seat snapshots recorded yet" in out_html.read_text(encoding="utf-8")
+        stdout = capsys.readouterr().out
+        assert "Offline seat timeline report written to" in stdout
+
+
+class TestSilentAlertsAndSweepGuards:
+    def test_silent_prime_reopen_alert_encrypted_v2_and_30m_cooldown(self, tmp_path: Path) -> None:
+        db = tmp_path / "alerts.db"
+        master_key = generate_auth_key()
+        ncfg = NotificationConfig(
+            ntfy_topic="palazzo-test-topic",
+            auth_key=master_key,
+            remote_pin=master_key,
+        )
+        show_key = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+        sent_payloads = []
+
+        async def fake_sender(payload) -> bool:
+            sent_payloads.append(payload)
+            return True
+
+        with SeatTimelineStore(db) as store:
+            # Baseline: H12 booked -> must NOT alert.
+            ing0 = store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_BOOKED)],
+                captured_at_ms=t0,
+            )
+            assert ing0.prime_alert_seats == []
+
+            # +25m: H12 reopens -> MUST send silent default-priority encrypted v2 alert.
+            ing1 = store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_OPEN)],
+                captured_at_ms=t0 + 25 * 60_000,
+            )
+            assert asyncio.run(
+                send_prime_reopen_alert_if_eligible(
+                    store, ncfg, ing1,
+                    movie_name="Dune 3", theatre_name="PVR Palazzo",
+                    show_date="2026-12-20", show_time="07:45 PM",
+                    format_label="IMAX 2D", sender=fake_sender,
+                )
+            ) is True
+            assert len(sent_payloads) == 1
+            payload = sent_payloads[0]
+            assert payload.priority == "default"
+            assert payload.headers["Priority"] == "default"
+            assert payload.alert_type == "STATUS"
+            assert "SEAT_LOCKED" not in payload.plain_title
+
+            # Verify v2 AES-GCM envelope with strict context binding.
+            verified = verify_envelope(
+                payload.body,
+                master_key,
+                expected_topic="palazzo-test-topic",
+                expected_channel="ntfy-alert",
+                require_context_binding=True,
+                strict_v2_only=True,
+            )
+            assert verified.valid is True
+            assert verified.payload is not None
+            assert verified.payload["priority"] == "default"
+            assert verified.payload["type"] == "STATUS"
+            assert "H12" in verified.payload["message"]
+
+            # Re-book and reopen within 10m (< 30m cooldown) -> MUST suppress.
+            store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_BOOKED)],
+                captured_at_ms=t0 + 30 * 60_000,
+            )
+            ing2 = store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_OPEN)],
+                captured_at_ms=t0 + 35 * 60_000,
+            )
+            assert asyncio.run(
+                send_prime_reopen_alert_if_eligible(
+                    store, ncfg, ing2,
+                    movie_name="Dune 3", theatre_name="PVR Palazzo",
+                    show_date="2026-12-20", show_time="07:45 PM",
+                    format_label="IMAX 2D", sender=fake_sender,
+                )
+            ) is False
+            assert len(sent_payloads) == 1
+
+            # After full 30m cooldown -> MUST send again.
+            store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_BOOKED)],
+                captured_at_ms=t0 + 50 * 60_000,
+            )
+            ing3 = store.record_snapshot(
+                show_key=show_key, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=[_make_seat("H12", "H", 12, state=STATE_OPEN)],
+                captured_at_ms=t0 + 25 * 60_000 + PRIME_REOPEN_COOLDOWN_MS,
+            )
+            assert asyncio.run(
+                send_prime_reopen_alert_if_eligible(
+                    store, ncfg, ing3,
+                    movie_name="Dune 3", theatre_name="PVR Palazzo",
+                    show_date="2026-12-20", show_time="07:45 PM",
+                    format_label="IMAX 2D", sender=fake_sender,
+                )
+            ) is True
+            assert len(sent_payloads) == 2
+
+    def test_sweep_respects_hourly_budget_and_pauses_on_captcha(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+        db = tmp_path / "sweep.db"
+
+        # Seed hourly budget exhaustion (18 fetches in last hour).
+        now_ms = int(__import__("time").time() * 1000)
+        with SeatTimelineStore(db) as store:
+            store.record_sweep_run(
+                started_at_ms=now_ms - 60_000,
+                finished_at_ms=now_ms - 30_000,
+                shows_scanned=MAX_SEAT_FETCHES_PER_HOUR,
+                fetch_count=MAX_SEAT_FETCHES_PER_HOUR,
+                status="OK",
+            )
+
+        class FakePage:
+            url = "https://www.district.in/movies/dune-MV1"
+
+        class FakeContext:
+            pages = [FakePage()]
+
+            async def close(self) -> None:
+                pass
+
+        class FakePlaywrightCM:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *_a):
+                pass
+
+        async def fake_launch(*_a, **_kw):
+            return FakeContext()
+
+        async def fake_primary(ctx, _cfg):
+            return ctx.pages[0]
+
+        async def fake_discover(*_a, **_kw):
+            return "https://www.district.in/movies/dune-MV1"
+
+        monkeypatch.setattr("src.seat_timeline.async_playwright", lambda: FakePlaywrightCM())
+        monkeypatch.setattr("src.seat_timeline._launch_firefox_context", fake_launch)
+        monkeypatch.setattr("src.seat_timeline._get_primary_page", fake_primary)
+        monkeypatch.setattr("src.seat_timeline._discover_movie_url", fake_discover)
+
+        res_cap = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, once=True))
+        assert res_cap.success is True
+        assert res_cap.status == "BUDGET_CAP"
+        assert res_cap.fetch_count == 0
+
+        # Fresh DB: CAPTCHA triggers immediate pause + ntfy alert (never bypassed).
+        db2 = tmp_path / "sweep_captcha.db"
+        from src.pattern_tracker import _CaptchaBlockError
+
+        async def fake_collect_blocked(*_a, **_kw):
+            raise _CaptchaBlockError("Cloudflare / Turnstile verification detected", "https://www.district.in/")
+
+        ntfy_sent = []
+
+        async def fake_ntfy(payload) -> bool:
+            ntfy_sent.append(payload)
+            return True
+
+        monkeypatch.setattr("src.seat_timeline._collect_palazzo_show_links", fake_collect_blocked)
+        monkeypatch.setattr("src.seat_timeline.send_ntfy", fake_ntfy)
+
+        res_blk = asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db2, once=True))
+        assert res_blk.success is False
+        assert res_blk.status == "CAPTCHA_PAUSE"
+        assert "never bypassed" in res_blk.reason
+        assert len(ntfy_sent) == 1
+        assert "CAPTCHA" in ntfy_sent[0].headers["Title"]
+
+
+class TestPhoneTimelineRelayAndAtomicReport:
+    def test_relay_payload_size_guard_and_v2_encrypted_roundtrip(self, tmp_path: Path) -> None:
+        db = tmp_path / "relay.db"
+        master_key = generate_auth_key()
+        ncfg = NotificationConfig(
+            ntfy_topic="palazzo-relay-topic",
+            auth_key=master_key,
+            remote_pin=master_key,
+        )
+        show_key = build_show_key("Dune: Part Three", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+
+        # Build realistic 442-seat Palazzo grid (17 rows x 26 seats)
+        def make_442(overrides: dict[str, int]) -> list[dict]:
+            seats = []
+            for r_idx in range(17):
+                row_lbl = chr(ord("A") + r_idx)
+                for col in range(1, 27):
+                    sid = f"{row_lbl}{col}"
+                    seats.append(_make_seat(sid, row_lbl, col, state=overrides.get(sid, STATE_BOOKED)))
+            return seats
+
+        with SeatTimelineStore(db) as store:
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=make_442({"F10": STATE_OPEN, "F11": STATE_OPEN, "F12": STATE_OPEN}),
+                captured_at_ms=t0,
+            )
+            ing1 = store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-20",
+                show_time="07:45 PM",
+                raw_seats=make_442({"F10": STATE_OPEN, "F11": STATE_OPEN, "F12": STATE_OPEN, "H12": STATE_OPEN, "H13": STATE_OPEN}),
+                captured_at_ms=t0 + 25 * 60_000,
+            )
+
+            sent_payloads = []
+
+            async def fake_sender(payload) -> bool:
+                sent_payloads.append(payload)
+                return True
+
+            ok = asyncio.run(
+                send_timeline_relay_if_eligible(store, ncfg, ing1, interval_seconds=30.0, sender=fake_sender)
+            )
+            assert ok is True
+            assert len(sent_payloads) == 1
+            ntfy = sent_payloads[0]
+            assert ntfy.priority == "default"
+            assert ntfy.headers["Priority"] == "default"
+            assert ntfy.headers["Title"] == "Encrypted Ticket Alert"
+            assert ntfy.headers["Tags"] == "lock"
+            assert "Click" not in ntfy.headers
+            assert len(ntfy.body.encode("utf-8")) < MAX_RELAY_PAYLOAD_BYTES
+
+            verified = verify_envelope(
+                ntfy.body,
+                master_key,
+                expected_topic="palazzo-relay-topic",
+                expected_channel="ntfy-alert",
+                require_context_binding=True,
+                strict_v2_only=True,
+            )
+            assert verified.valid is True
+            data = verified.payload
+            assert data is not None
+            assert data["type"] == RELAY_MESSAGE_TYPE
+            assert data["show_key"] == show_key
+            assert data["open_count"] == 5
+            assert data["prime_rows"]["H"]["open"] == 2
+            assert data["prime_rows"]["H"]["max_run"] == 2
+            assert data["prime_rows"]["F"]["open"] == 3
+            assert data["prime_rows"]["F"]["max_run"] == 3
+            assert data["events"][0]["event_type"] == "PRIME_ROW_OPENED"
+            assert "H12" in data["events"][0]["seat_ids"]
+            assert "occupancy_b64" in data
+            assert "layout_rows" in data
+            assert sum(r["n"] for r in data["layout_rows"]) == 442
+            assert "analytics" in data
+            assert "book_score" in data["analytics"]
+            assert "verdict" in data["analytics"]
+
+        # Unpaired config MUST refuse to send plaintext relay.
+        unpaired = NotificationConfig(ntfy_topic="palazzo-relay-topic", auth_key=None, remote_pin=None)
+        with SeatTimelineStore(db) as store:
+            assert asyncio.run(
+                send_timeline_relay_if_eligible(store, unpaired, ing1, sender=fake_sender)
+            ) is False
+            assert len(sent_payloads) == 1
+
+    def test_relay_drops_occupancy_grid_when_seat_map_exceeds_size_limit(self, tmp_path: Path) -> None:
+        db = tmp_path / "relay_huge.db"
+        master_key = generate_auth_key()
+        show_key = build_show_key("Huge Hall Movie", "PVR Palazzo", "2026-12-21", "09:00 PM", "IMAX 2D")
+
+        # 6,000+ seats guarantees 2-bit base64 alone > 2 KB and encrypted > 3.5 KB -> must fall back.
+        huge_seats = []
+        for r_idx in range(26):
+            row_lbl = chr(ord("A") + r_idx)
+            for col in range(1, 261):
+                huge_seats.append(_make_seat(f"{row_lbl}{col}", row_lbl, col, state=STATE_OPEN if col % 5 == 0 else STATE_BOOKED))
+
+        with SeatTimelineStore(db) as store:
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name="PVR Palazzo, Nexus Vijaya Mall",
+                movie_name="Huge Hall Movie",
+                format_label="IMAX 2D",
+                show_date="2026-12-21",
+                show_time="09:00 PM",
+                raw_seats=huge_seats,
+                captured_at_ms=1_700_000_000_000,
+            )
+            relay = build_timeline_relay_payload(
+                store,
+                show_key,
+                auth_key=master_key,
+                topic="palazzo-relay-topic",
+                max_bytes=MAX_RELAY_PAYLOAD_BYTES,
+            )
+            assert relay["type"] == RELAY_MESSAGE_TYPE
+            assert "occupancy_b64" not in relay
+            assert "layout_rows" not in relay
+            assert "row_counts" in relay
+            assert relay["open_count"] == 26 * 52
+            from src.crypto_auth import sign_envelope
+
+            env = sign_envelope(relay, master_key, topic="palazzo-relay-topic", channel="ntfy-alert")
+            assert len(env.encode("utf-8")) < MAX_RELAY_PAYLOAD_BYTES
+
+    def test_relay_interval_gate_significant_bypass_and_min_gap_floor(self, tmp_path: Path) -> None:
+        db = tmp_path / "relay_gate.db"
+        show_key = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+
+        with SeatTimelineStore(db) as store:
+            assert should_send_timeline_relay(store, show_key, t0, interval_seconds=30.0) == (True, "initial")
+            store.mark_relay_sent(show_key, t0)
+
+            # Hard 15s floor blocks even significant events.
+            assert should_send_timeline_relay(
+                store,
+                show_key,
+                t0 + int((RELAY_MIN_GAP_SECONDS * 1000) - 1),
+                wave_tags=["PRIME_ROW_OPENED"],
+                interval_seconds=30.0,
+            ) == (False, "min_gap")
+
+            # At 15s, routine update still waits for 30s aggressive interval (or 300s balanced).
+            assert should_send_timeline_relay(
+                store, show_key, t0 + 15_000, wave_tags=[], interval_seconds=30.0
+            ) == (False, "interval_wait")
+            assert should_send_timeline_relay(
+                store, show_key, t0 + 30_000, wave_tags=[], interval_seconds=30.0
+            ) == (True, "interval")
+            assert should_send_timeline_relay(
+                store, show_key, t0 + 120_000, wave_tags=[], interval_seconds=300.0
+            ) == (False, "interval_wait")
+
+            # Significant events bypass long interval once 15s hard floor elapsed.
+            for sig_tag in ("PRIME_ROW_OPENED", "BLOCK_OPENED", "CANCEL_REOPEN", "HEAVY_BOOKING"):
+                assert should_send_timeline_relay(
+                    store, show_key, t0 + 16_000, wave_tags=[sig_tag], interval_seconds=900.0
+                ) == (True, "significant")
+
+    def test_atomic_html_report_write_and_cli_relay_flags(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        db = tmp_path / "atomic.db"
+        out_html = tmp_path / "report.html"
+        replace_calls: list[tuple[Path, Path]] = []
+        real_replace = __import__("os").replace
+
+        def spy_replace(src, dst) -> None:
+            replace_calls.append((Path(src), Path(dst)))
+            real_replace(src, dst)
+
+        monkeypatch.setattr("src.seat_timeline.os.replace", spy_replace)
+        written = generate_timeline_html(db, out_html)
+        assert written == out_html
+        assert out_html.exists()
+        assert len(replace_calls) == 1
+        src_p, dst_p = replace_calls[0]
+        assert ".tmp." in src_p.name
+        assert dst_p == out_html
+        assert not src_p.exists()
+
+        # Verify CLI parser defaults and validation.
+        parser = track_pattern.build_parser()
+        args = parser.parse_args(["--track-seats", "--phone-relay"])
+        assert args.phone_relay is True
+        assert args.relay_interval_seconds == RELAY_DEFAULT_INTERVAL_SECONDS
+        with pytest.raises(ValueError):
+            asyncio.run(track_pattern._async_main(parser.parse_args(["--track-seats", "--relay-interval-seconds", "0"])))

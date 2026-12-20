@@ -162,7 +162,14 @@
 
     if (CONFIRMED_URL_RE.test(cleanUrl)) {
       const isOrderSummaryOnly = /order-summary/i.test(cleanUrl) && !STRONG_CONFIRMED_URL_RE.test(cleanUrl);
-      if (!(isOrderSummaryOnly && PREPAYMENT_CHECKOUT_UI_RE.test(text))) {
+      if (isOrderSummaryOnly) {
+        if (onDistrict && !PREPAYMENT_CHECKOUT_UI_RE.test(text)) {
+          return {
+            state: "BOOKED",
+            reason: `Booking confirmation URL detected: ${cleanUrl}`
+          };
+        }
+      } else {
         return {
           state: "BOOKED",
           reason: `Booking confirmation URL detected: ${cleanUrl}`
@@ -272,7 +279,13 @@
   }
 
   function getCommandTopic(ntfyTopic) {
-    const clean = String(ntfyTopic || "").trim().replace(/^\/+|\/+$/g, "");
+    const clean = String(ntfyTopic || "")
+      .trim()
+      .replace(/^\/+/, "")
+      .replace(/[^A-Za-z0-9_\s-]+/g, "")
+      .trim()
+      .replace(/\s+/g, "-")
+      .replace(/^-+|-+$/g, "");
     if (!clean) return "";
     return clean.endsWith("-cmd") ? clean : `${clean}-cmd`;
   }
@@ -335,6 +348,12 @@
       return { valid: false, reason: "Plaintext PIN rejected: encrypted v2 envelope required" };
     }
 
+    const effectiveStrictV2 = options.strictV2Only !== undefined
+      ? Boolean(options.strictV2Only)
+      : (typeof cryptoAuth.isMasterKeyFormat === "function" ? cryptoAuth.isMasterKeyFormat(cleanExpected) : false);
+    const effectiveRequireCtx = options.requireContextBinding !== undefined
+      ? Boolean(options.requireContextBinding)
+      : effectiveStrictV2;
     const verification = await cryptoAuth.verifyEnvelope(signedEnvelopeInput, cleanExpected, {
       replayCache: options.replayCache || null,
       nowMs: options.nowMs !== undefined ? options.nowMs : Date.now(),
@@ -343,7 +362,7 @@
       rejectLegacyV1: options.rejectLegacyV1,
       expectedTopic: options.expectedTopic !== undefined ? options.expectedTopic : null,
       expectedChannel: options.expectedChannel !== undefined ? options.expectedChannel : null,
-      requireContextBinding: Boolean(options.requireContextBinding)
+      requireContextBinding: effectiveRequireCtx
     });
     if (!verification.valid || !verification.payload) {
       return { valid: false, reason: verification.reason };

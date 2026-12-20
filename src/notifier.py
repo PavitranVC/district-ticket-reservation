@@ -10,10 +10,11 @@ import importlib.util
 import logging
 import re
 import smtplib
+import ssl
 import sys
 import threading
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import httpx
 
 from src.config import NotificationConfig, is_loopback_bridge_url, is_strict_https_url, sanitize_ntfy_topic
@@ -22,7 +23,26 @@ from src.crypto_auth import sign_envelope
 
 logger = logging.getLogger("ticket_bot.notifier")
 
-_DISCORD_WEBHOOK_RE = re.compile(r"^https://(?:discord|discordapp)\.com/api\/webhooks/\S+$", re.IGNORECASE)
+_DISCORD_WEBHOOK_HOSTS = {"discord.com", "discordapp.com"}
+
+
+def _is_discord_webhook_url(url: str) -> bool:
+    clean = (url or "").strip()
+    if not clean or "\\" in clean or not _is_https_url(clean):
+        return False
+    parsed = urlparse(clean)
+    if (parsed.hostname or "").lower() not in _DISCORD_WEBHOOK_HOSTS:
+        return False
+    if not parsed.path.startswith("/api/webhooks/"):
+        return False
+    lower_path = parsed.path.lower()
+    if ".." in lower_path or "%2e" in lower_path or "%2f" in lower_path or "%5c" in lower_path:
+        return False
+    tail = parsed.path[len("/api/webhooks/"):]
+    segments = tail.split("/")
+    if len(segments) < 2 or len(segments) > 3 or any(not seg for seg in segments):
+        return False
+    return segments[0].isdigit()
 _CALLMEBOT_PHONE_CLEAN_RE = re.compile(r"[\s()-]+")
 _CALLMEBOT_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
 _CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -462,6 +482,42 @@ def build_status_payload(
     )
 
 
+def build_encrypted_data_payload(
+    cfg: NotificationConfig,
+    *,
+    data: dict[str, Any],
+    alert_type: str = "STATUS",
+    priority: str = "default",
+) -> NtfyPayload:
+    """Build a silent generic-header ntfy payload carrying a v2 AES-256-GCM encrypted JSON object."""
+    auth_key = _effective_auth_key(cfg)
+    if not auth_key:
+        raise ValueError("Refusing to send unencrypted relay payload without auth_key/remote_pin configured.")
+    url = _build_topic_url(cfg)
+    headers = _base_headers(
+        cfg,
+        title="Encrypted Ticket Alert",
+        priority=priority,
+        tags="lock",
+    )
+    envelope = sign_envelope(
+        data,
+        auth_key,
+        topic=sanitize_ntfy_topic(cfg.ntfy_topic) or None,
+        channel="ntfy-alert",
+    )
+    return NtfyPayload(
+        url=url,
+        headers=headers,
+        body=envelope,
+        plain_title="",
+        plain_body="",
+        priority=priority,
+        click_url="",
+        alert_type=alert_type,
+    )
+
+
 def _format_alert_text(title: str, message: str, click_url: str = "") -> str:
     clean_title = (title or "").strip() or "District Ticket Alert"
     clean_msg = (message or "").strip()
@@ -608,7 +664,7 @@ def _build_discord_requests_with_errors(
     requests: list[HttpNotificationRequest] = []
     invalid_count = 0
     for webhook_url in webhook_urls:
-        if not _DISCORD_WEBHOOK_RE.match(webhook_url) or not _is_https_url(webhook_url):
+        if not _is_discord_webhook_url(webhook_url):
             logger.warning("Discord webhook URL rejected (must be valid https://discord.com/api/webhooks/...): %s", webhook_url)
             invalid_count += 1
             continue
@@ -1180,15 +1236,16 @@ async def send_smtp_email(
     use_tls = bool(cfg.smtp_use_tls)
 
     def _send_sync() -> None:
-        if port == 465 and not use_tls:
-            with smtplib.SMTP_SSL(host, port, timeout=timeout_seconds) as server:
+        tls_context = ssl.create_default_context()
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=timeout_seconds, context=tls_context) as server:
                 if username and password:
                     server.login(username, password)
                 server.send_message(msg)
         else:
             with smtplib.SMTP(host, port, timeout=timeout_seconds) as server:
                 if use_tls:
-                    server.starttls()
+                    server.starttls(context=tls_context)
                 if username and password:
                     server.login(username, password)
                 server.send_message(msg)

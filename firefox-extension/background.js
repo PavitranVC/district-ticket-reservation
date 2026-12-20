@@ -28,6 +28,7 @@
     DEFAULT_CONFIG,
     normalizeConfig,
     isStrictHttpsUrl,
+    isDistrictUrl,
     sanitizeNtfyTopic,
     getTargetCitySlugs,
     rewriteMovieUrlForCity
@@ -534,7 +535,7 @@
       if (rawDirect) {
         return citySlugs.map((slug) => ({
           citySlug: slug,
-          url: rewriteMovieUrlForCity(rawDirect, slug)
+          url: rewriteMovieUrlForCity(rawDirect, slug) || "https://www.district.in/movies/"
         }));
       }
       return citySlugs.map((slug) => ({
@@ -914,6 +915,10 @@
       }
 
       if (res.status === "NAVIGATE" && res.url && depth < 4) {
+        if (!isDistrictUrl(res.url)) {
+          await appendLog(`Blocked navigation to untrusted URL: ${res.url}`, "warn");
+          return { done: false, note: "Blocked untrusted navigation URL" };
+        }
         await appendLog(`${res.detail || "Navigating"} -> ${res.url}`, "info");
         await browserApi.tabs.update(tabId, { url: res.url });
         await waitForTabComplete(tabId, 25000);
@@ -934,6 +939,11 @@
           statusText: "Showtime clicked — loading seat map..."
         });
         if (res.url) {
+          if (!isDistrictUrl(res.url)) {
+            runtimeState.pendingShowMeta = null;
+            await appendLog(`Blocked seat-map navigation to untrusted URL: ${res.url}`, "warn");
+            return { done: false, note: "Blocked untrusted seat-map URL" };
+          }
           await browserApi.tabs.update(tabId, { url: res.url });
         }
         await waitForTabComplete(tabId, 20000);
@@ -1220,6 +1230,16 @@
         await appendLog("Refused to start watcher: ntfyServer must use https://.", "error");
         return { ok: false, error: "ntfyServer must use https://" };
       }
+      if (cfg.directMovieUrl && !isDistrictUrl(cfg.directMovieUrl)) {
+        await syncState({
+          status: "IDLE",
+          statusText: "Invalid directMovieUrl: must be on https://www.district.in/",
+          nextPollAt: null,
+          holdDeadlineAt: null
+        });
+        await appendLog("Refused to start watcher: directMovieUrl must be on https://www.district.in/.", "error");
+        return { ok: false, error: "directMovieUrl must be on https://www.district.in/" };
+      }
       cfg.topicLocked = true;
       runtimeState.activeConfig = cfg;
       runtimeState.pollCount = 0;
@@ -1245,7 +1265,7 @@
         "success"
       );
       runPollCycle(cycleToken);
-      return { ok: true };
+      return { ok: true, config: cfg };
     }
 
     async function stopWatcher(statusText = "Stopped by user", logMessage = "Watcher stopped by user.") {
@@ -1326,7 +1346,8 @@
         nowMs: nowFn(),
         strictV2Only: norm.strictV2Only,
         expectedTopic: cmdTopic || null,
-        expectedChannel: "remote-cmd"
+        expectedChannel: "remote-cmd",
+        requireContextBinding: Boolean(norm.strictV2Only)
       });
       if (!parsed.valid) {
         if (parsed.ignore) {
@@ -1592,7 +1613,9 @@
           title: `TEST: SEAT LOCKED: ${firstMovie} (E7)`,
           priority: "urgent",
           tags: "rotating_light,ticket,cinema,test",
-          clickUrl: cfg.directMovieUrl || "https://www.district.in",
+          clickUrl: (cfg.directMovieUrl && isDistrictUrl(cfg.directMovieUrl))
+            ? cfg.directMovieUrl
+            : "https://www.district.in",
           body: [
             `Movie: ${firstMovie} (${cfg.showFormat})`,
             `Target Date/Time: ${cfg.targetDate} ${cfg.targetMonthHint || ""} ${cfg.preferredTime}`.trim(),

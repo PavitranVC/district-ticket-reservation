@@ -61,6 +61,12 @@
             android:theme="@style/Theme.SunlightAlarm.FullScreen"
             android:turnScreenOn="true" />
 
+        <activity
+            android:name=".SeatTrendsActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SunlightAlarm" />
+
         <service
             android:name=".NtfyListenerService"
             android:enabled="true"

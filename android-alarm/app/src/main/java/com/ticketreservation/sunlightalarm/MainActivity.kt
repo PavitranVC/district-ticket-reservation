@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private var updatingStrictV2Ui = false
     private var updatingPrivacyUi = false
     private var pasteDialogOpen = false
+    private var pasteDialog: AlertDialog? = null
     private var statusReceiverRegistered = false
     private var remoteReqSeq = 0L
     private val healthHandler = Handler(Looper.getMainLooper())
@@ -186,8 +187,12 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                val previewTopic = AlarmPreferences.sanitizeTopic(s?.toString().orEmpty())
-                remoteTopicHint.text = "Command topic: ${previewTopic}-cmd"
+                val previewCmd = AlarmPreferences.formatCommandTopic(s?.toString().orEmpty())
+                remoteTopicHint.text = if (previewCmd.isNotEmpty()) {
+                    "Command topic: $previewCmd"
+                } else {
+                    "Command topic: (invalid topic)"
+                }
             }
         })
 
@@ -237,6 +242,13 @@ class MainActivity : AppCompatActivity() {
                 checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL
             )
             launchSettingsOrActivity(testIntent, "Unable to launch test alarm screen")
+        }
+
+        findViewById<Button>(R.id.openSeatTrendsBtn).setOnClickListener {
+            launchSettingsOrActivity(
+                Intent(this, SeatTrendsActivity::class.java),
+                "Unable to open Palazzo Seat Trends"
+            )
         }
 
         fixFullScreenBtn.setOnClickListener {
@@ -500,9 +512,18 @@ class MainActivity : AppCompatActivity() {
         dialog.setOnDismissListener {
             keyField.text?.clear()
             pasteDialogOpen = false
+            pasteDialog = null
             updateSecureWindowFlag()
         }
+        pasteDialog = dialog
         dialog.show()
+    }
+
+    override fun onDestroy() {
+        pasteDialog?.dismiss()
+        pasteDialog = null
+        healthHandler.removeCallbacks(healthTickerRunnable)
+        super.onDestroy()
     }
 
     private fun handlePairingInput(rawText: String, sourceLabel: String) {
@@ -532,9 +553,22 @@ class MainActivity : AppCompatActivity() {
 
         val fp = CryptoAuth.keyFingerprint(parsed.key)
         refreshUi()
-        remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
-        remoteFeedbackText.text = "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix})"
-        Toast.makeText(this, "Paired Key: ${fp.masked}", Toast.LENGTH_SHORT).show()
+        val serverNote = parsed.server?.trim()?.trimEnd('/')
+        val hasCustomServer = !serverNote.isNullOrEmpty() && !serverNote.equals("https://ntfy.sh", ignoreCase = true)
+        if (hasCustomServer) {
+            remoteFeedbackText.setTextColor(Color.parseColor("#FBBF24"))
+            remoteFeedbackText.text =
+                "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix}). Note: custom server $serverNote is not yet supported on Android — listening on https://ntfy.sh."
+            Toast.makeText(
+                this,
+                "Paired (custom server $serverNote ignored; Android uses https://ntfy.sh)",
+                Toast.LENGTH_LONG
+            ).show()
+        } else {
+            remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
+            remoteFeedbackText.text = "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix})"
+            Toast.makeText(this, "Paired Key: ${fp.masked}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun sendRemoteCommand(cmd: String) {

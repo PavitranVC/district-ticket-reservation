@@ -66,7 +66,7 @@ class ListenerWatchdogWorker(
 
                 WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                     ListenerWatchdogPolicy.PERIODIC_WORK_NAME,
-                    ExistingPeriodicWorkPolicy.UPDATE,
+                    ExistingPeriodicWorkPolicy.KEEP,
                     request
                 )
             } catch (e: Exception) {

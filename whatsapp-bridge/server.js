@@ -213,6 +213,7 @@ function createBridgeApp(options = {}) {
   }
   let reconnectTimerId = null;
   let connectInFlight = null;
+  const socketListeners = new WeakMap();
 
   function clearReconnectTimer() {
     if (reconnectTimerId !== null) {
@@ -352,7 +353,14 @@ function createBridgeApp(options = {}) {
         }
       }
 
+      if (state.stopped) return null;
       state.connection = "connecting";
+      if (activeSock) {
+        const prevSock = activeSock;
+        activeSock = null;
+        await cleanupSocket(prevSock, false);
+      }
+      if (state.stopped) return null;
       const sock = makeWASocket({
         auth: authState,
         logger: SILENT_LOGGER,
@@ -360,8 +368,7 @@ function createBridgeApp(options = {}) {
       });
       activeSock = sock;
 
-      sock.ev.on("creds.update", saveCreds);
-      sock.ev.on("connection.update", (update) => {
+      const onConnectionUpdate = (update) => {
         if (activeSock !== sock || state.stopped) return;
 
         if (update?.qr) {
@@ -409,7 +416,11 @@ function createBridgeApp(options = {}) {
             });
           }, delayMs);
         }
-      });
+      };
+
+      socketListeners.set(sock, { saveCreds, onConnectionUpdate });
+      sock.ev.on("creds.update", saveCreds);
+      sock.ev.on("connection.update", onConnectionUpdate);
 
       return sock;
     })();
@@ -441,7 +452,8 @@ function createBridgeApp(options = {}) {
     const boundPort = typeof address === "object" && address ? address.port : port;
     log(`[whatsapp-bridge] HTTP server listening strictly on http://${BRIDGE_HOST}:${boundPort}`);
     if (tokenInfo.isNewlyGenerated) {
-      log(`[whatsapp-bridge] Generated X-Bridge-Token (saved to ${tokenInfo.filePath}): ${bridgeToken}`);
+      const maskedSuffix = bridgeToken.length > 4 ? `••••${bridgeToken.slice(-4)}` : "••••";
+      log(`[whatsapp-bridge] Generated X-Bridge-Token (${maskedSuffix}) — read full token from ${tokenInfo.filePath}`);
     } else if (tokenInfo.source === "file") {
       log(`[whatsapp-bridge] Loaded X-Bridge-Token from ${tokenInfo.filePath}`);
     } else if (tokenInfo.source === "env") {
@@ -459,17 +471,50 @@ function createBridgeApp(options = {}) {
     };
   }
 
+  async function cleanupSocket(sock, awaitEnd = true) {
+    if (!sock) return;
+    const handlers = socketListeners.get(sock);
+    if (handlers) {
+      socketListeners.delete(sock);
+    }
+    if (handlers && sock.ev) {
+      try {
+        if (typeof sock.ev.off === "function") {
+          sock.ev.off("creds.update", handlers.saveCreds);
+          sock.ev.off("connection.update", handlers.onConnectionUpdate);
+        } else if (typeof sock.ev.removeListener === "function") {
+          sock.ev.removeListener("creds.update", handlers.saveCreds);
+          sock.ev.removeListener("connection.update", handlers.onConnectionUpdate);
+        } else if (typeof sock.ev.removeAllListeners === "function") {
+          sock.ev.removeAllListeners("creds.update");
+          sock.ev.removeAllListeners("connection.update");
+        }
+      } catch (_) {
+        // Ignore listener cleanup errors
+      }
+    }
+    if (typeof sock.end === "function") {
+      try {
+        if (awaitEnd) {
+          await sock.end(undefined);
+        } else {
+          Promise.resolve(sock.end(undefined)).catch(() => {});
+        }
+      } catch (_) {
+        // Ignore socket shutdown error
+      }
+    }
+  }
+
   async function stop() {
     state.stopped = true;
     clearReconnectTimer();
     state.connected = false;
     state.connection = "close";
-    if (activeSock && typeof activeSock.end === "function") {
-      try {
-        await activeSock.end(undefined);
-      } catch (_) {
-        // Ignore socket shutdown error
-      }
+    if (activeSock) {
+      const sockToClose = activeSock;
+      activeSock = null;
+      await cleanupSocket(sockToClose, true);
     }
     if (httpServer.listening) {
       await new Promise((resolve) => {

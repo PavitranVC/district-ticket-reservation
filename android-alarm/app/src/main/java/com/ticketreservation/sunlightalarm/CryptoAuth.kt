@@ -267,7 +267,11 @@ object CryptoAuth {
         if (clean.isEmpty() || clean.any { it.isWhitespace() }) return false
         return try {
             val uri = URI(clean)
-            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+            uri.scheme.equals("https", ignoreCase = true) &&
+                !uri.host.isNullOrBlank() &&
+                uri.rawUserInfo == null &&
+                !uri.rawAuthority.orEmpty().contains('@') &&
+                (uri.port == -1 || uri.port in 1..65535)
         } catch (_: URISyntaxException) {
             false
         }
@@ -394,7 +398,8 @@ object CryptoAuth {
 
         val rawKey = listOf("key", "auth_key", "authKey", "remote_pin", "remotePin")
             .firstNotNullOfOrNull { k ->
-                if (obj.isNull(k)) null else obj.optString(k, "").trim().takeIf { it.isNotEmpty() }
+                val v = obj.opt(k)
+                if (v is String) v.trim().takeIf { it.isNotEmpty() } else null
             } ?: throw IllegalArgumentException("Pairing JSON is missing 'key'.")
 
         val normalizedKey = normalizeAuthKey(rawKey)
@@ -404,12 +409,14 @@ object CryptoAuth {
 
         val topic = listOf("topic", "ntfy_topic", "ntfyTopic")
             .firstNotNullOfOrNull { k ->
-                if (obj.isNull(k)) null else obj.optString(k, "").trim().takeIf { it.isNotEmpty() }
+                val v = obj.opt(k)
+                if (v is String) v.trim().takeIf { it.isNotEmpty() } else null
             }
 
         val server = listOf("server", "ntfy_server", "ntfyServer")
             .firstNotNullOfOrNull { k ->
-                if (obj.isNull(k)) null else obj.optString(k, "").trim().trimEnd('/').takeIf { it.isNotEmpty() }
+                val v = obj.opt(k)
+                if (v is String) v.trim().trimEnd('/').takeIf { it.isNotEmpty() } else null
             }
         if (server != null) {
             require(isStrictHttpsUrl(server)) {
@@ -420,7 +427,13 @@ object CryptoAuth {
         val rawV = if (obj.has("v")) obj.opt("v") else ENVELOPE_VERSION_V2
         val version = when (rawV) {
             is Int -> rawV
-            is Long -> rawV.toInt()
+            is Long -> {
+                if (rawV == ENVELOPE_VERSION_V1.toLong() || rawV == ENVELOPE_VERSION_V2.toLong()) {
+                    rawV.toInt()
+                } else {
+                    throw IllegalArgumentException("Unsupported pairing version: $rawV")
+                }
+            }
             else -> throw IllegalArgumentException("Unsupported pairing version: $rawV")
         }
         require(version == 1 || version == 2) { "Unsupported pairing version: $version" }
@@ -680,10 +693,17 @@ object CryptoAuth {
         }
 
         val rawVersion = obj.opt("v")
-        if (rawVersion !is Int && rawVersion !is Long) {
-            return EnvelopeVerifyResult(valid = false, reason = "Invalid envelope version")
+        val version = when (rawVersion) {
+            is Int -> rawVersion
+            is Long -> {
+                if (rawVersion == ENVELOPE_VERSION_V1.toLong() || rawVersion == ENVELOPE_VERSION_V2.toLong()) {
+                    rawVersion.toInt()
+                } else {
+                    return EnvelopeVerifyResult(valid = false, reason = "Unsupported envelope version: $rawVersion")
+                }
+            }
+            else -> return EnvelopeVerifyResult(valid = false, reason = "Invalid envelope version")
         }
-        val version = rawVersion.toInt()
         if (version != ENVELOPE_VERSION_V1 && version != ENVELOPE_VERSION_V2) {
             return EnvelopeVerifyResult(valid = false, reason = "Unsupported envelope version: $rawVersion")
         }
@@ -762,7 +782,8 @@ object CryptoAuth {
             return EnvelopeVerifyResult(valid = false, alg = alg, version = version, reason = "Invalid envelope timestamp")
         }
         val ts = rawTs.toLong()
-        if (ts <= 0L || abs(nowMs - ts) > maxClockSkewMs) {
+        val diff = if (nowMs >= ts) nowMs - ts else ts - nowMs
+        if (maxClockSkewMs < 0L || ts <= 0L || diff < 0L || diff > maxClockSkewMs) {
             return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, version = version, reason = "Envelope timestamp outside clock skew window")
         }
 
@@ -839,7 +860,15 @@ object CryptoAuth {
                 return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "AES-GCM decryption failed")
             }
 
-            val decryptedText = String(plaintextBytes, StandardCharsets.UTF_8)
+            val decryptedText = try {
+                StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(plaintextBytes))
+                    .toString()
+            } catch (_: java.nio.charset.CharacterCodingException) {
+                return EnvelopeVerifyResult(valid = false, alg = alg, ts = ts, nonce = nonce, version = version, reason = "Decrypted payload is not valid UTF-8")
+            }
             try {
                 JSONObject(decryptedText)
             } catch (_: JSONException) {

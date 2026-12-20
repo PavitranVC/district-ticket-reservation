@@ -142,7 +142,13 @@ class NtfyEventFilterTest {
             .put("click", "https://www.district.in/checkout/xyz")
             .put("source", "firefox-extension")
 
-        val encryptedMsg = CryptoAuth.signEnvelope(inner, secret = authKey, nowMs = now)
+        val encryptedMsg = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            nowMs = now,
+            topic = "district-palazzo-dune3-chennai-alert",
+            channel = "ntfy-alert"
+        )
         val sseFrame = org.json.JSONObject()
             .put("id", "s1")
             .put("event", "message")
@@ -253,6 +259,21 @@ class NtfyEventFilterTest {
                 expectedTopic = "district-palazzo-dune3-chennai-alert",
                 expectedChannel = "ntfy-alert",
                 requireContextBinding = true
+            )
+        )
+
+        // Unbound v2 envelope (missing ctx) must be rejected by default when paired with dtk_ key
+        val unboundMsg = CryptoAuth.signEnvelope(inner, secret = authKey, nowMs = now)
+        val unboundFrame = org.json.JSONObject(sseFrame).put("message", unboundMsg).toString()
+        assertNull(
+            NtfyEventFilter.parseAndFilter(
+                jsonLine = unboundFrame,
+                remotePin = authKey,
+                requireSignedAlerts = true,
+                replayCache = NonceReplayCache(),
+                nowMs = now + 1_000L,
+                expectedTopic = "district-palazzo-dune3-chennai-alert",
+                expectedChannel = "ntfy-alert"
             )
         )
 

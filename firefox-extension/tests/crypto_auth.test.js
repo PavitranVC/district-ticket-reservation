@@ -325,4 +325,41 @@ describe("CryptoAuth v2 AES-256-GCM+HMAC-SHA256, 256-bit Master Keys, & PQC disp
     assert.equal(verifiedV1.valid, true);
     assert.equal(verifiedV1.version, 1);
   });
+
+  it("rejects NaN/negative clock skew, invalid hex, missing required ctx, and pairing server userinfo", async () => {
+    const now = 1797300000000;
+    const unbound = await cryptoAuth.signEnvelope({ title: "SEAT LOCKED" }, TEST_MASTER_KEY, { nowMs: now });
+    assert.equal((await cryptoAuth.verifyEnvelope(unbound, TEST_MASTER_KEY, { nowMs: NaN })).valid, false);
+    assert.equal((await cryptoAuth.verifyEnvelope(unbound, TEST_MASTER_KEY, { nowMs: now, maxClockSkewMs: NaN })).valid, false);
+    assert.equal((await cryptoAuth.verifyEnvelope(unbound, TEST_MASTER_KEY, { nowMs: now, maxClockSkewMs: -1 })).valid, false);
+    const missingCtx = await cryptoAuth.verifyEnvelope(unbound, TEST_MASTER_KEY, {
+      nowMs: now,
+      requireContextBinding: true
+    });
+    assert.equal(missingCtx.valid, false);
+    assert.match(missingCtx.reason, /context/i);
+
+    const badHexEnv = JSON.parse(unbound);
+    badHexEnv.sig = "zz" + badHexEnv.sig.slice(2);
+    assert.equal((await cryptoAuth.verifyEnvelope(badHexEnv, TEST_MASTER_KEY, { nowMs: now })).valid, false);
+    const badIvEnv = JSON.parse(unbound);
+    badIvEnv.iv = "gg" + badIvEnv.iv.slice(2);
+    assert.equal((await cryptoAuth.verifyEnvelope(badIvEnv, TEST_MASTER_KEY, { nowMs: now })).valid, false);
+    const badNonceEnv = JSON.parse(unbound);
+    badNonceEnv.nonce = "xx" + badNonceEnv.nonce.slice(2);
+    assert.equal((await cryptoAuth.verifyEnvelope(badNonceEnv, TEST_MASTER_KEY, { nowMs: now })).valid, false);
+    const badCtxEnv = JSON.parse(unbound);
+    badCtxEnv.ctx = "zz" + "0".repeat(14);
+    assert.equal((await cryptoAuth.verifyEnvelope(badCtxEnv, TEST_MASTER_KEY, { nowMs: now })).valid, false);
+
+    assert.throws(() =>
+      cryptoAuth.parsePairingPayload(JSON.stringify({ v: 2, key: TEST_MASTER_KEY, server: "https://user@ntfy.sh" }))
+    );
+    assert.throws(() =>
+      cryptoAuth.parsePairingPayload(JSON.stringify({ v: 2, key: TEST_MASTER_KEY, server: "https://@ntfy.sh" }))
+    );
+    assert.throws(() =>
+      cryptoAuth.parsePairingPayload(JSON.stringify({ v: 2, key: TEST_MASTER_KEY, server: "https://ntfy.sh:0" }))
+    );
+  });
 });

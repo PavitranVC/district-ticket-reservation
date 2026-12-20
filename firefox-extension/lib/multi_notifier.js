@@ -1,10 +1,10 @@
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require("./theatres.js"));
   } else {
-    root.DistrictMultiNotifier = factory();
+    root.DistrictMultiNotifier = factory(root.DistrictTheatres || null);
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function () {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod) {
   "use strict";
 
   const CHANNEL_SPECS = [
@@ -18,8 +18,7 @@
     { key: "signal", label: "Signal" }
   ];
 
-  const DISCORD_WEBHOOK_RE = /^https:\/\/(?:discord|discordapp)\.com\/api\/webhooks\/\S+$/i;
-  const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+  const DISCORD_WEBHOOK_HOSTS = new Set(["discord.com", "discordapp.com"]);
   const CHIME_FREQUENCIES_HZ = [523.25, 659.25, 783.99, 1046.5];
 
   function cleanStr(value) {
@@ -27,27 +26,42 @@
   }
 
   function isHttpsUrl(url) {
+    return theatresMod.isStrictHttpsUrl(url);
+  }
+
+  function isDiscordWebhookUrl(url) {
     const clean = cleanStr(url);
-    if (!clean || /\s/.test(clean)) return false;
+    if (!isHttpsUrl(clean) || clean.includes("\\")) return false;
+    const rawPath = clean
+      .replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, "")
+      .split(/[?#]/, 1)[0];
+    const rawPathLower = rawPath.toLowerCase();
+    if (
+      !rawPath.startsWith("/api/webhooks/") ||
+      rawPathLower.includes("..") ||
+      rawPathLower.includes("%2e") ||
+      rawPathLower.includes("%2f") ||
+      rawPathLower.includes("%5c")
+    ) {
+      return false;
+    }
     try {
       const parsed = new URL(clean);
-      return parsed.protocol === "https:" && Boolean(parsed.hostname);
+      if (!DISCORD_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+      if (!parsed.pathname.startsWith("/api/webhooks/")) return false;
+      const tail = parsed.pathname.slice("/api/webhooks/".length);
+      const segments = tail.split("/");
+      if (segments.length < 2 || segments.length > 3 || segments.some((seg) => !seg)) {
+        return false;
+      }
+      return /^\d+$/.test(segments[0]);
     } catch (_) {
       return false;
     }
   }
 
   function isLoopbackBridgeUrl(url) {
-    const clean = cleanStr(url);
-    if (!clean || /\s/.test(clean)) return false;
-    try {
-      const parsed = new URL(clean);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-      if (parsed.username || parsed.password) return false;
-      return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    } catch (_) {
-      return false;
-    }
+    return theatresMod.isLoopbackBridgeUrl(url);
   }
 
   function isAllowedChannelUrl(channel, url) {
@@ -192,7 +206,7 @@
     const requests = [];
     const invalidErrors = [];
     for (const webhookUrl of webhookUrls) {
-      if (!DISCORD_WEBHOOK_RE.test(webhookUrl) || !isHttpsUrl(webhookUrl)) {
+      if (!isDiscordWebhookUrl(webhookUrl)) {
         invalidErrors.push(
           "Discord webhook URL must start with https://discord.com/api/webhooks/ or https://discordapp.com/api/webhooks/"
         );

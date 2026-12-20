@@ -193,10 +193,11 @@
     const bytes = new Uint8Array(32);
     if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
       globalThis.crypto.getRandomValues(bytes);
+    } else if (typeof module === "object" && module.exports && typeof require === "function") {
+      const nodeCrypto = require("node:crypto");
+      bytes.set(nodeCrypto.randomBytes(32));
     } else {
-      for (let i = 0; i < bytes.length; i++) {
-        bytes[i] = Math.floor(Math.random() * 256);
-      }
+      throw new Error("Secure CSPRNG unavailable for generating auth key.");
     }
     let hex = "";
     for (let i = 0; i < bytes.length; i++) {
@@ -223,12 +224,38 @@
 
   const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
+  function hasAuthorityUserinfoOrBackslash(clean) {
+    const match = clean.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/);
+    return Boolean(match && (match[1].includes("@") || match[1].includes("\\")));
+  }
+
+  function isValidPort(parsed) {
+    if (!parsed || parsed.port === "") return true;
+    const portNum = Number(parsed.port);
+    return Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535;
+  }
+
   function isStrictHttpsUrl(url) {
     const clean = String(url || "").trim();
-    if (!clean || /\s/.test(clean)) return false;
+    if (!clean || /\s/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
     try {
       const parsed = new URL(clean);
-      return parsed.protocol === "https:" && Boolean(parsed.hostname);
+      if (parsed.protocol !== "https:" || !parsed.hostname) return false;
+      if (!isValidPort(parsed)) return false;
+      return !parsed.username && !parsed.password;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isDistrictUrl(url) {
+    const clean = String(url || "").trim();
+    if (!isStrictHttpsUrl(clean)) return false;
+    try {
+      const parsed = new URL(clean);
+      const host = parsed.hostname.toLowerCase();
+      if (parsed.port && parsed.port !== "443") return false;
+      return host === "district.in" || host === "www.district.in";
     } catch (_) {
       return false;
     }
@@ -236,10 +263,11 @@
 
   function isLoopbackBridgeUrl(url) {
     const clean = String(url || "").trim();
-    if (!clean || /\s/.test(clean)) return false;
+    if (!clean || /\s/.test(clean) || hasAuthorityUserinfoOrBackslash(clean)) return false;
     try {
       const parsed = new URL(clean);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (!isValidPort(parsed)) return false;
       if (parsed.username || parsed.password) return false;
       return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
     } catch (_) {
@@ -493,7 +521,7 @@
   function rewriteMovieUrlForCity(url, citySlug) {
     const raw = String(url || "").trim();
     const slug = String(citySlug || "chennai").trim().toLowerCase();
-    if (!raw) return "";
+    if (!raw || !isDistrictUrl(raw)) return "";
     if (!raw.includes(`-in-${slug}-`) && raw.includes("-movie-tickets-MV")) {
       return raw.replace("-movie-tickets-MV", `-movie-tickets-in-${slug}-MV`);
     }
@@ -508,7 +536,10 @@
     DEFAULT_CONFIG,
     generateAuthKey,
     generateRemotePin,
+    hasAuthorityUserinfoOrBackslash,
+    isValidPort,
     isStrictHttpsUrl,
+    isDistrictUrl,
     isLoopbackBridgeUrl,
     sanitizeNtfyTopic,
     parsePreferredRows,

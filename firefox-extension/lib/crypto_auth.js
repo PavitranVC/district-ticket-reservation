@@ -1,10 +1,10 @@
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
-    module.exports = factory();
+    module.exports = factory(require("./theatres.js"));
   } else {
-    root.DistrictCryptoAuth = factory();
+    root.DistrictCryptoAuth = factory(root.DistrictTheatres || null);
   }
-}(typeof globalThis !== "undefined" ? globalThis : this, function () {
+}(typeof globalThis !== "undefined" ? globalThis : this, function (theatresMod) {
   "use strict";
 
   const ENVELOPE_VERSION_V1 = 1;
@@ -77,7 +77,7 @@
   }
 
   function hexToBytes(hex) {
-    if (typeof hex !== "string" || hex.length % 2 !== 0) return null;
+    if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) return null;
     const out = new Uint8Array(hex.length / 2);
     for (let i = 0; i < out.length; i++) {
       const byteVal = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
@@ -402,16 +402,8 @@
     const topic = typeof rawTopic === "string" && rawTopic.trim() ? rawTopic.trim() : null;
     const rawServer = obj.server || obj.ntfy_server || obj.ntfyServer;
     const server = typeof rawServer === "string" && rawServer.trim() ? rawServer.trim().replace(/\/+$/, "") : null;
-    if (server !== null) {
-      let parsedServer = null;
-      try {
-        parsedServer = new URL(server);
-      } catch (_) {
-        parsedServer = null;
-      }
-      if (!parsedServer || parsedServer.protocol !== "https:" || !parsedServer.hostname) {
-        throw new Error("Pairing JSON 'server' must use https://.");
-      }
+    if (server !== null && !theatresMod.isStrictHttpsUrl(server)) {
+      throw new Error("Pairing JSON 'server' must use https://.");
     }
     const rawV = obj.v !== undefined ? obj.v : ENVELOPE_VERSION_V2;
     if (typeof rawV !== "number" || !Number.isInteger(rawV) || (rawV !== 1 && rawV !== 2)) {
@@ -781,13 +773,17 @@
       } else if (!constantTimeEqualBytes(hexToBytes(ctxTag), hexToBytes(expectedCtx))) {
         return { valid: false, alg, version: v, ctx: ctxTag, reason: "Envelope context binding mismatch (topic/channel)" };
       }
+    } else if (requireContextBinding && ctxTag === null) {
+      return { valid: false, alg, version: v, reason: "Missing required envelope context binding" };
     }
 
     if (typeof obj.ts !== "number" || !Number.isInteger(obj.ts) || obj.ts <= 0) {
       return { valid: false, alg, version: v, reason: "Invalid envelope timestamp" };
     }
     const ts = obj.ts;
-    if (Math.abs(Number(nowMs) - ts) > maxClockSkewMs) {
+    const effNowMs = Number(nowMs);
+    const effSkewMs = Number(maxClockSkewMs);
+    if (!Number.isFinite(effNowMs) || !Number.isFinite(effSkewMs) || effSkewMs < 0 || Math.abs(effNowMs - ts) > effSkewMs) {
       return { valid: false, alg, ts, version: v, reason: "Envelope timestamp outside clock skew window" };
     }
 

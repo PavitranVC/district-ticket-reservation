@@ -21,7 +21,25 @@ object AlarmPreferences {
     internal const val KEY_SCREEN_PRIVACY = "screen_privacy"
     private const val KEY_SEEN_NONCES = "seen_nonces"
     private const val KEY_LAST_KEEPALIVE_EPOCH_MS = "last_keepalive_epoch_ms"
+    internal const val KEY_RELAY_SYNC_WINDOW = "relay_sync_window"
     private const val MAX_PERSISTED_NONCES = 200
+
+    enum class RelaySyncWindow(
+        val prefValue: String,
+        val label: String,
+        val minIntervalMs: Long
+    ) {
+        AGGRESSIVE("aggressive", "Aggressive (Live)", 0L),
+        BALANCED("balanced", "Balanced (5 min)", 5L * 60L * 1000L),
+        BATTERY_SAVER("battery_saver", "Battery Saver (15 min)", 15L * 60L * 1000L);
+
+        companion object {
+            fun fromPrefValue(raw: String?): RelaySyncWindow {
+                val clean = raw?.trim()?.lowercase().orEmpty()
+                return values().firstOrNull { it.prefValue == clean } ?: AGGRESSIVE
+            }
+        }
+    }
 
     const val DEFAULT_TOPIC = TopicSanitizer.DEFAULT_TOPIC
     const val DEFAULT_SERVER = "https://ntfy.sh"
@@ -165,7 +183,13 @@ object AlarmPreferences {
 
     fun setRemotePin(context: Context, pin: String): String = setAuthKey(context, pin)
 
-    fun getCommandTopic(context: Context): String = "${getTopic(context)}-cmd"
+    fun getCommandTopic(context: Context): String = formatCommandTopic(getTopic(context))
+
+    internal fun formatCommandTopic(rawTopic: String): String {
+        val clean = TopicSanitizer.sanitize(rawTopic, fallback = "")
+        if (clean.isEmpty()) return ""
+        return if (clean.endsWith("-cmd")) clean else "$clean-cmd"
+    }
 
     fun isTopicLocked(context: Context): Boolean =
         prefs(context).getBoolean(KEY_TOPIC_LOCKED, false)
@@ -207,6 +231,20 @@ object AlarmPreferences {
 
     fun setScreenPrivacyEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_SCREEN_PRIVACY, enabled).apply()
+    }
+
+    fun getRelaySyncWindow(context: Context): RelaySyncWindow =
+        getRelaySyncWindow(prefs(context))
+
+    internal fun getRelaySyncWindow(sp: SharedPreferences): RelaySyncWindow =
+        RelaySyncWindow.fromPrefValue(sp.getString(KEY_RELAY_SYNC_WINDOW, RelaySyncWindow.AGGRESSIVE.prefValue))
+
+    fun setRelaySyncWindow(context: Context, window: RelaySyncWindow) {
+        setRelaySyncWindow(prefs(context), window)
+    }
+
+    internal fun setRelaySyncWindow(sp: SharedPreferences, window: RelaySyncWindow) {
+        sp.edit().putString(KEY_RELAY_SYNC_WINDOW, window.prefValue).apply()
     }
 
     @Synchronized

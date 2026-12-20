@@ -292,4 +292,121 @@ describe("whatsapp-bridge HTTP server and Baileys lifecycle", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("masks newly generated X-Bridge-Token in startup logs, uses targeted ev.off(), and prevents post-stop socket creation", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-sec-"));
+    const logs = [];
+    const socketsCreated = [];
+    let endCalls = 0;
+
+    const mockBaileys = {
+      DisconnectReason: { loggedOut: 401, connectionReplaced: 440, restartRequired: 515 },
+      async useMultiFileAuthState() {
+        return { state: { creds: {}, keys: {} }, async saveCreds() {} };
+      },
+      makeWASocket() {
+        const sock = {
+          ev: new EventEmitter(),
+          async sendMessage() {
+            return { key: { id: "m1" } };
+          },
+          end() {
+            endCalls += 1;
+            if (endCalls === 1 && onFirstEnd) {
+              onFirstEnd();
+              return Promise.reject(new Error("benign close error"));
+            }
+            return Promise.resolve();
+          }
+        };
+        socketsCreated.push(sock);
+        return sock;
+      }
+    };
+    let onFirstEnd = null;
+
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      loadBaileys: async () => mockBaileys,
+      log(msg) {
+        logs.push(msg);
+      },
+      logError() {}
+    });
+
+    try {
+      const info = await app.start({ connectSocket: true });
+      const genLog = logs.find((m) => m.includes("Generated X-Bridge-Token"));
+      assert.ok(genLog, "Expected generated token startup log");
+      assert.equal(genLog.includes(info.token), false, "Full token must not be logged in plaintext");
+      assert.ok(genLog.includes(info.token.slice(-4)));
+      assert.ok(genLog.includes("bridge_token.txt"));
+
+      const sock1 = socketsCreated[0];
+      let thirdPartyHits = 0;
+      sock1.ev.on("connection.update", () => {
+        thirdPartyHits += 1;
+      });
+      assert.equal(sock1.ev.listenerCount("connection.update"), 2);
+
+      // Trigger stop() specifically inside cleanupSocket(prevSock, false) microtask yield
+      let stopPromise = null;
+      onFirstEnd = () => {
+        stopPromise = app.stop();
+      };
+      const reconnectedSock = await app.connectWhatsApp();
+      assert.ok(stopPromise, "Expected stop() to run during cleanupSocket");
+      await stopPromise;
+      assert.equal(reconnectedSock, null);
+      assert.equal(socketsCreated.length, 1);
+      assert.equal(sock1.ev.listenerCount("connection.update"), 1);
+      sock1.ev.emit("connection.update", { connection: "open" });
+      assert.equal(thirdPartyHits, 1);
+    } finally {
+      await app.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back cleanly when mock event emitter lacks off() and removeListener()", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-fb-"));
+    const removedEvents = [];
+    const mockBaileys = {
+      DisconnectReason: { loggedOut: 401, connectionReplaced: 440, restartRequired: 515 },
+      async useMultiFileAuthState() {
+        return { state: { creds: {}, keys: {} }, async saveCreds() {} };
+      },
+      makeWASocket() {
+        return {
+          ev: {
+            on() {},
+            removeAllListeners(name) {
+              removedEvents.push(name);
+            }
+          },
+          async sendMessage() {
+            return { key: { id: "m1" } };
+          },
+          async end() {}
+        };
+      }
+    };
+
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      loadBaileys: async () => mockBaileys,
+      log() {},
+      logError() {}
+    });
+
+    try {
+      await app.start({ connectSocket: true });
+      await app.stop();
+      assert.deepEqual(removedEvents, ["creds.update", "connection.update"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

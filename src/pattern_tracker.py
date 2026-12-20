@@ -256,6 +256,20 @@ def resolve_target_iso_date(target: TargetConfig, reference_date: date | None = 
     return parsed or DEFAULT_TARGET_DATE
 
 
+def _dedupe_format_label(text: str) -> str:
+    cleaned = _clean_space(text)
+    if not cleaned:
+        return ""
+    seen: set[str] = set()
+    out: list[str] = []
+    for token in cleaned.split(" "):
+        key = token.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(token)
+    return " ".join(out)
+
+
 def _to_candidate(raw: ShowtimeCandidate | Mapping[str, Any]) -> ShowtimeCandidate:
     if isinstance(raw, ShowtimeCandidate):
         return raw
@@ -390,7 +404,9 @@ def summarize_page_snapshot(
             if avail and is_palazzo:
                 palazzo_any_open = True
                 if cand.format_text:
-                    palazzo_formats.append(cand.format_text)
+                    clean_fmt = _dedupe_format_label(cand.format_text)
+                    if clean_fmt:
+                        palazzo_formats.append(clean_fmt)
 
             if is_imax_2d:
                 imax_total_count += 1

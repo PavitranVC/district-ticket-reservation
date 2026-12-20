@@ -129,7 +129,9 @@ class TicketNotificationBridgeService : NotificationListenerService() {
         // If official ntfy app displays an encrypted v2 JSON envelope, decrypt & verify it directly
         if (pkg == "io.heckel.ntfy") {
             val rawCandidate = effectiveBigText.ifBlank { text }.trim()
-            if (rawCandidate.startsWith("{") && AlarmPreferences.getAuthKey(this).isNotEmpty()) {
+            val hasAuthKey = AlarmPreferences.getAuthKey(this).isNotEmpty()
+            val requireSigned = AlarmPreferences.isRequireSignedAlerts(this)
+            if (rawCandidate.startsWith("{") && hasAuthKey) {
                 val decrypted = SunlightAlarmDispatcher.processNtfyEnvelopePayload(
                     context = this,
                     envelopeJson = rawCandidate,
@@ -138,8 +140,15 @@ class TicketNotificationBridgeService : NotificationListenerService() {
                 )
                 if (decrypted != null) {
                     Log.i(TAG, "Triggered Sunlight Alarm via decrypted ntfy FCM bridge notification")
+                } else if (requireSigned) {
+                    Log.w(TAG, "Dropped unverified/replayed ntfy FCM bridge JSON envelope (requireSignedAlerts=true)")
+                }
+                if (decrypted != null || requireSigned) {
                     return
                 }
+            } else if (requireSigned && hasAuthKey) {
+                Log.w(TAG, "Dropped unsigned plaintext ntfy FCM bridge notification (requireSignedAlerts=true)")
+                return
             }
         }
 

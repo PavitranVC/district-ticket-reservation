@@ -50,8 +50,10 @@ class NtfyListenerService : Service() {
 
         const val LISTENER_CHANNEL_ID = "ntfy_listener_channel"
         const val ALARM_CHANNEL_ID = "sunlight_alarm_silent_channel"
+        const val SEAT_TRENDS_CHANNEL_ID = "seat_trends_silent_channel"
         const val NOTIFICATION_ID_LISTENER = 1001
         const val NOTIFICATION_ID_ALARM = 2002
+        const val NOTIFICATION_ID_TRENDS = 3003
 
         private val serviceRunning = AtomicBoolean(false)
         private val streamConnected = AtomicBoolean(false)
@@ -235,14 +237,109 @@ class NtfyListenerService : Service() {
         }
     }
 
+    internal class ActiveStreamSlot<C : Any, R : Any, N : Any>(
+        private val streamConnected: AtomicBoolean,
+        private val connectAttemptStartedElapsedMs: AtomicLong,
+        private val lastForceDisconnectElapsedMs: AtomicLong,
+        private val lastStreamActivityElapsedMs: AtomicLong
+    ) {
+        data class Resources<C : Any, R : Any>(val connection: C?, val reader: R?)
+
+        private val lock = Any()
+        private val running = AtomicBoolean(false)
+        private val generation = AtomicLong(0L)
+
+        @Volatile
+        var connection: C? = null
+            private set
+
+        @Volatile
+        var reader: R? = null
+            private set
+
+        @Volatile
+        var network: N? = null
+            private set
+
+        fun isRunning(): Boolean = running.get()
+
+        fun isCurrentWorker(gen: Long): Boolean = running.get() && generation.get() == gen
+
+        fun startNextGeneration(nowElapsedMs: Long): Long = synchronized(lock) {
+            running.set(true)
+            lastStreamActivityElapsedMs.set(nowElapsedMs)
+            generation.incrementAndGet()
+        }
+
+        fun stopAndDrain(): Resources<C, R> = synchronized(lock) {
+            running.set(false)
+            generation.incrementAndGet()
+            streamConnected.set(false)
+            connectAttemptStartedElapsedMs.set(0L)
+            lastForceDisconnectElapsedMs.set(0L)
+            val drained = Resources(connection, reader)
+            connection = null
+            reader = null
+            network = null
+            drained
+        }
+
+        fun snapshotResources(): Resources<C, R> = synchronized(lock) {
+            Resources(connection, reader)
+        }
+
+        fun markConnectAttemptStarted(gen: Long, nowElapsedMs: Long): Boolean = synchronized(lock) {
+            if (!isCurrentWorker(gen)) return false
+            connectAttemptStartedElapsedMs.set(nowElapsedMs)
+            true
+        }
+
+        fun tryRegisterConnection(gen: Long, conn: C, connNetwork: N?): Boolean = synchronized(lock) {
+            if (!isCurrentWorker(gen)) return false
+            network = connNetwork
+            connection = conn
+            true
+        }
+
+        fun tryRegisterReader(gen: Long, newReader: R, openElapsedMs: Long): Boolean = synchronized(lock) {
+            if (!isCurrentWorker(gen)) return false
+            connectAttemptStartedElapsedMs.set(0L)
+            lastForceDisconnectElapsedMs.set(0L)
+            lastStreamActivityElapsedMs.set(openElapsedMs)
+            reader = newReader
+            streamConnected.set(true)
+            true
+        }
+
+        fun releaseIfMatches(conn: C?, rdr: R?) = synchronized(lock) {
+            val matchesConn = conn != null && connection === conn
+            val matchesReader = rdr != null && reader === rdr
+            if (matchesConn || matchesReader) {
+                streamConnected.set(false)
+                connectAttemptStartedElapsedMs.set(0L)
+            }
+            if (matchesReader) {
+                reader = null
+            }
+            if (matchesConn) {
+                connection = null
+                network = null
+            }
+        }
+    }
+
     private enum class BackoffWaitResult {
         STOPPED,
         ELAPSED,
         WOKEN_BY_NETWORK
     }
 
-    private val running = AtomicBoolean(false)
-    private val streamGeneration = AtomicLong(0L)
+    private val streamSlot = ActiveStreamSlot<HttpURLConnection, BufferedReader, Network>(
+        streamConnected = streamConnected,
+        connectAttemptStartedElapsedMs = connectAttemptStartedElapsedMs,
+        lastForceDisconnectElapsedMs = lastForceDisconnectElapsedMs,
+        lastStreamActivityElapsedMs = lastStreamActivityElapsedMs
+    )
     private val cursorTracker = SseCursorTracker()
     private val reconnectLock = Object()
     private val ioWakeLock = TimedWakeLock("SunlightAlarm:SseConnect")
@@ -263,15 +360,6 @@ class NtfyListenerService : Service() {
     private var workerThread: Thread? = null
     private var connectivityManager: ConnectivityManager? = null
     private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
-
-    @Volatile
-    private var activeConnection: HttpURLConnection? = null
-
-    @Volatile
-    private var activeReader: BufferedReader? = null
-
-    @Volatile
-    private var activeConnectionNetwork: Network? = null
 
     @Volatile
     private var reconnectWakeRequested: Boolean = false
@@ -434,11 +522,11 @@ class NtfyListenerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun isWorkerHealthy(): Boolean = running.get() && (workerThread?.isAlive == true)
+    private fun isWorkerHealthy(): Boolean = streamSlot.isRunning() && (workerThread?.isAlive == true)
 
     private fun isCurrentStreamStale(): Boolean = ListenerWatchdogPolicy.isStreamStale(
         hasUsableNetwork = hasUsableNetwork(),
-        hasActiveReader = activeReader != null,
+        hasActiveReader = streamSlot.reader != null,
         lastStreamActivityElapsedMs = lastStreamActivityElapsedMs.get(),
         nowElapsedMs = SystemClock.elapsedRealtime()
     )
@@ -462,19 +550,10 @@ class NtfyListenerService : Service() {
     }
 
     private fun stopStreamWorker() {
-        running.set(false)
-        streamConnected.set(false)
-        connectAttemptStartedElapsedMs.set(0L)
-        lastForceDisconnectElapsedMs.set(0L)
-        streamGeneration.incrementAndGet()
+        val (connToClose, readerToClose) = streamSlot.stopAndDrain()
         synchronized(reconnectLock) {
             reconnectLock.notifyAll()
         }
-        val connToClose = activeConnection
-        val readerToClose = activeReader
-        activeConnection = null
-        activeReader = null
-        activeConnectionNetwork = null
         val threadToInterrupt = workerThread
         workerThread = null
 
@@ -503,11 +582,12 @@ class NtfyListenerService : Service() {
 
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (!running.get()) return
-                    val hasActiveConn = activeConnection != null || activeReader != null
+                    if (!streamSlot.isRunning()) return
+                    val (snapConn, snapReader) = streamSlot.snapshotResources()
+                    val hasActiveConn = snapConn != null || snapReader != null
                     val shouldInterrupt = ListenerWatchdogPolicy.shouldInterruptActiveSocketOnAvailable(
                         hasActiveConnection = hasActiveConn,
-                        activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
+                        activeConnectionNetworkHandle = streamSlot.network?.networkHandle,
                         availableNetworkHandle = network.networkHandle
                     ) || isCurrentStreamStale()
                     wakeReconnect()
@@ -519,7 +599,7 @@ class NtfyListenerService : Service() {
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    if (!running.get()) return
+                    if (!streamSlot.isRunning()) return
                     val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     val streamStale = isCurrentStreamStale()
@@ -527,7 +607,7 @@ class NtfyListenerService : Service() {
                         wasValidated = lastDefaultNetworkValidated,
                         hasInternet = hasInternet,
                         isValidated = isValidated,
-                        hasActiveReader = activeReader != null,
+                        hasActiveReader = streamSlot.reader != null,
                         streamStale = streamStale
                     )
                     lastDefaultNetworkValidated = hasInternet && isValidated
@@ -538,9 +618,9 @@ class NtfyListenerService : Service() {
                 }
 
                 override fun onLost(network: Network) {
-                    if (!running.get()) return
+                    if (!streamSlot.isRunning()) return
                     lastDefaultNetworkValidated = false
-                    val currentConnNetwork = activeConnectionNetwork
+                    val currentConnNetwork = streamSlot.network
                     if (currentConnNetwork == network || currentConnNetwork == null) {
                         Log.w(TAG, "Active default network lost; closing stale SSE socket")
                         interruptActiveConnection()
@@ -608,12 +688,13 @@ class NtfyListenerService : Service() {
 
     private fun wakeOrRefreshNetwork() {
         val nowElapsed = SystemClock.elapsedRealtime()
+        val (snapConn, snapReader) = streamSlot.snapshotResources()
         val action = ListenerWatchdogPolicy.evaluateWakeAction(
             hasUsableNetwork = hasUsableNetwork(),
             workerAlive = isWorkerHealthy(),
-            hasActiveConnection = activeConnection != null,
-            hasActiveReader = activeReader != null,
-            activeConnectionNetworkHandle = activeConnectionNetwork?.networkHandle,
+            hasActiveConnection = snapConn != null,
+            hasActiveReader = snapReader != null,
+            activeConnectionNetworkHandle = streamSlot.network?.networkHandle,
             currentNetworkHandle = currentActiveNetworkHandle(),
             lastStreamActivityElapsedMs = lastStreamActivityElapsedMs.get(),
             connectAttemptStartedElapsedMs = connectAttemptStartedElapsedMs.get(),
@@ -644,8 +725,7 @@ class NtfyListenerService : Service() {
     }
 
     private fun interruptActiveConnection() {
-        val connToClose = activeConnection
-        val readerToClose = activeReader
+        val (connToClose, readerToClose) = streamSlot.snapshotResources()
         if (connToClose != null || readerToClose != null) {
             try {
                 closeExecutor.execute {
@@ -678,17 +758,14 @@ class NtfyListenerService : Service() {
 
     private fun restartStreamLoop() {
         stopStreamWorker()
-        running.set(true)
-        lastStreamActivityElapsedMs.set(SystemClock.elapsedRealtime())
-        val gen = streamGeneration.incrementAndGet()
+        val gen = streamSlot.startNextGeneration(SystemClock.elapsedRealtime())
         workerThread = Thread({ runSseLoop(gen) }, "NtfySseWorker-$gen").apply {
             isDaemon = true
             start()
         }
     }
 
-    private fun isCurrentWorker(gen: Long): Boolean =
-        running.get() && streamGeneration.get() == gen
+    private fun isCurrentWorker(gen: Long): Boolean = streamSlot.isCurrentWorker(gen)
 
     private fun recordKeepaliveActivity(persistImmediately: Boolean) {
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -737,7 +814,9 @@ class NtfyListenerService : Service() {
             }
 
             try {
-                connectAttemptStartedElapsedMs.set(SystemClock.elapsedRealtime())
+                if (!streamSlot.markConnectAttemptStarted(gen, SystemClock.elapsedRealtime())) {
+                    break
+                }
                 ioWakeLock.acquire(this)
                 handoffWakeLock.release()
 
@@ -761,7 +840,7 @@ class NtfyListenerService : Service() {
                     ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
                         connectivityManager = it
                     }
-                activeConnectionNetwork = cm?.activeNetwork
+                val connNetwork = cm?.activeNetwork
                 conn = (URL(sseUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = CONNECT_TIMEOUT_MS
@@ -771,11 +850,9 @@ class NtfyListenerService : Service() {
                     setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Cache-Control", "no-cache")
                 }
-                if (!isCurrentWorker(gen)) {
-                    closeStreamResources(null, conn)
+                if (!streamSlot.tryRegisterConnection(gen, conn, connNetwork)) {
                     break
                 }
-                activeConnection = conn
 
                 val code = conn.responseCode
                 if (code !in 200..299) {
@@ -792,12 +869,9 @@ class NtfyListenerService : Service() {
                 }
 
                 reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
-                val openElapsed = SystemClock.elapsedRealtime()
-                connectAttemptStartedElapsedMs.set(0L)
-                lastForceDisconnectElapsedMs.set(0L)
-                lastStreamActivityElapsedMs.set(openElapsed)
-                activeReader = reader
-                streamConnected.set(true)
+                if (!streamSlot.tryRegisterReader(gen, reader, SystemClock.elapsedRealtime())) {
+                    break
+                }
                 ioWakeLock.release()
 
                 val accumulator = SseLineAccumulator()
@@ -860,16 +934,8 @@ class NtfyListenerService : Service() {
                 }
             } finally {
                 ioWakeLock.release()
-                streamConnected.set(false)
-                connectAttemptStartedElapsedMs.set(0L)
+                streamSlot.releaseIfMatches(conn, reader)
                 closeStreamResources(reader, conn)
-                if (activeReader === reader) {
-                    activeReader = null
-                }
-                if (activeConnection === conn) {
-                    activeConnection = null
-                }
-                activeConnectionNetwork = null
             }
         }
     }

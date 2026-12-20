@@ -590,12 +590,16 @@ def verify_envelope(
                 ctx=ctx_tag,
                 reason="Envelope context binding mismatch (topic/channel)",
             )
+    elif require_context_binding and ctx_tag is None:
+        return EnvelopeVerifyResult(
+            valid=False, alg=alg, version=raw_v, reason="Missing required envelope context binding"
+        )
 
     raw_ts = obj.get("ts")
     if isinstance(raw_ts, bool) or not isinstance(raw_ts, int) or raw_ts <= 0:
         return EnvelopeVerifyResult(valid=False, alg=alg, version=raw_v, reason="Invalid envelope timestamp")
     eff_now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    if abs(eff_now - raw_ts) > max_clock_skew_ms:
+    if max_clock_skew_ms < 0 or abs(eff_now - raw_ts) > max_clock_skew_ms:
         return EnvelopeVerifyResult(
             valid=False,
             alg=alg,

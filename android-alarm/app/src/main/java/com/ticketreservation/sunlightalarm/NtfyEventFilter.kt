@@ -73,8 +73,9 @@ object NtfyEventFilter {
         strictV2Only: Boolean? = null,
         expectedTopic: String? = null,
         expectedChannel: String? = "ntfy-alert",
-        requireContextBinding: Boolean = false,
-        onVerifiedNonce: ((String) -> Unit)? = null
+        requireContextBinding: Boolean? = null,
+        onVerifiedNonce: ((String) -> Unit)? = null,
+        onTimelineUpdate: ((String, JSONObject) -> Unit)? = null
     ): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
         if (!trimmed.startsWith("{")) return null
@@ -129,6 +130,8 @@ object NtfyEventFilter {
             if (innerJsonObj == null) {
                 return null
             }
+            val effectiveStrictV2 = strictV2Only ?: CryptoAuth.isMasterKeyFormat(cleanPin)
+            val effectiveRequireCtx = requireContextBinding ?: effectiveStrictV2
             val verification = CryptoAuth.verifyEnvelope(
                 envelopeJson = rawMessage,
                 secret = cleanPin,
@@ -138,7 +141,7 @@ object NtfyEventFilter {
                 strictV2Only = strictV2Only,
                 expectedTopic = expectedTopic?.takeIf { it.isNotBlank() } ?: topic.takeIf { it.isNotEmpty() },
                 expectedChannel = expectedChannel,
-                requireContextBinding = requireContextBinding
+                requireContextBinding = effectiveRequireCtx
             )
             if (!verification.valid || verification.payload == null) {
                 return null
@@ -149,7 +152,12 @@ object NtfyEventFilter {
             if (payloadObj.has("cmd")) {
                 return null
             }
-            if (payloadObj.optNonNullString("type").equals("REMOTE_STATUS", ignoreCase = true)) {
+            val payloadType = payloadObj.optNonNullString("type").trim()
+            if (payloadType.equals("REMOTE_STATUS", ignoreCase = true)) {
+                return null
+            }
+            if (SeatTimelineStore.isTimelineUpdateType(payloadType)) {
+                onTimelineUpdate?.invoke(id, payloadObj)
                 return null
             }
 
@@ -183,6 +191,9 @@ object NtfyEventFilter {
                 if (signedPayloadObj.has("cmd")) {
                     return null
                 }
+                if (SeatTimelineStore.isTimelineUpdateType(signedPayloadObj.optNonNullString("type"))) {
+                    return null
+                }
                 tagsList = parseTags(signedPayloadObj.opt("tags")).ifEmpty { outerTagsList }
                 if (tagsList.any { it.equals("remote-status", ignoreCase = true) }) {
                     return null
@@ -198,6 +209,9 @@ object NtfyEventFilter {
                     .ifBlank { obj.optNonNullString("click").trim() }
                     .ifBlank { CHECKOUT_URL_REGEX.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
             } else {
+                if (innerJsonObj != null && SeatTimelineStore.isTimelineUpdateType(innerJsonObj.optNonNullString("type"))) {
+                    return null
+                }
                 tagsList = outerTagsList
                 title = obj.optNonNullString("title").trim().ifBlank { "Ticket Alert" }
                 message = rawMessage.ifBlank { title }

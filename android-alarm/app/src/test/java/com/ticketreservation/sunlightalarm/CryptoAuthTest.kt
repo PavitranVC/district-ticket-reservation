@@ -349,5 +349,96 @@ class CryptoAuthTest {
                 requireContextBinding = true
             ).valid
         )
+        assertFalse(
+            CryptoAuth.verifyEnvelope(
+                unbound,
+                secret = TEST_MASTER_KEY,
+                nowMs = now,
+                requireContextBinding = true
+            ).valid
+        )
+    }
+
+    @Test
+    fun hardening_rejectsVersionTruncationInvalidUtf8NonStringCoercionAndUrlUserinfo() {
+        val now = 1_797_300_000_000L
+        val truncatedV2 = (1L shl 32) + 2L
+
+        // Reject Long -> Int truncation in parsePairingPayload and verifyEnvelope
+        val badPairingVer = JSONObject().put("v", truncatedV2).put("key", TEST_MASTER_KEY).toString()
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoAuth.parsePairingPayload(badPairingVer)
+        }
+        val validV2 = CryptoAuth.signEnvelope(JSONObject().put("title", "OK"), TEST_MASTER_KEY, nowMs = now)
+        val badEnvVer = JSONObject(validV2).put("v", truncatedV2).toString()
+        assertFalse(CryptoAuth.verifyEnvelope(badEnvVer, secret = TEST_MASTER_KEY, nowMs = now).valid)
+
+        // Reject non-string JSON coercion in parsePairingPayload
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoAuth.parsePairingPayload(JSONObject().put("v", 2).put("key", 123456).toString())
+        }
+        assertNull(
+            CryptoAuth.parsePairingPayload(
+                JSONObject().put("v", 2).put("key", TEST_MASTER_KEY).put("topic", 999).toString()
+            ).topic
+        )
+        assertNull(
+            CryptoAuth.parsePairingPayload(
+                JSONObject().put("v", 2).put("key", TEST_MASTER_KEY).put("server", 999).toString()
+            ).server
+        )
+
+        // Reject URL userinfo (including empty @) and invalid port
+        for (badUrl in listOf(
+            "https://user:pass@ntfy.sh",
+            "https://user@ntfy.sh",
+            "https://@ntfy.sh",
+            "https://:@ntfy.sh",
+            "https://ntfy.sh:99999",
+            "https://ntfy.sh\\@evil.com"
+        )) {
+            assertFalse("Expected reject: $badUrl", CryptoAuth.isStrictHttpsUrl(badUrl))
+            assertThrows(IllegalArgumentException::class.java) {
+                CryptoAuth.parsePairingPayload(
+                    JSONObject().put("v", 2).put("key", TEST_MASTER_KEY).put("server", badUrl).toString()
+                )
+            }
+        }
+        assertTrue(CryptoAuth.isStrictHttpsUrl("https://ntfy.sh"))
+
+        // Reject negative maxClockSkewMs & handle Long.MAX_VALUE without overflow
+        assertFalse(CryptoAuth.verifyEnvelope(validV2, secret = TEST_MASTER_KEY, nowMs = now, maxClockSkewMs = -1L).valid)
+        assertFalse(CryptoAuth.verifyEnvelope(validV2, secret = TEST_MASTER_KEY, nowMs = Long.MIN_VALUE).valid)
+
+        // Reject invalid UTF-8 bytes inside decrypted AES-256-GCM payload
+        val invalidUtf8Bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xC0.toByte(), 0xAF.toByte())
+        val nonce = "0123456789abcdef0123456789abcdef"
+        val ivHex = "aabbccddeeff001122334455"
+        val ivBytes = ivHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val aad = "2|${CryptoAuth.ALG_AES_GCM_HMAC_SHA256}|$now|$nonce".toByteArray(Charsets.UTF_8)
+        val (encKey, _) = CryptoAuth.deriveSubkeysV2(TEST_MASTER_KEY)
+        val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(encKey, "AES"),
+            javax.crypto.spec.GCMParameterSpec(128, ivBytes)
+        )
+        cipher.updateAAD(aad)
+        val ctB64 = java.util.Base64.getEncoder().encodeToString(cipher.doFinal(invalidUtf8Bytes))
+        val macInput = "2|${CryptoAuth.ALG_AES_GCM_HMAC_SHA256}|$now|$nonce|$ivHex|$ctB64"
+        val sig = CryptoAuth.getProvider(CryptoAuth.ALG_AES_GCM_HMAC_SHA256)
+            .sign(macInput.toByteArray(Charsets.UTF_8), TEST_MASTER_KEY)
+        val invalidUtf8Env = JSONObject()
+            .put("v", 2)
+            .put("alg", CryptoAuth.ALG_AES_GCM_HMAC_SHA256)
+            .put("ts", now)
+            .put("nonce", nonce)
+            .put("iv", ivHex)
+            .put("ct", ctB64)
+            .put("sig", sig)
+            .toString()
+        val utf8Res = CryptoAuth.verifyEnvelope(invalidUtf8Env, secret = TEST_MASTER_KEY, nowMs = now)
+        assertFalse(utf8Res.valid)
+        assertTrue(utf8Res.reason.contains("UTF-8", ignoreCase = true))
     }
 }

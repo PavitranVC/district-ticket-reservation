@@ -239,7 +239,7 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     const expiredSigned = await cryptoAuth.signEnvelope(
       { cmd: "STOP", source: "android" },
       TEST_MASTER_KEY,
-      { nowMs: fixedNow - 200000 }
+      { nowMs: fixedNow - 200000, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
     );
     const expiredRes = await controller.handleRemoteSseMessage(
       JSON.stringify({ id: "e2", event: "message", message: expiredSigned })
@@ -248,7 +248,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.match(expiredRes.reason, /skew/i);
 
     // Tampered ciphertext must be rejected
-    const validStop = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, TEST_MASTER_KEY, { nowMs: fixedNow });
+    const validStop = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      TEST_MASTER_KEY,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
     const tamperedStop = JSON.parse(validStop);
     tamperedStop.ct = (tamperedStop.ct[0] === "A" ? "B" : "A") + tamperedStop.ct.slice(1);
     const tamperedRes = await controller.handleRemoteSseMessage(
@@ -257,15 +261,29 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(tamperedRes.ok, false);
     assert.equal(controller.runtimeState.status, "WATCHING");
 
-    // Valid encrypted STOP succeeds, then replaying same nonce fails
-    const validSse1 = JSON.stringify({ id: "e4", event: "message", message: validStop });
+    // Unbound v2 envelope (missing ctx) must be rejected when strictV2Only is enabled
+    const unboundStop = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, TEST_MASTER_KEY, { nowMs: fixedNow });
+    const unboundRes = await controller.handleRemoteSseMessage(
+      JSON.stringify({ id: "e3b", event: "message", message: unboundStop })
+    );
+    assert.equal(unboundRes.ok, false);
+    assert.match(unboundRes.reason, /context binding/i);
+    assert.equal(controller.runtimeState.status, "WATCHING");
+
+    // Valid context-bound encrypted STOP succeeds, then replaying same nonce fails
+    const validBoundStop = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      TEST_MASTER_KEY,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
+    const validSse1 = JSON.stringify({ id: "e4", event: "message", message: validBoundStop });
     const okRes = await controller.handleRemoteSseMessage(validSse1);
     assert.equal(okRes.ok, true);
     assert.equal(controller.runtimeState.status, "IDLE");
 
     controller.runtimeState.status = "WATCHING";
     const replayRes = await controller.handleRemoteSseMessage(
-      JSON.stringify({ id: "e5-different-id", event: "message", message: validStop })
+      JSON.stringify({ id: "e5-different-id", event: "message", message: validBoundStop })
     );
     assert.equal(replayRes.ok, false);
     assert.match(replayRes.reason, /Replay/i);
@@ -301,8 +319,10 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     const es = env.eventSources[0];
     es.emitOpen();
 
-    // Start watcher (auto-locks topicLocked, runs poll 1 -> records patternHistory & schedules 300-420s Pattern Watch sleep)
-    await controller.startWatcher(env.storageData.watcherConfig);
+    // Start watcher (auto-locks topicLocked, returns authoritative config, runs poll 1 -> records patternHistory & schedules 300-420s Pattern Watch sleep)
+    const startRes = await controller.startWatcher(env.storageData.watcherConfig);
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.config.topicLocked, true);
     await new Promise((resolve) => globalThis.setTimeout(resolve, 15));
     assert.equal(env.storageData.watcherConfig.topicLocked, true);
     assert.equal(controller.runtimeState.status, "WATCHING");
@@ -314,7 +334,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.ok(pollTimers[0].delayMs >= 300000 && pollTimers[0].delayMs <= 448000);
 
     // PAUSE stops poll timer while keeping EventSource alive
-    const pauseEnvelope = await cryptoAuth.signEnvelope({ cmd: "PAUSE", source: "android" }, key, { nowMs: fixedNow });
+    const pauseEnvelope = await cryptoAuth.signEnvelope(
+      { cmd: "PAUSE", source: "android" },
+      key,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
     const pauseRes = await controller.handleRemoteSseMessage(
       JSON.stringify({ id: "cmd1", event: "message", message: pauseEnvelope })
     );
@@ -324,7 +348,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.equal(es.closed, false);
 
     // STATUS posts encrypted v2 AES-256-GCM+HMAC-SHA256 summary back to main ntfyTopic with zero plaintext headers
-    const statusEnvelope = await cryptoAuth.signEnvelope({ cmd: "STATUS", source: "android" }, key, { nowMs: fixedNow });
+    const statusEnvelope = await cryptoAuth.signEnvelope(
+      { cmd: "STATUS", source: "android" },
+      key,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
     const statusRes = await controller.handleRemoteSseMessage(
       JSON.stringify({ id: "cmd2", event: "message", message: statusEnvelope })
     );
@@ -359,7 +387,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     assert.match(testVerified.payload.title, /TEST: SEAT LOCKED/);
 
     // RESUME restarts polling
-    const resumeEnvelope = await cryptoAuth.signEnvelope({ cmd: "RESUME", source: "android" }, key, { nowMs: fixedNow });
+    const resumeEnvelope = await cryptoAuth.signEnvelope(
+      { cmd: "RESUME", source: "android" },
+      key,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
     const resumeRes = await controller.handleRemoteSseMessage(
       JSON.stringify({ id: "cmd3", event: "message", message: resumeEnvelope })
     );
@@ -369,7 +401,11 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
 
     // STOP cleans up watcher & hold monitor
     controller.runtimeState.holdDeadlineAt = fixedNow + 180000;
-    const stopEnvelope = await cryptoAuth.signEnvelope({ cmd: "STOP", source: "android" }, key, { nowMs: fixedNow });
+    const stopEnvelope = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      key,
+      { nowMs: fixedNow, topic: "my-dune-topic-cmd", channel: "remote-cmd" }
+    );
     const stopRes = await controller.handleRemoteSseMessage(
       JSON.stringify({ id: "cmd4", event: "message", message: stopEnvelope })
     );
@@ -737,6 +773,61 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
     const [[poll3TimerId, poll3Timer]] = Array.from(env.scheduledTimers.entries());
     assert.notEqual(poll3TimerId, finalFastId);
     assert.ok(poll3Timer.delayMs >= 10000 && poll3Timer.delayMs <= 43000);
+
+    controller.shutdown();
+  });
+
+  it("blocks untrusted NAVIGATE, SEAT_MAP_NAVIGATING, and directMovieUrl outside district.in", async () => {
+    const initialCfg = {
+      ntfyTopic: "my-dune-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: initialCfg });
+    const tabUpdates = [];
+    env.fakeBrowser.tabs.update = async (tabId, info) => {
+      tabUpdates.push({ tabId, url: info.url });
+      return { id: tabId, url: info.url };
+    };
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    const navBlocked = await controller.handleContentResult(
+      { status: "NAVIGATE", url: "https://evil.example/movies/fake-MV1" },
+      initialCfg,
+      1,
+      0,
+      "chennai",
+      0
+    );
+    assert.equal(navBlocked.done, false);
+    assert.match(navBlocked.note, /untrusted/i);
+    assert.equal(tabUpdates.length, 0);
+
+    const seatBlocked = await controller.handleContentResult(
+      { status: "SEAT_MAP_NAVIGATING", url: "https://user@www.district.in/seat-layout/1", showMeta: {} },
+      initialCfg,
+      1,
+      0,
+      "chennai",
+      0
+    );
+    assert.equal(seatBlocked.done, false);
+    assert.match(seatBlocked.note, /untrusted/i);
+    assert.equal(controller.runtimeState.pendingShowMeta, null);
+    assert.equal(tabUpdates.length, 0);
+
+    const startBlocked = await controller.startWatcher(
+      Object.assign({}, initialCfg, { directMovieUrl: "https://evil.example/movies/dune-MV1" })
+    );
+    assert.equal(startBlocked.ok, false);
+    assert.match(startBlocked.error, /district\.in/i);
 
     controller.shutdown();
   });

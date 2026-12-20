@@ -255,4 +255,26 @@ class RemoteCommandSenderTest {
             serverSocket.close()
         }
     }
+
+    @Test
+    fun commandTopicSanitization_preventsDoubleCmdSuffixAndRejectsBlankInvalidTopics() {
+        assertEquals("dune-topic-cmd", AlarmPreferences.formatCommandTopic("///dune topic!!"))
+        assertEquals("dune-topic-cmd", AlarmPreferences.formatCommandTopic("dune-topic-cmd"))
+        assertEquals("", AlarmPreferences.formatCommandTopic("///!!!///"))
+        assertEquals(
+            "https://ntfy.sh/dune-topic-cmd",
+            RemoteCommandSender.buildCommandUrl("https://ntfy.sh", "///dune topic!!-cmd")
+        )
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            RemoteCommandSender.buildCommandUrl("https://ntfy.sh", "///!!!///")
+        }
+        val invalidTopicRes = RemoteCommandSender.sendCommandSync(
+            server = "https://ntfy.sh",
+            commandTopic = "///!!!///",
+            cmd = "STOP",
+            pin = "112233"
+        )
+        assertFalse(invalidTopicRes.success)
+        assertEquals("", invalidTopicRes.commandTopic)
+    }
 }

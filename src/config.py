@@ -53,27 +53,41 @@ _LOOPBACK_BRIDGE_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def is_strict_https_url(url: str | None) -> bool:
-    """Return True only if ``url`` uses https:// with a valid non-empty host."""
+    """Return True only if ``url`` uses https:// with a valid non-empty host and no userinfo."""
     clean = (url or "").strip()
-    if not clean or any(ch.isspace() for ch in clean):
+    if not clean or any(ch.isspace() for ch in clean) or "\\" in clean:
         return False
-    parsed = urlparse(clean)
-    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+    try:
+        parsed = urlparse(clean)
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in (parsed.netloc or "")
+    )
 
 
 def is_loopback_bridge_url(url: str | None) -> bool:
     """Return True only if ``url`` uses http(s):// on a loopback host without credentials."""
     clean = (url or "").strip()
-    if not clean or any(ch.isspace() for ch in clean):
+    if not clean or any(ch.isspace() for ch in clean) or "\\" in clean:
         return False
     try:
         parsed = urlparse(clean)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
         return False
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
-    if parsed.username is not None or parsed.password is not None:
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         return False
     host = (parsed.hostname or "").lower()
     return host in _LOOPBACK_BRIDGE_HOSTS

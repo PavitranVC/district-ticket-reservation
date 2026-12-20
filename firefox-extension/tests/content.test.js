@@ -488,4 +488,122 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
       delete globalThis.MutationObserver;
     }
   });
+
+  it("ignores untrusted non-District movie links in discoverMovieUrl", () => {
+    const { body } = setupFakeDom({ url: "https://www.district.in/movies/" });
+    const badLink = {
+      innerText: "Dune: Part Three",
+      getAttribute(name) {
+        if (name === "href") return "https://evil.example/movies/dune-part-three-movie-tickets-MV207332";
+        return null;
+      },
+      querySelector() {
+        return null;
+      }
+    };
+    const origQsa = body.querySelectorAll;
+    globalThis.document.querySelectorAll = (sel) => (sel.includes('/movies/') ? [badLink] : origQsa.call(body, sel));
+    const content = require("../content.js");
+    const url = content.discoverMovieUrl({ movieNames: "Dune: Part Three", region: "Chennai" }, "chennai");
+    assert.equal(url, null);
+  });
+
+  it("handles rejecting AudioContext.close() in PLAY_CHIME without unhandled rejection", async () => {
+    let listener = null;
+    globalThis.browser = {
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            listener = fn;
+          }
+        }
+      }
+    };
+    const origAudioContext = globalThis.AudioContext;
+    let closeCalls = 0;
+    globalThis.AudioContext = class FakeAudioContext {
+      constructor() {
+        this.state = "suspended";
+        this.currentTime = 0;
+      }
+      resume() {
+        return Promise.resolve();
+      }
+      close() {
+        closeCalls += 1;
+        return Promise.reject(new Error("close failed"));
+      }
+    };
+
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const contentPath = require.resolve("../content.js");
+      delete require.cache[contentPath];
+      require("../content.js");
+      assert.ok(listener);
+      const res = await listener({ type: "PLAY_CHIME" });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(res, { ok: false, played: false });
+      assert.equal(closeCalls, 1);
+      assert.equal(unhandled.length, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      if (origAudioContext === undefined) {
+        delete globalThis.AudioContext;
+      } else {
+        globalThis.AudioContext = origAudioContext;
+      }
+      delete globalThis.browser;
+    }
+  });
+
+  it("deduplicates repeated format tokens in extractSessions (e.g. 'IMAX IMAX 2D' -> 'IMAX 2D')", () => {
+    const timeBlock = {
+      tagName: "DIV",
+      className: "MovieSessionsListing_timeblock__abc",
+      innerText: "09:40 AM\nIMAX IMAX 2D",
+      getAttribute() {
+        return null;
+      },
+      hasAttribute() {
+        return false;
+      },
+      setAttribute() {},
+      removeAttribute() {},
+      querySelector() {
+        return null;
+      },
+      closest() {
+        return null;
+      },
+      parentElement: null
+    };
+    const row = {
+      innerText: "PVR Palazzo\n09:40 AM\nIMAX IMAX 2D",
+      querySelector(sel) {
+        if (sel.includes("img[alt]")) return null;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes("timeblock")) return [timeBlock];
+        return [];
+      },
+      parentElement: null
+    };
+    timeBlock.parentElement = row;
+    setupFakeDom({ url: "https://www.district.in/movies/dune-MV1" });
+    globalThis.window.getComputedStyle = () => ({ pointerEvents: "auto", cursor: "pointer" });
+    const origQsa = globalThis.document.querySelectorAll;
+    globalThis.document.querySelectorAll = (sel) => {
+      if (sel.includes("movieSessions")) return [row];
+      if (sel.includes("data-ext-show-idx") || sel.includes("aria-selected")) return [];
+      return origQsa.call(globalThis.document, sel);
+    };
+    const content = require("../content.js");
+    const sessions = content.extractSessions();
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].format_text, "IMAX 2D");
+  });
 });

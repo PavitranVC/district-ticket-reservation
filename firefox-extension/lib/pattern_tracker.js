@@ -29,6 +29,21 @@
     return String(text || "").replace(/\s+/g, " ").trim();
   }
 
+  function dedupeFormatLabel(text) {
+    const cleaned = cleanSpace(text);
+    if (!cleaned) return "";
+    const seen = new Set();
+    const out = [];
+    for (const token of cleaned.split(" ")) {
+      const key = token.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(token);
+      }
+    }
+    return out.join(" ");
+  }
+
   function pad2(n) {
     return String(n).padStart(2, "0");
   }
@@ -348,7 +363,10 @@
 
         if (avail && isPalazzo) {
           palazzoAnyOpen = true;
-          if (cand.format_text) palazzoFormats.push(cand.format_text);
+          if (cand.format_text) {
+            const cleanFmt = dedupeFormatLabel(cand.format_text);
+            if (cleanFmt) palazzoFormats.push(cleanFmt);
+          }
         }
         if (avail && isTargetTheatre) {
           targetAnyOpen = true;

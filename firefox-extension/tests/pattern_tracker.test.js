@@ -90,6 +90,7 @@ describe("pattern_tracker date parsing & snapshot summary", () => {
     assert.equal(snap.palazzo_total_count, 3);
     assert.equal(snap.imax_available_count, 4);
     assert.equal(snap.imax_total_count, 5);
+    assert.deepEqual(snap.dates[0].palazzo_all_formats, ["IMAX 2D"]);
   });
 });
 

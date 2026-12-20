@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+import ssl
 import pytest
 import httpx
 
@@ -11,6 +12,7 @@ from src.config import (
     NotificationConfig,
     SeatSelectionConfig,
     is_loopback_bridge_url,
+    is_strict_https_url,
     load_config,
     sanitize_ntfy_topic,
     validate_config,
@@ -727,6 +729,8 @@ class TestBackupNotificationChannels:
     ) -> None:
         smtp_sent: list[tuple[str, str, str]] = []
 
+        smtp_contexts: list[object] = []
+
         class FakeSMTP:
             def __init__(self, host: str, port: int, timeout: float = 10.0) -> None:
                 self.host = host
@@ -738,8 +742,8 @@ class TestBackupNotificationChannels:
             def __exit__(self, *_args):
                 return False
 
-            def starttls(self) -> None:
-                pass
+            def starttls(self, context=None) -> None:
+                smtp_contexts.append(context)
 
             def login(self, _u: str, _p: str) -> None:
                 pass
@@ -783,6 +787,60 @@ class TestBackupNotificationChannels:
         assert len(smtp_sent) == 1
         assert smtp_sent[0][0] == "smtp.example.com"
         assert smtp_sent[0][1] == "SEAT LOCKED: Dune"
+        assert len(smtp_contexts) == 1
+        assert isinstance(smtp_contexts[0], ssl.SSLContext)
+
+    def test_smtp_port_465_uses_implicit_ssl_even_when_use_tls_true(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ssl_calls: list[tuple[str, int, object]] = []
+
+        class FakeSMTPSSL:
+            def __init__(self, host: str, port: int, timeout: float = 10.0, context=None) -> None:
+                ssl_calls.append((host, port, context))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def login(self, _u: str, _p: str) -> None:
+                pass
+
+            def send_message(self, _msg) -> None:
+                pass
+
+        class FailPlainSMTP:
+            def __init__(self, *_args, **_kwargs) -> None:
+                raise AssertionError("Plain smtplib.SMTP must not be used on port 465")
+
+        monkeypatch.setattr("src.notifier.smtplib.SMTP_SSL", FakeSMTPSSL)
+        monkeypatch.setattr("src.notifier.smtplib.SMTP", FailPlainSMTP)
+
+        ncfg = NotificationConfig(
+            ntfy_topic="test-topic",
+            email_enabled=True,
+            email_to="buyer@example.com",
+            smtp_host="smtp.example.com",
+            smtp_port=465,
+            smtp_use_tls=True,
+            smtp_username="u",
+            smtp_password="p",
+        )
+        results = asyncio.run(
+            send_all_notifications(
+                ncfg,
+                title="SEAT LOCKED: Dune",
+                message="H15 locked",
+                alert_type="SEAT_LOCKED",
+            )
+        )
+        assert results["email"] is True
+        assert len(ssl_calls) == 1
+        assert ssl_calls[0][0] == "smtp.example.com"
+        assert ssl_calls[0][1] == 465
+        assert isinstance(ssl_calls[0][2], ssl.SSLContext)
 
     def test_multi_recipient_fanout_shared_pool_and_strict_https_enforcement(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1046,3 +1104,49 @@ class TestBackupNotificationChannels:
             body=bad_payload.body,
         )
         assert asyncio.run(send_ntfy(insecure_ntfy_payload)) is False
+
+    def test_url_userinfo_and_discord_webhook_traversal_rejected(self) -> None:
+        for bad_url in (
+            "https://user:pass@ntfy.sh/topic",
+            "https://user@ntfy.sh/topic",
+            "https://@ntfy.sh/topic",
+            "https://:@ntfy.sh/topic",
+            "https://ntfy.sh:99999/topic",
+            "https://ntfy.sh:0/topic",
+            "https://ntfy.sh\\@evil.com/topic",
+        ):
+            assert is_strict_https_url(bad_url) is False, f"Expected reject: {bad_url}"
+        assert is_strict_https_url("https://ntfy.sh/topic") is True
+        assert is_loopback_bridge_url("http://@127.0.0.1:8787/send") is False
+        assert is_loopback_bridge_url("http://127.0.0.1\\@evil.com/send") is False
+        assert is_loopback_bridge_url("http://127.0.0.1:0/send") is False
+
+        for bad_webhook in (
+            "https://discord.com/api/webhooks/../guilds",
+            "https://discord.com/api/webhooks/123/../456",
+            "https://discord.com/api/webhooks/%2e%2e/foo",
+            "https://discord.com/api/webhooks/123%2f..%2f456",
+            "https://discord.com/api/webhooks/123%5cfoo",
+            "https://discord.com/api/webhooks/123\\foo",
+            "https://user@discord.com/api/webhooks/123/abc",
+            "https://@discord.com/api/webhooks/123/abc",
+            "https://discord.com/api/webhooks/",
+            "https://discord.com/api/webhooks/12345",
+            "https://discord.com/api/webhooks//foo",
+            "https://discord.com/api/webhooks/123//foo",
+            "https://discord.com/api/webhooks/123/abc/",
+            "https://discord.com/api/webhooks/notanumber/abc",
+            "https://discord.com:0/api/webhooks/123/abc",
+        ):
+            assert (
+                build_discord_request(
+                    NotificationConfig(
+                        ntfy_topic="t",
+                        discord_enabled=True,
+                        discord_webhook_url=bad_webhook,
+                    ),
+                    title="T",
+                    message="M",
+                )
+                is None
+            ), f"Expected Discord webhook reject: {bad_webhook}"

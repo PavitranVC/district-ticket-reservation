@@ -97,6 +97,7 @@ object NtfyOneShotPoller {
         strictV2Only: Boolean? = null,
         expectedTopic: String? = null,
         expectedChannel: String? = "ntfy-alert",
+        requireContextBinding: Boolean? = null,
         onVerifiedNonce: ((String) -> Unit)? = null
     ): List<NtfyAlarmPayload> {
         val triggered = mutableListOf<NtfyAlarmPayload>()
@@ -111,6 +112,7 @@ object NtfyOneShotPoller {
                 strictV2Only = strictV2Only,
                 expectedTopic = expectedTopic,
                 expectedChannel = expectedChannel,
+                requireContextBinding = requireContextBinding,
                 onVerifiedNonce = onVerifiedNonce
             ) ?: continue
             if (payload.id.isNotBlank() && seenIds != null) {

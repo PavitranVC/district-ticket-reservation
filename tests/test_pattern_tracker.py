@@ -126,6 +126,7 @@ class TestDateParsingAndSnapshotSummary:
 
         day_20, day_21, day_22 = snap["dates"]
         assert day_20["palazzo_imax_open"] is True
+        assert day_20["palazzo_all_formats"] == ["IMAX 2D"]
         assert day_20["palazzo_available_count"] == 2
         assert day_20["palazzo_total_count"] == 3
         assert day_20["imax_available_count"] == 3

@@ -731,4 +731,63 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
     assert.match(js, /isStrictHttpsUrl/);
     assert.match(js, /isLoopbackBridgeUrl/);
   });
+
+  it("rejects URL userinfo, backslashes, and Discord webhook path traversal", () => {
+    for (const bad of [
+      "https://discord.com/api/webhooks/../guilds",
+      "https://discord.com/api/webhooks/123/../456",
+      "https://discord.com/api/webhooks/%2e%2e/foo",
+      "https://discord.com/api/webhooks/123%2f..%2f456",
+      "https://discord.com/api/webhooks/123%5cfoo",
+      "https://discord.com/api/webhooks/123\\foo",
+      "https://user@discord.com/api/webhooks/123/abc",
+      "https://@discord.com/api/webhooks/123/abc",
+      "https://discord.com/api/webhooks/",
+      "https://discord.com/api/webhooks/12345",
+      "https://discord.com/api/webhooks//foo",
+      "https://discord.com/api/webhooks/123//foo",
+      "https://discord.com/api/webhooks/123/abc/",
+      "https://discord.com/api/webhooks/notanumber/abc",
+      "https://discord.com:0/api/webhooks/123/abc"
+    ]) {
+      assert.equal(
+        multiNotifier.buildDiscordRequest(
+          { discordEnabled: true, discordWebhookUrl: bad },
+          { title: "T", body: "M" }
+        ).ready,
+        false,
+        `Expected Discord webhook reject: ${bad}`
+      );
+    }
+
+    for (const bad of [
+      "https://user:pass@ntfy.sh",
+      "https://@ntfy.sh",
+      "https://:@ntfy.sh",
+      "https://ntfy.sh\\@evil.com",
+      "https://ntfy.sh:0/topic"
+    ]) {
+      assert.equal(multiNotifier.isHttpsUrl(bad), false, `Expected isHttpsUrl reject: ${bad}`);
+      assert.equal(theatres.isStrictHttpsUrl(bad), false, `Expected isStrictHttpsUrl reject: ${bad}`);
+    }
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://@127.0.0.1:8787/send"), false);
+    assert.equal(theatres.isLoopbackBridgeUrl("http://@127.0.0.1:8787/send"), false);
+    assert.equal(multiNotifier.isLoopbackBridgeUrl("http://127.0.0.1:0/send"), false);
+    assert.equal(theatres.isLoopbackBridgeUrl("http://127.0.0.1:0/send"), false);
+    assert.equal(theatres.isDistrictUrl("https://www.district.in/movies/dune-MV1"), true);
+    assert.equal(theatres.isDistrictUrl("https://www.district.in:443/movies/dune-MV1"), true);
+    assert.equal(theatres.isDistrictUrl("https://www.district.in:8443/movies/dune-MV1"), false);
+    assert.equal(theatres.isDistrictUrl("https://www.district.in:0/movies/dune-MV1"), false);
+    assert.equal(theatres.isDistrictUrl("https://user@www.district.in/movies/dune-MV1"), false);
+    assert.equal(theatres.rewriteMovieUrlForCity("https://evil.example/movie-tickets-MV1", "chennai"), "");
+
+    const popupJs = fs.readFileSync(path.join(__dirname, "..", "popup.js"), "utf8");
+    assert.doesNotMatch(
+      popupJs,
+      /sendMessage\(\{ type: "START_WATCHER"[\s\S]{0,400}storage\.local\.set\(\{ watcherConfig: normalized \}\)/
+    );
+    assert.match(popupJs, /document\.activeElement !== els\.ntfyTopic/);
+    assert.match(popupJs, /document\.activeElement !== els\.ntfyServer/);
+    assert.match(popupJs, /if \(rewritten\)/);
+  });
 });

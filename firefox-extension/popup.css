@@ -510,6 +510,10 @@ input:focus, select:focus, textarea:focus {
   word-break: break-all;
 }
 
+.remote-topic-hint.warn {
+  color: #f6ad55;
+}
+
 .field-label-row {
   display: flex;
   align-items: center;

@@ -417,6 +417,20 @@ _EXTRACT_SESSIONS_JS = r"""
 () => {
   document.querySelectorAll('[data-bot-show-idx]').forEach(el => el.removeAttribute('data-bot-show-idx'));
   const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const dedupeFormatTokens = (s) => {
+    const cleaned = cleanSpace(s);
+    if (!cleaned) return '';
+    const seen = new Set();
+    const out = [];
+    for (const tok of cleaned.split(' ')) {
+      const key = tok.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(tok);
+      }
+    }
+    return out.join(' ');
+  };
   const CORE_FORMAT_RE = /\b(imax\s*2d|imax\s*3d|imax|4dx|mx4d|screenx|ice|pxl|p\[xl\]|ms\s*infinity|infinity\s*vision|3d|2d)\b/i;
   const STATUS_NOISE_RE = /\b(sold\s*out|house\s*full|housefull|filling\s*fast|fast\s*filling|almost\s*full|available|unavailable|disabled|booking\s*closed)\b/gi;
   const TIME_RE = /\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i;
@@ -521,12 +535,12 @@ _EXTRACT_SESSIONS_JS = r"""
       if (!timeMatch) continue;
 
       const timeText = timeMatch[1].toUpperCase();
-      const rawWithoutTime = cleanSpace(rawText.replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
+      const rawWithoutTime = dedupeFormatTokens(rawText.replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
       let formatText = rawWithoutTime;
       if (!CORE_FORMAT_RE.test(rawWithoutTime)) {
-        const ariaWithoutTime = cleanSpace((block.getAttribute('aria-label') || '').replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
+        const ariaWithoutTime = dedupeFormatTokens((block.getAttribute('aria-label') || '').replace(timeMatch[0], '').replace(STATUS_NOISE_RE, ''));
         if (CORE_FORMAT_RE.test(ariaWithoutTime)) {
-          formatText = cleanSpace(`${ariaWithoutTime} ${rawWithoutTime}`);
+          formatText = dedupeFormatTokens(`${ariaWithoutTime} ${rawWithoutTime}`);
         } else {
           const directAttr = cleanSpace(block.getAttribute('data-format') || block.closest('[data-format]')?.getAttribute('data-format'));
           let localHeader = '';
@@ -540,7 +554,7 @@ _EXTRACT_SESSIONS_JS = r"""
             }
           }
           const ctxFmt = directAttr || localHeader || activeFormatPill;
-          if (ctxFmt) formatText = cleanSpace(`${ctxFmt} ${rawWithoutTime}`);
+          if (ctxFmt) formatText = dedupeFormatTokens(`${ctxFmt} ${rawWithoutTime}`);
         }
       }
 
