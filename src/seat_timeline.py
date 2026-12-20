@@ -93,7 +93,7 @@ BLOCK_OPEN_THRESHOLD = 4
 HEAVY_BOOKING_THRESHOLD = 6
 PRIME_REOPEN_COOLDOWN_MS = 30 * 60 * 1000
 PAST_GRACE_MS = 30 * 60_000
-MAX_SEAT_FETCHES_PER_HOUR = 24
+MAX_SEAT_FETCHES_PER_HOUR = 36
 UNCHANGED_HEARTBEAT_MS = 6 * 3600_000
 PAUSE_GAP_THRESHOLD_MS = 45 * 60_000
 
@@ -1670,7 +1670,13 @@ class SeatTimelineStore:
             )
         return len(to_mark)
 
-    def get_resume_state(self, now_ms: int | None = None) -> dict[str, int | None]:
+    def get_resume_state(
+        self,
+        now_ms: int | None = None,
+        *,
+        alert_show_date: str | None = None,
+        alert_show_time: str | None = None,
+    ) -> dict[str, int | None]:
         """Return DB resume metrics: show_count, last_activity_ms, paused_ms, next_due_in_ms."""
         ref_ms = _now_ms() if now_ms is None else int(now_ms)
         show_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM show_meta").fetchone()
@@ -1682,13 +1688,16 @@ class SeatTimelineStore:
         last_activity_ms = max(sr_ts, kf_ts) or None
         paused_ms = max(0, ref_ms - last_activity_ms) if last_activity_ms is not None else None
 
+        has_target_filter = bool(alert_show_date or alert_show_time)
         next_due_in_ms: int | None = None
         shows = self.list_shows()
         for show in shows:
             status = str(show.get("status") or "OPEN").strip().upper()
             if status in {"EXPIRED", "PAST"}:
                 continue
-            if is_show_past(str(show.get("show_date") or ""), str(show.get("show_time") or ""), ref_ms):
+            show_date = str(show.get("show_date") or "")
+            show_time = str(show.get("show_time") or "")
+            if is_show_past(show_date, show_time, ref_ms):
                 continue
             sk = show["show_key"]
             last_kf_ms = self.get_latest_keyframe_time(sk)
@@ -1698,8 +1707,16 @@ class SeatTimelineStore:
             last_seen_raw = show.get("last_seen_ms")
             last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
             last_ms = max(last_kf_ms, last_seen_ms)
-            start_ms = _parse_show_start_ms(str(show.get("show_date") or ""), str(show.get("show_time") or ""))
-            min_s, _max_s = compute_show_recheck_interval_seconds(start_ms, ref_ms, status=status)
+            is_target = has_target_filter and matches_alert_target(
+                show_date,
+                show_time,
+                alert_show_date=alert_show_date,
+                alert_show_time=alert_show_time,
+            )
+            start_ms = _parse_show_start_ms(show_date, show_time)
+            min_s, _max_s = compute_show_recheck_interval_seconds(
+                start_ms, ref_ms, status=status, is_target=is_target
+            )
             remaining_ms = max(0, (last_ms + int(min_s * 1000)) - ref_ms)
             if next_due_in_ms is None or remaining_ms < next_due_in_ms:
                 next_due_in_ms = remaining_ms
@@ -2210,8 +2227,17 @@ def compute_show_recheck_interval_seconds(
     now_ms: int,
     *,
     status: str = "OPEN",
+    is_target: bool = False,
 ) -> tuple[float, float]:
     """Return adaptive ``(min_s, max_s)`` cold-path sweep interval for a Palazzo show."""
+    if show_start_ms is not None:
+        delta_ms = show_start_ms - now_ms
+        if 0 <= delta_ms <= 24 * 3600_000:
+            if is_target:
+                return (120.0, 240.0)
+            if status.upper() != "SOLD_OUT":
+                return (360.0, 600.0)
+            return (3600.0, 7200.0)
     if status.upper() == "SOLD_OUT":
         return (3600.0, 7200.0)
     if show_start_ms is None:
@@ -3381,9 +3407,12 @@ def filter_and_prioritize_palazzo_shows(
     *,
     now_ms: int,
     target: TargetConfig | None = None,
+    alert_show_date: str | None = None,
+    alert_show_time: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Filter strictly to live Palazzo shows and order due shows stalest-first."""
-    due: list[tuple[int, dict[str, Any]]] = []
+    """Filter strictly to live Palazzo shows and order due shows target-first, then stalest-first."""
+    has_target_filter = bool(alert_show_date or alert_show_time)
+    due: list[tuple[int, int, dict[str, Any]]] = []
     for show in shows:
         theatre_name = str(show.get("theatre_name") or "")
         if not is_palazzo_theatre(theatre_name, target):
@@ -3398,9 +3427,16 @@ def filter_and_prioritize_palazzo_shows(
             continue
         if is_show_past(show_date, show_time, now_ms):
             continue
+        is_target = has_target_filter and matches_alert_target(
+            show_date,
+            show_time,
+            alert_show_date=alert_show_date,
+            alert_show_time=alert_show_time,
+        )
+        priority_tier = 0 if is_target else 1
         last_kf_ms = store.get_latest_keyframe_time(sk)
         if last_kf_ms is None:
-            due.append((0, dict(show)))
+            due.append((priority_tier, 0, dict(show)))
             continue
         last_seen_raw = meta.get("last_seen_ms") if meta else None
         last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
@@ -3411,12 +3447,12 @@ def filter_and_prioritize_palazzo_shows(
             raw_status = meta_status or "OPEN"
         start_ms = _parse_show_start_ms(show_date, show_time)
         min_s, _max_s = compute_show_recheck_interval_seconds(
-            start_ms, now_ms, status=raw_status
+            start_ms, now_ms, status=raw_status, is_target=is_target
         )
         if (now_ms - last_ms) >= int(min_s * 1000):
-            due.append((last_ms, dict(show)))
-    due.sort(key=lambda pair: pair[0])
-    return [pair[1] for pair in due]
+            due.append((priority_tier, last_ms, dict(show)))
+    due.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in due]
 
 
 async def run_palazzo_seat_sweep(
@@ -3457,7 +3493,11 @@ async def run_palazzo_seat_sweep(
         archived_startup = store.mark_past_shows(resume_now_ms)
         if archived_startup > 0:
             logger.info("[ARCHIVE] Marked %d ended show(s) as PAST at startup.", archived_startup)
-        resume_state = store.get_resume_state(resume_now_ms)
+        resume_state = store.get_resume_state(
+            resume_now_ms,
+            alert_show_date=alert_show_date,
+            alert_show_time=alert_show_time,
+        )
         resume_used = store.count_recent_fetches(resume_now_ms)
         last_ago = _fmt_duration(resume_state["paused_ms"]) if resume_state["paused_ms"] is not None else "never"
         logger.info(
@@ -3557,7 +3597,12 @@ async def run_palazzo_seat_sweep(
                         _, discovered_shows = await _collect_palazzo_show_links(page, cfg, movie_url)
                         discovered_count = len(discovered_shows)
                         due_shows = filter_and_prioritize_palazzo_shows(
-                            discovered_shows, store, now_ms=_now_ms(), target=cfg.target
+                            discovered_shows,
+                            store,
+                            now_ms=_now_ms(),
+                            target=cfg.target,
+                            alert_show_date=alert_show_date,
+                            alert_show_time=alert_show_time,
                         )
                         wake_targets = due_shows[: min(per_wake, remaining)]
 
@@ -3806,16 +3851,25 @@ async def run_palazzo_seat_sweep(
                         continue
 
                     jitter_s = compute_triangular_jitter_seconds(min_wake_seconds, max_wake_seconds, poll_count=attempt)
-                    if not due_shows:
-                        rs = store.get_resume_state(_now_ms())
-                        nd_ms = rs.get("next_due_in_ms")
-                        if nd_ms is not None:
-                            sleep_s = min(jitter_s, max(30.0, (nd_ms / 1000.0) + 5.0))
-                        else:
-                            sleep_s = jitter_s
+                    rs = store.get_resume_state(
+                        _now_ms(),
+                        alert_show_date=alert_show_date,
+                        alert_show_time=alert_show_time,
+                    )
+                    nd_ms = rs.get("next_due_in_ms")
+                    if nd_ms is not None:
+                        edf_s = max(
+                            45.0,
+                            (nd_ms / 1000.0) + compute_triangular_jitter_seconds(5.0, 25.0, poll_count=attempt),
+                        )
+                        sleep_s = min(jitter_s, edf_s)
                     else:
                         sleep_s = jitter_s
-                    logger.info("[SEAT] Sleeping %.1fs before next Palazzo sweep wake...", sleep_s)
+                    logger.info(
+                        "[SEAT] Sleeping %.1fs before next Palazzo sweep wake (next_due=%.0fs)...",
+                        sleep_s,
+                        (nd_ms / 1000.0) if nd_ms is not None else -1.0,
+                    )
                     await asyncio.sleep(sleep_s)
             finally:
                 await context.close()

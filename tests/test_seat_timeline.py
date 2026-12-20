@@ -31,6 +31,7 @@ from src.seat_timeline import (
     SeatTimelineStore,
     build_show_key,
     build_timeline_relay_payload,
+    compute_show_recheck_interval_seconds,
     filter_and_prioritize_palazzo_shows,
     generate_timeline_html,
     is_district_https_url,
@@ -1755,11 +1756,15 @@ class TestResumeStatePauseGapsAndFormatting:
         monkeypatch.setattr(seat_timeline, "_discover_movie_url", _fake_discover)
         monkeypatch.setattr(seat_timeline, "_collect_palazzo_show_links", _fake_collect)
         monkeypatch.setattr(seat_timeline, "filter_and_prioritize_palazzo_shows", lambda *_a, **_k: [])
-        monkeypatch.setattr(seat_timeline, "compute_triangular_jitter_seconds", lambda *_a, **_k: 900.0)
+        monkeypatch.setattr(
+            seat_timeline,
+            "compute_triangular_jitter_seconds",
+            lambda lo, _hi, **_k: 5.0 if lo < 100.0 else 900.0,
+        )
         monkeypatch.setattr(seat_timeline.asyncio, "sleep", _fake_sleep)
         # Put show just 90s away from being due so smart sleep picks ~95s instead of 900s!
         with SeatTimelineStore(db) as store:
-            store.get_resume_state = lambda now_ms=None: {
+            store.get_resume_state = lambda now_ms=None, **_k: {
                 "show_count": 1, "last_activity_ms": t1,
                 "paused_ms": PAUSE_GAP_THRESHOLD_MS + 10_000, "next_due_in_ms": 90_000,
             }
@@ -1769,7 +1774,7 @@ class TestResumeStatePauseGapsAndFormatting:
         monkeypatch.setattr(
             seat_timeline.SeatTimelineStore,
             "get_resume_state",
-            lambda self, now_ms=None: {
+            lambda self, now_ms=None, **_k: {
                 "show_count": 1, "last_activity_ms": t1,
                 "paused_ms": PAUSE_GAP_THRESHOLD_MS + 10_000, "next_due_in_ms": 90_000,
             },
@@ -1943,3 +1948,152 @@ class TestArchiveSplitAndTargetAlerts:
             )
             assert target_payload["prime_reopened_seats"] == ["H12"]
             assert any(ev.get("prime_reopened_seats") == ["H12"] for ev in target_payload["events"])
+
+
+class TestEdfAndAggressiveTargetCadence:
+    def test_hourly_budget_and_two_tier_under_24h_cadence(self) -> None:
+        assert MAX_SEAT_FETCHES_PER_HOUR == 36
+        now_ms = 1_798_000_000_000
+        under_24h = now_ms + 6 * 3600_000
+        exact_24h = now_ms + 24 * 3600_000
+        mid_48h = now_ms + 48 * 3600_000
+        far_120h = now_ms + 120 * 3600_000
+
+        # Target show <24h -> 2-4m even when SOLD_OUT.
+        assert compute_show_recheck_interval_seconds(under_24h, now_ms, status="OPEN", is_target=True) == (120.0, 240.0)
+        assert compute_show_recheck_interval_seconds(under_24h, now_ms, status="SOLD_OUT", is_target=True) == (120.0, 240.0)
+        assert compute_show_recheck_interval_seconds(exact_24h, now_ms, status="SOLD_OUT", is_target=True) == (120.0, 240.0)
+
+        # Non-target <24h: OPEN -> 6-10m, SOLD_OUT -> 60-120m.
+        assert compute_show_recheck_interval_seconds(under_24h, now_ms, status="OPEN", is_target=False) == (360.0, 600.0)
+        assert compute_show_recheck_interval_seconds(under_24h, now_ms, status="SOLD_OUT", is_target=False) == (3600.0, 7200.0)
+
+        # Existing >24h tiers remain unchanged.
+        assert compute_show_recheck_interval_seconds(mid_48h, now_ms, status="OPEN", is_target=False) == (1500.0, 2700.0)
+        assert compute_show_recheck_interval_seconds(far_120h, now_ms, status="OPEN", is_target=False) == (3600.0, 7200.0)
+        assert compute_show_recheck_interval_seconds(mid_48h, now_ms, status="SOLD_OUT", is_target=True) == (3600.0, 7200.0)
+
+    def test_filter_prioritizes_due_target_show_ahead_of_older_non_targets(self) -> None:
+        from datetime import datetime
+        from src.pattern_tracker import IST
+
+        now_ms = int(datetime(2026, 12, 27, 7, 0, tzinfo=IST).timestamp() * 1000)
+        sk_other_old = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "09:40", "IMAX 2D")
+        sk_other_unseen = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "16:30", "IMAX 2D")
+        sk_target = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "13:05", "IMAX 2D")
+        seats = [_make_seat("H1", "H", 1, state=STATE_BOOKED)]
+
+        with SeatTimelineStore(":memory:") as store:
+            # Non-target scanned 3 hours ago (older).
+            store.record_snapshot(
+                show_key=sk_other_old, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-27", show_time="09:40 AM",
+                raw_seats=seats, captured_at_ms=now_ms - 3 * 3600_000,
+            )
+            # Target SOLD_OUT show scanned just 3 minutes ago (due under 2-4m target tier!).
+            store.record_snapshot(
+                show_key=sk_target, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-27", show_time="01:05 PM",
+                raw_seats=seats, captured_at_ms=now_ms - 180_000,
+            )
+            candidates = [
+                {"show_key": sk_other_old, "theatre_name": "PVR Palazzo", "show_date": "2026-12-27", "show_time": "09:40 AM", "is_available": "1"},
+                {"show_key": sk_other_unseen, "theatre_name": "PVR Palazzo", "show_date": "2026-12-27", "show_time": "04:30 PM", "is_available": "1"},
+                {"show_key": sk_target, "theatre_name": "PVR Palazzo", "show_date": "2026-12-27", "show_time": "01:05 PM", "is_available": "0"},
+            ]
+            due = filter_and_prioritize_palazzo_shows(
+                candidates,
+                store,
+                now_ms=now_ms,
+                alert_show_date="2026-12-27",
+                alert_show_time="13:05",
+            )
+            assert [s["show_key"] for s in due] == [sk_target, sk_other_unseen, sk_other_old]
+
+    def test_run_palazzo_seat_sweep_uses_edf_sleep_after_scanning_target_under_24h(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from datetime import datetime
+        from src import seat_timeline
+        from src.pattern_tracker import IST
+
+        now_ms = int(datetime(2026, 12, 27, 7, 0, tzinfo=IST).timestamp() * 1000)  # ~6h before 13:05 IST
+        db = tmp_path / "edf_sweep.db"
+        sk_target = build_show_key("Dune 3", "PVR Palazzo", "2026-12-27", "13:05", "IMAX 2D")
+        target_url = "https://www.district.in/movies/dune-3-seat-target"
+        sleep_calls: list[float] = []
+
+        class _FakeCtx:
+            async def close(self) -> None:
+                pass
+
+        class _FakePW:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        async def _fake_launch(_p, _cfg):
+            return _FakeCtx()
+
+        async def _fake_page(_ctx, _cfg):
+            return type("P", (), {"url": target_url})()
+
+        async def _fake_discover(_page, _cfg):
+            return "https://www.district.in/movies/dune-3-MV207332"
+
+        async def _fake_collect(_page, _cfg, _url):
+            return 1, [
+                {
+                    "show_key": sk_target,
+                    "theatre_name": "PVR Palazzo",
+                    "movie_name": "Dune 3",
+                    "format_label": "IMAX 2D",
+                    "show_date": "2026-12-27",
+                    "show_time": "01:05 PM",
+                    "seat_url": target_url,
+                    "is_available": "1",
+                }
+            ]
+
+        async def _fake_read_seat_map(_page, _url):
+            return ([_make_seat("H12", "H", 12, state=STATE_OPEN)], "top")
+
+        async def _fake_sleep(secs: float) -> None:
+            sleep_calls.append(secs)
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(seat_timeline, "_now_ms", lambda: now_ms)
+        monkeypatch.setattr(seat_timeline, "async_playwright", lambda: _FakePW())
+        monkeypatch.setattr(seat_timeline, "_launch_firefox_context", _fake_launch)
+        monkeypatch.setattr(seat_timeline, "_get_primary_page", _fake_page)
+        monkeypatch.setattr(seat_timeline, "_discover_movie_url", _fake_discover)
+        monkeypatch.setattr(seat_timeline, "_collect_palazzo_show_links", _fake_collect)
+        monkeypatch.setattr(seat_timeline, "_read_seat_map_readonly", _fake_read_seat_map)
+        monkeypatch.setattr(
+            seat_timeline,
+            "compute_triangular_jitter_seconds",
+            lambda lo, _hi, **_k: 12.0 if lo < 100.0 else 750.0,
+        )
+        monkeypatch.setattr(seat_timeline.asyncio, "sleep", _fake_sleep)
+
+        cfg = load_config("config.prod.json", headless_override=True)
+        cfg.browser.profile_dir = str(tmp_path / "ff")
+        cfg.safety.save_screenshots = False
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                run_palazzo_seat_sweep(
+                    cfg,
+                    db_path=db,
+                    once=False,
+                    alert_show_date="2026-12-27",
+                    alert_show_time="13:05",
+                )
+            )
+
+        assert len(sleep_calls) == 1
+        # Target <24h cadence is 120s min + 12s jitter = 132s (well below 270s and 600-900s).
+        assert sleep_calls[0] == pytest.approx(132.0, abs=0.5)
+        assert sleep_calls[0] < 270.0
