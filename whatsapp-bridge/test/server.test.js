@@ -11,9 +11,12 @@ const path = require("node:path");
 const {
   BRIDGE_HOST,
   DEFAULT_PORT,
+  DEFAULT_SEND_TIMEOUT_MS,
+  MAX_SEND_CONCURRENCY,
   normalizePhoneToJid,
   parseRecipients,
   isTokenValid,
+  isOriginAllowed,
   resolveOrCreateBridgeToken,
   createBridgeApp
 } = require("../server.js");
@@ -530,10 +533,11 @@ describe("whatsapp-bridge HTTP server and Baileys lifecycle", () => {
       assert.equal(res.status, 502);
       const body = await res.json();
       assert.equal(body.ok, false);
+      assert.equal(DEFAULT_SEND_TIMEOUT_MS, 8000);
       assert.equal(body.failed.length, 1);
-      assert.match(body.failed[0].error, /timed out after 15000ms/i);
+      assert.match(body.failed[0].error, /timed out after 8000ms/i);
       assert.equal(scheduled.length, 1);
-      assert.equal(scheduled[0].delayMs, 15000);
+      assert.equal(scheduled[0].delayMs, 8000);
       assert.deepEqual(cleared, [scheduled[0].id]);
 
       // Late rejection after timeout must not cause an unhandled rejection
@@ -664,6 +668,185 @@ describe("whatsapp-bridge HTTP server and Baileys lifecycle", () => {
       assert.equal(resolved.isNewlyGenerated, false);
       assert.equal(resolved.token, winnerToken);
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sends to 3 recipients concurrently (~1x latency) with bounded pool of 3 via Promise.allSettled", async () => {
+    assert.equal(MAX_SEND_CONCURRENCY, 3);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-par-"));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let delayMs = 120;
+    const mockSock = {
+      async sendMessage(jid) {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        try {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          if (jid.startsWith("910000000003")) {
+            throw new Error("Simulated single-recipient failure");
+          }
+          return { key: { id: `id-${jid}` } };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      async end() {}
+    };
+
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      socket: mockSock,
+      initialConnected: true,
+      log() {},
+      logError() {}
+    });
+
+    try {
+      const info = await app.start({ connectSocket: false });
+      const baseUrl = `http://${info.host}:${info.port}`;
+
+      // 3 recipients run concurrently in ~1x latency (not 3x)
+      const startNs = process.hrtime.bigint();
+      const res3 = await fetch(`${baseUrl}/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": info.token
+        },
+        body: JSON.stringify({
+          recipients: ["+919876543201", "+919876543202", "+919876543204"],
+          message: "Parallel 3"
+        })
+      });
+      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      assert.equal(res3.status, 200);
+      const body3 = await res3.json();
+      assert.equal(body3.ok, true);
+      assert.equal(body3.sent.length, 3);
+      assert.equal(body3.failed.length, 0);
+      assert.equal(maxInFlight, 3);
+      assert.ok(elapsedMs < 300, `Expected 3 parallel sends in <300ms (~1x 120ms), got ${elapsedMs.toFixed(1)}ms`);
+
+      // 5 recipients cap concurrency at 3 and preserve deterministic ordering on partial failure
+      inFlight = 0;
+      maxInFlight = 0;
+      delayMs = 30;
+      const res5 = await fetch(`${baseUrl}/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": info.token
+        },
+        body: JSON.stringify({
+          recipients: [
+            "+919876543201",
+            "+919876543202",
+            "+910000000003",
+            "+919876543204",
+            "+919876543205"
+          ],
+          message: "Bounded 5"
+        })
+      });
+      assert.equal(res5.status, 502);
+      const body5 = await res5.json();
+      assert.equal(body5.ok, false);
+      assert.equal(maxInFlight, 3);
+      assert.deepEqual(
+        body5.sent.map((entry) => entry.jid),
+        [
+          "919876543201@s.whatsapp.net",
+          "919876543202@s.whatsapp.net",
+          "919876543204@s.whatsapp.net",
+          "919876543205@s.whatsapp.net"
+        ]
+      );
+      assert.equal(body5.failed.length, 1);
+      assert.equal(body5.failed[0].jid, "910000000003@s.whatsapp.net");
+    } finally {
+      await app.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Origin allowlist on /send (403 for untrusted origins, allows moz-extension and loopback)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-bridge-origin-"));
+    const app = createBridgeApp({
+      baseDir: tmpDir,
+      port: 0,
+      socket: { async sendMessage() { return { key: { id: "m1" } }; }, async end() {} },
+      initialConnected: true,
+      log() {},
+      logError() {}
+    });
+
+    try {
+      const info = await app.start({ connectSocket: false });
+      const sendUrl = `http://${info.host}:${info.port}/send`;
+      const payload = JSON.stringify({ recipients: ["+919876543210"], message: "Origin test" });
+
+      assert.equal(isOriginAllowed("https://evil.com"), false);
+      assert.equal(isOriginAllowed("http://127.0.0.1:99999"), false);
+      assert.equal(isOriginAllowed("http://127.0.0.1:0"), false);
+      assert.equal(isOriginAllowed("moz-extension://550e8400-e29b-41d4-a716-446655440000"), true);
+      assert.equal(isOriginAllowed("http://127.0.0.1:8787"), true);
+
+      const blockedOrigins = [
+        "https://evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://localhost:8787/evil",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+        "null",
+        ""
+      ];
+      for (const origin of blockedOrigins) {
+        const res = await fetch(sendUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bridge-Token": info.token,
+            Origin: origin
+          },
+          body: payload
+        });
+        assert.equal(res.status, 403, `Expected 403 for Origin=${JSON.stringify(origin)}`);
+      }
+
+      const allowedOrigins = [
+        "moz-extension://550e8400-e29b-41d4-a716-446655440000",
+        "http://127.0.0.1:8787",
+        "https://localhost:3000",
+        "http://[::1]:8787"
+      ];
+      for (const origin of allowedOrigins) {
+        const res = await fetch(sendUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bridge-Token": info.token,
+            Origin: origin
+          },
+          body: payload
+        });
+        assert.equal(res.status, 200, `Expected 200 for Origin=${JSON.stringify(origin)}`);
+      }
+
+      // Absent Origin header (e.g. Python bot / CLI) remains allowed
+      const noOriginRes = await fetch(sendUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bridge-Token": info.token
+        },
+        body: payload
+      });
+      assert.equal(noOriginRes.status, 200);
+    } finally {
+      await app.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

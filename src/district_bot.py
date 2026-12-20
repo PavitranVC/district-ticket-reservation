@@ -36,6 +36,7 @@ from src.notifier import (
 )
 from src.seat_scorer import (
     SINGLE_PASS_SEAT_EXTRACT_JS,
+    _JOIN_TEXT_JS,
     RawSeat,
     ScreenBounds,
     SeatSelectionResult,
@@ -277,8 +278,10 @@ def format_duration_mmss(total_seconds: float) -> str:
     return f"{mm:02d}:{ss:02d}"
 
 
-_EXTRACT_HOLD_CANDIDATES_JS = r"""
+_EXTRACT_HOLD_CANDIDATES_JS = (
+    r"""
 () => {
+  /*__JOIN_TEXT_JS__*/
   const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {
     if (!el) return false;
@@ -292,19 +295,18 @@ _EXTRACT_HOLD_CANDIDATES_JS = r"""
   const mmssQuickRe = /\d{1,2}:[0-5]\d/;
   const items = [];
   for (const el of document.querySelectorAll('div, span, p, time, strong, b, small, label, h1, h2, h3, h4')) {
-    const raw = el.textContent || '';
-    if (!raw.includes(':') || raw.length > 320) continue;
-    const txt = cleanSpace(raw);
-    if (!txt || txt.length > 200 || !mmssQuickRe.test(txt)) continue;
+    const txt = joinText(el, 200);
+    if (!txt || !txt.includes(':') || !mmssQuickRe.test(txt)) continue;
     if (!isVisible(el)) continue;
     items.push(txt);
   }
   items.sort((a, b) => a.length - b.length);
-  const bodyTxt = cleanSpace(document.body?.innerText || document.body?.textContent || '');
+  const bodyTxt = cleanSpace(document.body?.innerText || '') || joinText(document.body);
   if (bodyTxt) items.push(bodyTxt);
   return items;
 }
-"""
+""".replace("/*__JOIN_TEXT_JS__*/", _JOIN_TEXT_JS)
+)
 
 
 _PROBE_TRANSIENT_PAGE_JS = r"""
@@ -364,18 +366,22 @@ _CAPTCHA_DETECT_JS = r"""
 """
 
 
-_EXTRACT_DATES_JS = r"""
+_EXTRACT_DATES_JS = (
+    r"""
 () => {
+  /*__JOIN_TEXT_JS__*/
   // PASS 1: Read geometry and metadata before any attribute writes.
   const rawNodes = Array.from(
     document.querySelectorAll('a[class*="cinemaDates" i], a[href*="fromdate="], a[href*="date="], [class*="movieDateText" i], [role="button"][data-date], [data-date]')
   );
+  const textByEl = new Map();
   const candidates = [];
   for (const el of rawNodes) {
-    const rawTxt = (el.textContent || el.getAttribute('data-date') || '').trim();
+    const rawTxt = joinText(el) || String(el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
     if (!rawTxt) continue;
     const r = el.getBoundingClientRect();
     if (r.width >= 10 && r.height >= 10) {
+      textByEl.set(el, rawTxt);
       candidates.push(el);
     }
   }
@@ -395,7 +401,7 @@ _EXTRACT_DATES_JS = r"""
   const seen = new Set();
   const currentUrl = window.location.href || '';
   outerNodes.forEach((el, idx) => {
-    const text = (el.textContent || el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
+    const text = textByEl.get(el) || joinText(el) || String(el.getAttribute('data-date') || '').replace(/\s+/g, ' ').trim();
     const href = el.getAttribute('href') || '';
     const cls = typeof el.className === 'string' ? el.className : '';
     const key = `${text}::${href}`;
@@ -429,11 +435,14 @@ _EXTRACT_DATES_JS = r"""
   }
   return items;
 }
-"""
+""".replace("/*__JOIN_TEXT_JS__*/", _JOIN_TEXT_JS)
+)
 
 
-_EXTRACT_SESSIONS_JS = r"""
+_EXTRACT_SESSIONS_JS = (
+    r"""
 () => {
+  /*__JOIN_TEXT_JS__*/
   const cleanSpace = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const dedupeFormatTokens = (s) => {
     const cleaned = cleanSpace(s);
@@ -469,8 +478,8 @@ _EXTRACT_SESSIONS_JS = r"""
     });
   } else {
     const rawRows = Array.from(document.querySelectorAll('li, section, div')).filter(el => {
-      const txt = el.textContent || '';
-      if (txt.length <= 15 || txt.length >= 2200) return false;
+      const txt = joinText(el, 2200);
+      if (!txt || txt.length <= 15) return false;
       if (!TIME_RE.test(txt)) return false;
       const cinemaLinks = new Set(Array.from(el.querySelectorAll('a[href*="-CD"]')).map(a => a.getAttribute('href') || ''));
       if (cinemaLinks.size > 1) return false;
@@ -485,11 +494,9 @@ _EXTRACT_SESSIONS_JS = r"""
 
   let activeFormatPill = '';
   for (const el of document.querySelectorAll('[aria-selected="true"], [aria-pressed="true"], [class*="active" i], [class*="selected" i]')) {
-    const rawTxt = el.textContent || '';
-    if (!rawTxt || rawTxt.length > 80 || TIME_RE.test(rawTxt)) continue;
+    const txt = joinText(el, 40);
+    if (!txt || TIME_RE.test(txt)) continue;
     if (el.closest(rowSelector)) continue;
-    const txt = cleanSpace(rawTxt);
-    if (!txt || txt.length > 40) continue;
     const m = txt.match(CORE_FORMAT_RE);
     if (m) {
       activeFormatPill = m[1].toUpperCase().replace(/\s+/g, ' ');
@@ -511,10 +518,9 @@ _EXTRACT_SESSIONS_JS = r"""
     ];
     for (const sel of nameSelectors) {
       for (const el of row.querySelectorAll(sel)) {
-        const rawElTxt = el.textContent || '';
-        if (TIME_RE.test(rawElTxt)) continue;
-        const txt = cleanSpace(rawElTxt);
-        if (txt && !/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
+        const txt = joinText(el);
+        if (!txt || TIME_RE.test(txt)) continue;
+        if (!/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
           theatreName = txt;
           break;
         }
@@ -523,20 +529,26 @@ _EXTRACT_SESSIONS_JS = r"""
     }
     if (!theatreName) {
       const imgAlt = cleanSpace(row.querySelector('img[alt]')?.getAttribute('alt'));
-      const lines = String(row.innerText || row.textContent || '').split(/\n+/).map(cleanSpace).filter(l => l && !TIME_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
+      const lines = String(row.innerText || joinText(row) || '').split(/\n+/).map(cleanSpace).filter(l => l && !TIME_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
       theatreName = lines[0] || imgAlt || '';
     }
+
+    const blockTextCache = new Map();
+    const getBlockText = (el) => {
+      if (!blockTextCache.has(el)) blockTextCache.set(el, joinText(el));
+      return blockTextCache.get(el);
+    };
 
     let timeBlocks = Array.from(row.querySelectorAll('[data-time-selection], [class*="timeblock" i], [class*="showTime" i], [class*="sessionTime" i]'));
     if (timeBlocks.length === 0) {
       timeBlocks = Array.from(row.querySelectorAll('[role="button"], button, a')).filter(el => {
-        const txt = cleanSpace(el.textContent);
+        const txt = getBlockText(el);
         const matches = txt.match(TIME_GLOBAL_RE) || [];
         return matches.length === 1 && /^\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt);
       });
     }
     const singleTimeBlocks = timeBlocks.filter(el => {
-      const matches = cleanSpace(el.textContent).match(TIME_GLOBAL_RE) || [];
+      const matches = getBlockText(el).match(TIME_GLOBAL_RE) || [];
       return matches.length === 1;
     });
     const blockSet = new Set(singleTimeBlocks);
@@ -553,7 +565,7 @@ _EXTRACT_SESSIONS_JS = r"""
       if (seenBlocks.has(block)) continue;
       seenBlocks.add(block);
 
-      const rawText = cleanSpace(block.textContent);
+      const rawText = getBlockText(block);
       const timeMatch = rawText.match(TIME_RE);
       if (!timeMatch) continue;
 
@@ -569,15 +581,11 @@ _EXTRACT_SESSIONS_JS = r"""
           let localHeader = '';
           if (!directAttr) {
             const headers = Array.from(row.querySelectorAll('[class*="format" i], [class*="dimension" i], [class*="screenType" i], h4, h5, span, div, p'))
-              .filter(el => {
-                const ht = el.textContent || '';
-                if (!ht || ht.length > 64 || TIME_RE.test(ht) || el.contains(block)) return false;
-                const cht = cleanSpace(ht);
-                return cht.length > 0 && cht.length <= 32 && CORE_FORMAT_RE.test(cht);
-              });
+              .map(el => ({ el, text: joinText(el, 32) }))
+              .filter(({ el, text }) => text && !TIME_RE.test(text) && !el.contains(block) && CORE_FORMAT_RE.test(text));
             for (const hdr of headers) {
-              if (hdr.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) {
-                localHeader = cleanSpace(hdr.textContent);
+              if (hdr.el.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                localHeader = hdr.text;
               }
             }
           }
@@ -617,7 +625,8 @@ _EXTRACT_SESSIONS_JS = r"""
   }
   return candidates;
 }
-"""
+""".replace("/*__JOIN_TEXT_JS__*/", _JOIN_TEXT_JS)
+)
 
 
 _DETECT_LOGIN_STATE_JS = r"""
@@ -1413,12 +1422,27 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
         state: dict[str, Any] = await page.evaluate(
             """() => {
                 const url = window.location.href || '';
-                const text = (document.body?.innerText || '').toLowerCase();
+                const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').toLowerCase();
                 const hasLoginModal = /log\\s*in\\s*or\\s*sign\\s*up|send otp via/i.test(text);
                 const errMatch = text.match(/(cannot leave a single|single\\s*(?:vacant\\s*)?seat|seats?\\s*(?:are\\s*)?no longer available|already\\s*booked)/i);
                 const isCheckoutUrl = /(?:^|\\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\\/|$|\\?)/i.test(url) && !/\\/(?:seat-layout|movies)\\//i.test(url);
                 const onSeatLayout = /\\/seat-layout\\//i.test(url);
-                const hasHoldTimer = /time\\s+left\\s+to\\s+complete/i.test(text) || (/\\b\\d{1,2}:[0-5]\\d\\b/.test(text) && /time\\s+left|expires?\\s+in|minutes?\\s+remaining|hold/i.test(text));
+                const hasHoldTimer = (() => {
+                    const kwRe = /\\b(time|timer|mins?|minutes?|secs?|seconds?|hold|expire[sd]?|expiring|left|complete|remaining|countdown)\\b/i;
+                    const mmssRe = /(?<![\\d:])(\\d{1,2}):([0-5]\\d)(?![\\d:])/g;
+                    const suffixRe = /^\\s*(?:am|pm|hrs?|hours?)\\b/i;
+                    let m;
+                    while ((m = mmssRe.exec(text)) !== null) {
+                        const fullEnd = m.index + m[0].length;
+                        if (suffixRe.test(text.slice(fullEnd, fullEnd + 12))) continue;
+                        const totalSecs = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+                        if (totalSecs < 60 || totalSecs > 1200) continue;
+                        const winStart = Math.max(0, m.index - 80);
+                        const winEnd = Math.min(text.length, fullEnd + 80);
+                        if (kwRe.test(text.slice(winStart, winEnd))) return true;
+                    }
+                    return false;
+                })();
                 const hasCheckoutUi = /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete)/i.test(text) && (!onSeatLayout || hasHoldTimer);
                 const payRejectRe = /pay|upi|card|wallet|netbanking|confirm\\s+payment|place\\s+order|₹/i;
                 const acceptOrSkip = Array.from(document.querySelectorAll('button')).find(b => {
@@ -1569,44 +1593,133 @@ async def run_booking_loop(
                     if date_open:
                         ranked_shows = await _find_matching_showtimes(page, cfg)
                         if ranked_shows:
-                            best_show = ranked_shows[0]
-                            cand = best_show.candidate
-                            detect_ms = (time.perf_counter() - cycle_t0) * 1000.0
-                            logger.info(
-                                "MATCH FOUND in %.1fms! Theatre=%r | Date=%r | Time=%r (delta=%dm) | Format=%r",
-                                detect_ms,
-                                cand.theatre_name,
-                                date_label,
-                                cand.time_text,
-                                best_show.delta_minutes,
-                                cand.format_text,
-                            )
-                            await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
-                            await _handle_captcha_if_present(page, cfg)
+                            fallback_shows = ranked_shows[:3]
+                            selected_cand: ShowtimeCandidate | None = None
+                            selected_seat_res: SeatSelectionResult | None = None
+                            last_no_seat: tuple[ShowtimeCandidate, str] | None = None
 
-                            seat_res = await _extract_and_score_seats(page, cfg)
-                            if seat_res.winner is None:
-                                consecutive_errors = 0
-                                reason = (
-                                    f"Showtime {cand.time_text} matched, but no acceptable seats remain "
-                                    f"(avail={seat_res.available_seats_seen}, excluded_tier={seat_res.excluded_tier_count}, "
-                                    f"excluded_wall={seat_res.excluded_wall_count})."
+                            for show_idx, matched_show in enumerate(fallback_shows):
+                                cand = matched_show.candidate
+                                detect_ms = (time.perf_counter() - cycle_t0) * 1000.0
+                                logger.info(
+                                    "MATCH FOUND (%d/%d) in %.1fms! Theatre=%r | Date=%r | Time=%r (delta=%dm) | Format=%r",
+                                    show_idx + 1,
+                                    len(fallback_shows),
+                                    detect_ms,
+                                    cand.theatre_name,
+                                    date_label,
+                                    cand.time_text,
+                                    matched_show.delta_minutes,
+                                    cand.format_text,
                                 )
-                                logger.warning(reason)
-                                shot = await _save_screenshot(page, cfg, "no_acceptable_seat")
-                                if once or (max_attempts is not None and attempt >= max_attempts):
-                                    return BookingLockResult(
-                                        success=False,
-                                        reason=reason,
-                                        movie=h1_text or cfg.target.movie_names[0],
-                                        theatre=cand.theatre_name,
-                                        date_label=date_label,
-                                        showtime=cand.time_text,
-                                        format_label=cand.format_text or (cfg.target.format_strict or ""),
-                                        screenshot_path=shot,
-                                        dry_run=dry_run,
+
+                                raw_href = (cand.href or "").strip()
+                                has_nav_href = bool(raw_href and not raw_href.startswith("#"))
+                                if show_idx == 0:
+                                    if has_nav_href and not is_district_https_url(urljoin(movie_url, raw_href)):
+                                        logger.warning(
+                                            "Skipping showtime %s with non-District or insecure href: %r",
+                                            cand.time_text,
+                                            raw_href,
+                                        )
+                                        continue
+                                    await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
+                                    await _handle_captcha_if_present(page, cfg)
+                                elif has_nav_href:
+                                    target_href = urljoin(movie_url, raw_href)
+                                    if not is_district_https_url(target_href):
+                                        logger.warning(
+                                            "Skipping fallback showtime %s with non-District or insecure href: %r",
+                                            cand.time_text,
+                                            raw_href,
+                                        )
+                                        continue
+                                    logger.info(
+                                        "Trying fallback showtime %d/%d -> %s",
+                                        show_idx + 1,
+                                        len(fallback_shows),
+                                        target_href,
                                     )
+                                    fb_resp = await page.goto(target_href, wait_until="domcontentloaded")
+                                    fb_status = fb_resp.status if fb_resp else None
+                                    await _handle_captcha_if_present(page, cfg, http_status=fb_status)
+                                    if fb_status in (403, 429) or (fb_status is not None and fb_status >= 500):
+                                        raise _TransientPollError(f"HTTP {fb_status} response from District")
+                                else:
+                                    if not is_district_https_url(movie_url):
+                                        raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
+                                    logger.info(
+                                        "Trying fallback showtime %d/%d via movie page -> %s",
+                                        show_idx + 1,
+                                        len(fallback_shows),
+                                        movie_url,
+                                    )
+                                    fb_resp = await page.goto(movie_url, wait_until="domcontentloaded")
+                                    fb_status = fb_resp.status if fb_resp else None
+                                    await _handle_captcha_if_present(page, cfg, http_status=fb_status)
+                                    if fb_status in (403, 429) or (fb_status is not None and fb_status >= 500):
+                                        raise _TransientPollError(f"HTTP {fb_status} response from District")
+                                    fb_date_open, _ = await _ensure_target_date_selected(page, cfg)
+                                    if not fb_date_open:
+                                        logger.warning("Target date unavailable while reloading for fallback showtime.")
+                                        break
+                                    refreshed_shows = await _find_matching_showtimes(page, cfg)
+                                    match_fb = next(
+                                        (
+                                            m
+                                            for m in refreshed_shows
+                                            if m.candidate.theatre_name == cand.theatre_name
+                                            and m.candidate.time_text == cand.time_text
+                                            and m.candidate.format_text == cand.format_text
+                                        ),
+                                        None,
+                                    )
+                                    if match_fb is None:
+                                        logger.warning(
+                                            "Fallback showtime %s (%s) no longer listed; skipping.",
+                                            cand.time_text,
+                                            cand.theatre_name,
+                                        )
+                                        continue
+                                    cand = match_fb.candidate
+                                    await page.locator(f'[data-bot-show-idx="{cand.dom_index}"]').first.click()
+                                    await _handle_captcha_if_present(page, cfg)
+
+                                seat_res = await _extract_and_score_seats(page, cfg)
+                                if seat_res.winner is None:
+                                    reason = (
+                                        f"Showtime {cand.time_text} matched, but no acceptable seats remain "
+                                        f"(avail={seat_res.available_seats_seen}, excluded_tier={seat_res.excluded_tier_count}, "
+                                        f"excluded_wall={seat_res.excluded_wall_count})."
+                                    )
+                                    logger.warning(reason)
+                                    last_no_seat = (cand, reason)
+                                    continue
+
+                                selected_cand = cand
+                                selected_seat_res = seat_res
+                                break
+
+                            if selected_seat_res is None or selected_cand is None:
+                                consecutive_errors = 0
+                                if last_no_seat is not None:
+                                    last_cand, reason = last_no_seat
+                                    shot = await _save_screenshot(page, cfg, "no_acceptable_seat")
+                                    if once or (max_attempts is not None and attempt >= max_attempts):
+                                        return BookingLockResult(
+                                            success=False,
+                                            reason=reason,
+                                            movie=h1_text or cfg.target.movie_names[0],
+                                            theatre=last_cand.theatre_name,
+                                            date_label=date_label,
+                                            showtime=last_cand.time_text,
+                                            format_label=last_cand.format_text or (cfg.target.format_strict or ""),
+                                            screenshot_path=shot,
+                                            dry_run=dry_run,
+                                        )
                             else:
+                                cand = selected_cand
+                                seat_res = selected_seat_res
                                 winner = seat_res.winner
                                 logger.info(
                                     "WINNING SEAT: %s | Tier=%s | Zone=%s (tier %d) | row_ratio=%.3f | col_ratio=%.3f | score=%.2f",

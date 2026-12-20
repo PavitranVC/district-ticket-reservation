@@ -392,18 +392,28 @@ class MotoG54SimulationTest {
         assertNotNull(pushoverHoldExpired)
         assertEquals("HOLD EXPIRED", pushoverHoldExpired!!.matchedMarker)
 
-        // 5. Discord CAPTCHA alert
+        // 5. Discord CAPTCHA alert (compound phrase matches; casual mention ignored)
         val discordCaptcha = NotificationBridgeMatcher.match(
             NotificationBridgeInput(
                 packageName = "com.discord",
                 title = "District Ticket Watcher",
-                text = "CAPTCHA detected — solve verification in Firefox!"
+                text = "CAPTCHA / Verification needed (Extension) — solve captcha in Firefox!"
             )
         )
         assertNotNull(discordCaptcha)
         assertEquals("Discord", discordCaptcha!!.sourceLabel)
         assertEquals("CAPTCHA", discordCaptcha.matchedMarker)
         assertTrue(discordCaptcha.title.contains("CAPTCHA", ignoreCase = true))
+
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "com.discord",
+                    title = "General Chat",
+                    text = "ugh this captcha keeps looping"
+                )
+            )
+        )
 
         // 6. Official ntfy app plaintext bare "Dune" without bot sender or high-priority marker is ignored
         val ntfyAppBareDune = NotificationBridgeMatcher.match(
@@ -494,6 +504,7 @@ class MotoG54SimulationTest {
     fun sseCatchupSkewAndReconnectGapRecoveryPoll_coverOutagesOver120s() {
         assertEquals(12 * 60_000L, ListenerWatchdogPolicy.SSE_CATCHUP_MAX_CLOCK_SKEW_MS)
         assertEquals(120_000L, ListenerWatchdogPolicy.RECONNECT_GAP_POLL_THRESHOLD_MS)
+        assertEquals(30_000L, ListenerWatchdogPolicy.RECOVERY_POLL_COOLDOWN_MS)
 
         assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(false, null))
         assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(false, 25_000L))
@@ -502,5 +513,31 @@ class MotoG54SimulationTest {
         assertFalse(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, null))
         assertFalse(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, 120_000L))
         assertTrue(ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(true, 120_001L))
+
+        // 30s minimum cooldown prevents hammering pollMissedAlerts on rapid reconnect loops
+        assertFalse(
+            ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(
+                startupRecoveryPollDone = true,
+                keepaliveAgeMs = 150_000L,
+                lastRecoveryPollElapsedMs = 100_000L,
+                nowElapsedMs = 129_999L
+            )
+        )
+        assertTrue(
+            ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(
+                startupRecoveryPollDone = true,
+                keepaliveAgeMs = 150_000L,
+                lastRecoveryPollElapsedMs = 100_000L,
+                nowElapsedMs = 130_000L
+            )
+        )
+        assertFalse(
+            ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(
+                startupRecoveryPollDone = false,
+                keepaliveAgeMs = null,
+                lastRecoveryPollElapsedMs = 50_000L,
+                nowElapsedMs = 60_000L
+            )
+        )
     }
 }

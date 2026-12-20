@@ -71,7 +71,7 @@ object RemoteCommandSender {
     fun buildCommandUrl(server: String, commandTopic: String): String {
         val cleanServer = server.trim().trimEnd('/')
         require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
-            "Remote command ntfy server URL must use https://: $server"
+            "Remote command ntfy server URL must use https://: ${CryptoAuth.redactSecrets(server)}"
         }
         val cleanTopic = TopicSanitizer.sanitize(commandTopic, fallback = "")
         require(cleanTopic.isNotEmpty()) { "Command topic cannot be blank." }
@@ -84,13 +84,15 @@ object RemoteCommandSender {
         commandTopic: String,
         cmd: String,
         pin: String,
-        timeoutMs: Int = DEFAULT_TIMEOUT_MS
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        ntfyToken: String = ""
     ): RemoteCommandResult = sendCommandSyncWithOpener(
         server = server,
         commandTopic = commandTopic,
         cmd = cmd,
         pin = pin,
         timeoutMs = timeoutMs,
+        ntfyToken = ntfyToken,
         connectionOpener = null
     )
 
@@ -100,6 +102,7 @@ object RemoteCommandSender {
         cmd: String,
         pin: String,
         timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        ntfyToken: String = "",
         connectionOpener: ((String) -> HttpURLConnection)? = null
     ): RemoteCommandResult {
         val normalizedCmd = try {
@@ -113,6 +116,12 @@ object RemoteCommandSender {
             buildCommandUrl(server, cleanTopic)
         } catch (e: IllegalArgumentException) {
             return RemoteCommandResult(false, 0, normalizedCmd, cleanTopic, e.message ?: "Invalid URL")
+        }
+
+        val cleanToken = try {
+            NtfyHttpHelper.normalizeBearerToken(ntfyToken)
+        } catch (e: IllegalArgumentException) {
+            return RemoteCommandResult(false, 0, normalizedCmd, cleanTopic, e.message ?: "Invalid ntfy token")
         }
 
         val payload = try {
@@ -137,6 +146,7 @@ object RemoteCommandSender {
                 setRequestProperty("Content-Type", "text/plain; charset=utf-8")
                 setRequestProperty("Title", "Encrypted Remote Command")
                 setRequestProperty("Tags", "lock")
+                NtfyHttpHelper.applyBearerAuthHeader(this, cleanToken)
             }
 
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
@@ -161,12 +171,13 @@ object RemoteCommandSender {
                     message = "Sent $normalizedCmd to $cleanTopic"
                 )
             } else {
+                val safeBody = CryptoAuth.redactSecrets(body).take(120)
                 RemoteCommandResult(
                     success = false,
                     statusCode = code,
                     command = normalizedCmd,
                     commandTopic = cleanTopic,
-                    message = "HTTP $code${if (body.isNotBlank()) ": ${body.take(120)}" else ""}"
+                    message = "HTTP $code${if (safeBody.isNotBlank()) ": $safeBody" else ""}"
                 )
             }
         } catch (e: Exception) {
@@ -175,7 +186,7 @@ object RemoteCommandSender {
                 statusCode = 0,
                 command = normalizedCmd,
                 commandTopic = cleanTopic,
-                message = e.message ?: e.javaClass.simpleName
+                message = CryptoAuth.redactSecrets(e.message ?: e.javaClass.simpleName)
             )
         } finally {
             conn?.disconnect()
@@ -187,6 +198,7 @@ object RemoteCommandSender {
         commandTopic: String,
         cmd: String,
         pin: String,
+        ntfyToken: String = "",
         callback: (RemoteCommandResult) -> Unit
     ) {
         sendCommandAsyncWithOpener(
@@ -194,6 +206,7 @@ object RemoteCommandSender {
             commandTopic = commandTopic,
             cmd = cmd,
             pin = pin,
+            ntfyToken = ntfyToken,
             connectionOpener = null,
             callback = callback
         )
@@ -204,6 +217,7 @@ object RemoteCommandSender {
         commandTopic: String,
         cmd: String,
         pin: String,
+        ntfyToken: String = "",
         connectionOpener: ((String) -> HttpURLConnection)? = null,
         callback: (RemoteCommandResult) -> Unit
     ) {
@@ -213,6 +227,7 @@ object RemoteCommandSender {
                 commandTopic = commandTopic,
                 cmd = cmd,
                 pin = pin,
+                ntfyToken = ntfyToken,
                 connectionOpener = connectionOpener
             )
             callback(result)

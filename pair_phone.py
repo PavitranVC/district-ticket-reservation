@@ -8,13 +8,20 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 from src.config import PROJECT_ROOT, sanitize_ntfy_topic
-from src.crypto_auth import generate_auth_key, is_master_key_format, key_fingerprint, normalize_auth_key
+from src.crypto_auth import (
+    generate_auth_key,
+    is_master_key_format,
+    is_strict_https_url,
+    key_fingerprint,
+    normalize_auth_key,
+)
 
 
 ANDROID_PACKAGE = "com.ticketreservation.sunlightalarm"
@@ -92,8 +99,39 @@ def list_adb_devices(adb_path: str, timeout_s: float = 10.0) -> list[AdbDevice]:
     return parse_adb_devices_output(proc.stdout)
 
 
-def merge_shared_prefs_xml(existing_xml: str | None, *, topic: str, auth_key: str) -> str:
-    """Merge `ntfy_topic`, `auth_key`, `topic_locked`, and `require_signed_alerts` into Android SharedPreferences XML."""
+def _validate_server_arg(raw_server: str | None) -> str | None:
+    if raw_server is None:
+        return None
+    clean = raw_server.strip().rstrip("/")
+    if not clean:
+        return None
+    if not is_strict_https_url(clean):
+        raise ValueError("--server must use strict https:// (no whitespace, backslash, or userinfo).")
+    return clean
+
+
+def _validate_ntfy_token_arg(raw_token: str | None) -> str | None:
+    if raw_token is None:
+        return None
+    clean = raw_token.strip()
+    if not clean:
+        return None
+    if any(ch.isspace() for ch in clean):
+        raise ValueError("--ntfy-token cannot contain whitespace.")
+    return clean
+
+
+def merge_shared_prefs_xml(
+    existing_xml: str | None,
+    *,
+    topic: str,
+    auth_key: str,
+    server: str | None = None,
+    ntfy_token: str | None = None,
+) -> str:
+    """Merge `ntfy_topic`, `auth_key`, optional `ntfy_server`/`ntfy_token`, and security flags into Android SharedPreferences XML."""
+    clean_server = _validate_server_arg(server)
+    clean_token = _validate_ntfy_token_arg(ntfy_token)
     root: ET.Element
     if existing_xml and existing_xml.strip().startswith("<"):
         try:
@@ -123,6 +161,10 @@ def merge_shared_prefs_xml(existing_xml: str | None, *, topic: str, auth_key: st
 
     set_string("ntfy_topic", topic)
     set_string("auth_key", auth_key)
+    if clean_server is not None:
+        set_string("ntfy_server", clean_server)
+    if clean_token is not None:
+        set_string("ntfy_token", clean_token)
     for child in list(root.findall("string")):
         if child.get("name") == "remote_pin":
             root.remove(child)
@@ -140,8 +182,12 @@ def update_config_files(
     *,
     auth_key: str,
     topic: str | None = None,
+    server: str | None = None,
+    ntfy_token: str | None = None,
 ) -> list[Path]:
-    """Update `notifications.auth_key` (and optional `ntfy_topic`) in JSON config files."""
+    """Update `notifications.auth_key` (and optional `ntfy_topic`, `ntfy_server`, `ntfy_token`) in JSON config files."""
+    clean_server = _validate_server_arg(server)
+    clean_token = _validate_ntfy_token_arg(ntfy_token)
     updated: list[Path] = []
     for path in config_paths:
         if not path.exists():
@@ -150,6 +196,10 @@ def update_config_files(
         notif = data.setdefault("notifications", {})
         if topic:
             notif["ntfy_topic"] = topic
+        if clean_server is not None:
+            notif["ntfy_server"] = clean_server
+        if clean_token is not None:
+            notif["ntfy_token"] = clean_token
         notif["auth_key"] = auth_key
         notif["strict_v2_only"] = True
         notif.pop("remote_pin", None)
@@ -195,9 +245,13 @@ def provision_android_via_adb(
     *,
     topic: str,
     auth_key: str,
+    server: str | None = None,
+    ntfy_token: str | None = None,
     timeout_s: float = 15.0,
 ) -> tuple[bool, str]:
-    """Provision topic + 256-bit key onto the connected Android device over USB ADB."""
+    """Provision topic, 256-bit key, and optional private ntfy server/token onto the connected Android device over USB ADB."""
+    clean_server = _validate_server_arg(server)
+    clean_token = _validate_ntfy_token_arg(ntfy_token)
     base = [adb_path, "-s", serial]
 
     # 1. Try debug-only AdbPairingReceiver broadcast (instant live update)
@@ -225,8 +279,14 @@ def provision_android_via_adb(
         "lock_topic",
         "true",
     ]
+    if clean_server is not None:
+        broadcast_cmd.extend(["--es", "server", shlex.quote(clean_server)])
+    if clean_token is not None:
+        broadcast_cmd.extend(["--es", "ntfy_token", shlex.quote(clean_token)])
     b_proc = subprocess.run(broadcast_cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
     b_out = f"{b_proc.stdout}\n{b_proc.stderr}".strip()
+    if clean_token is not None:
+        b_out = b_out.replace(clean_token, "<REDACTED_TOKEN>")
     if b_proc.returncode == 0 and "result=-1" in b_out and "PAIRED:" in b_out:
         subprocess.run(
             base + ["shell", "am", "start", "-n", f"{ANDROID_PACKAGE}/.MainActivity"],
@@ -253,7 +313,13 @@ def provision_android_via_adb(
         check=False,
     )
     existing_xml = read_proc.stdout if read_proc.returncode == 0 else None
-    merged_xml = merge_shared_prefs_xml(existing_xml, topic=topic, auth_key=auth_key)
+    merged_xml = merge_shared_prefs_xml(
+        existing_xml,
+        topic=topic,
+        auth_key=auth_key,
+        server=clean_server,
+        ntfy_token=clean_token,
+    )
 
     mkdir_proc = subprocess.run(
         base + ["shell", "run-as", ANDROID_PACKAGE, "mkdir", "-p", "shared_prefs"],
@@ -304,6 +370,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional existing dtk_<64-hex> 256-bit key to provision (otherwise generates a fresh one).",
     )
     parser.add_argument(
+        "--server",
+        default=None,
+        help="Optional private ntfy server base URL (must use strict https://).",
+    )
+    parser.add_argument(
+        "--ntfy-token",
+        default=None,
+        help="Optional ntfy Bearer auth token (tk_...; never logged or placed in query strings).",
+    )
+    parser.add_argument(
         "--configs",
         nargs="*",
         default=list(DEFAULT_CONFIG_FILES),
@@ -341,22 +417,43 @@ def main(argv: list[str] | None = None) -> int:
     else:
         auth_key = generate_auth_key()
 
+    try:
+        server = _validate_server_arg(args.server)
+        ntfy_token = _validate_ntfy_token_arg(args.ntfy_token)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     topic = resolve_initial_topic(args.topic, args.random_topic, config_paths)
     fp = key_fingerprint(auth_key)
 
     if not args.no_write_configs:
-        updated_files = update_config_files(
-            config_paths,
-            auth_key=auth_key,
-            topic=topic if (args.topic or args.random_topic) else None,
-        )
+        cfg_kwargs: dict[str, object] = {
+            "auth_key": auth_key,
+            "topic": topic if (args.topic or args.random_topic) else None,
+        }
+        if server is not None:
+            cfg_kwargs["server"] = server
+        if ntfy_token is not None:
+            cfg_kwargs["ntfy_token"] = ntfy_token
+        updated_files = update_config_files(config_paths, **cfg_kwargs)  # type: ignore[arg-type]
     else:
         updated_files = []
 
     print(f"Topic:       {topic}")
+    if server is not None:
+        print(f"Server:      {server}")
+    if ntfy_token is not None:
+        print("Auth Token:  configured (hidden)")
     print(f"Fingerprint: {fp['display']}")
     if updated_files:
         print("Configs:     " + ", ".join(str(p.name) for p in updated_files))
+
+    prov_kwargs: dict[str, str] = {"topic": topic, "auth_key": auth_key}
+    if server is not None:
+        prov_kwargs["server"] = server
+    if ntfy_token is not None:
+        prov_kwargs["ntfy_token"] = ntfy_token
 
     if not args.no_adb:
         adb_path = find_adb_executable()
@@ -366,7 +463,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 devices = list_adb_devices(adb_path)
             except Exception as exc:  # noqa: BLE001
-                print(f"ADB:         Failed listing devices: {exc}")
+                err_txt = str(exc)
+                if ntfy_token is not None:
+                    err_txt = err_txt.replace(ntfy_token, "<REDACTED_TOKEN>")
+                print(f"ADB:         Failed listing devices: {err_txt}")
                 devices = []
 
             ready_devices = [d for d in devices if d.state == "device"]
@@ -377,11 +477,11 @@ def main(argv: list[str] | None = None) -> int:
                 if not matching:
                     print(f"ADB:         Device '{args.serial}' not ready (check USB debugging).")
                 else:
-                    _adb_ok, msg = provision_android_via_adb(adb_path, args.serial, topic=topic, auth_key=auth_key)
+                    _adb_ok, msg = provision_android_via_adb(adb_path, args.serial, **prov_kwargs)
                     print(f"ADB:         {msg}")
             elif len(ready_devices) == 1:
                 _adb_ok, msg = provision_android_via_adb(
-                    adb_path, ready_devices[0].serial, topic=topic, auth_key=auth_key
+                    adb_path, ready_devices[0].serial, **prov_kwargs
                 )
                 print(f"ADB:         [{ready_devices[0].serial}] {msg}")
             elif len(ready_devices) > 1:
@@ -393,7 +493,12 @@ def main(argv: list[str] | None = None) -> int:
                 print("ADB:         No authorized USB Android device detected (use QR or Paste Key in app).")
 
     if not args.hide_import:
-        pairing_json = json.dumps({"v": 2, "topic": topic, "key": auth_key}, separators=(",", ":"))
+        pairing_obj: dict[str, object] = {"v": 2, "topic": topic, "key": auth_key}
+        if server is not None:
+            pairing_obj["server"] = server
+        if ntfy_token is not None:
+            pairing_obj["ntfy_token"] = ntfy_token
+        pairing_json = json.dumps(pairing_obj, separators=(",", ":"))
         print("\n--- ONE-TIME FIREFOX EXTENSION IMPORT JSON (paste in 'Import / Paste Key', then clear terminal) ---")
         print(pairing_json)
         print("---------------------------------------------------------------------------------------------------")

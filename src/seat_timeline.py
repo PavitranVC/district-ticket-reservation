@@ -92,6 +92,7 @@ BLOCK_OPEN_THRESHOLD = 4
 HEAVY_BOOKING_THRESHOLD = 6
 PRIME_REOPEN_COOLDOWN_MS = 30 * 60 * 1000
 MAX_SEAT_FETCHES_PER_HOUR = 18
+UNCHANGED_HEARTBEAT_MS = 6 * 3600_000
 
 RELAY_MESSAGE_TYPE = "SEAT_TIMELINE_UPDATE"
 MAX_RELAY_PAYLOAD_BYTES = 3500
@@ -148,6 +149,7 @@ class SnapshotIngestResult:
     transitions: list[RecordedTransition]
     prime_alert_seats: list[str]
     wave_tags: list[str]
+    deduplicated: bool = False
 
 
 @dataclass(slots=True)
@@ -661,6 +663,7 @@ class SeatTimelineStore:
         seat_url: str | None = None,
         excluded_tiers: Sequence[str] = _DEFAULT_EXCLUDED_TIERS,
         screen_position: str = "top",
+        unchanged_dedup: bool = True,
     ) -> SnapshotIngestResult:
         """Persist a deduplicated layout, 2-bit keyframe, classified transitions, and rollup."""
         del screen_position  # Reserved for future layout orientation storage.
@@ -699,6 +702,38 @@ class SeatTimelineStore:
                 """,
                 (show_key, ts_ms),
             ).fetchone()
+
+            if (
+                unchanged_dedup
+                and prev_row is not None
+                and prev_row["layout_hash"] == layout_hash
+                and bytes(prev_row["occupancy_blob"]) == blob
+                and 0 <= (ts_ms - int(prev_row["captured_at_ms"])) < UNCHANGED_HEARTBEAT_MS
+            ):
+                prev_kf_id = int(prev_row["id"])
+                self._conn.execute(
+                    """
+                    UPDATE show_rollups
+                    SET last_updated_ms = MAX(last_updated_ms, ?)
+                    WHERE show_key = ?
+                    """,
+                    (ts_ms, show_key),
+                )
+                return SnapshotIngestResult(
+                    show_key=show_key,
+                    keyframe_id=prev_kf_id,
+                    layout_hash=layout_hash,
+                    layout_created=layout_created,
+                    captured_at_ms=ts_ms,
+                    seat_count=len(states),
+                    open_count=open_count,
+                    booked_count=booked_count,
+                    blocked_count=blocked_count,
+                    transitions=[],
+                    prime_alert_seats=[],
+                    wave_tags=[],
+                    deduplicated=True,
+                )
 
             cur_kf = self._conn.execute(
                 """
@@ -819,7 +854,6 @@ class SeatTimelineStore:
             self._update_rollup_after_snapshot(
                 show_key=show_key,
                 ts_ms=ts_ms,
-                is_first_snapshot=(prev_row is None),
                 layout_seats=layout_seats,
                 states=states,
                 open_count=open_count,
@@ -854,8 +888,21 @@ class SeatTimelineStore:
                 cache[layout_hash] = (json.loads(row["seats_json"]), json.loads(row["rows_json"]))
         return cache[layout_hash]
 
-    def compute_show_analytics(self, show_key: str) -> dict[str, Any]:
-        """Compute fill curve (t50/t90), H/F/I/G/E row survival, reopen stats, and booking score."""
+    def _compute_show_analytics_and_frames(
+        self,
+        show_key: str,
+        *,
+        include_frames: bool,
+        layouts_out: dict[str, dict[str, Any]] | None = None,
+        layout_cache: dict[str, tuple[list[dict[str, Any]], list[str]]] | None = None,
+        target_keyframe_id: int | None = None,
+        capture_target_frame: bool = False,
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        tuple[dict[str, Any], list[dict[str, Any]], list[str], list[int]] | None,
+    ]:
+        """Compute analytics (and optionally report frames or one target frame) in a single unpack pass."""
         keyframes = self._conn.execute(
             """
             SELECT id, layout_hash, captured_at_ms, occupancy_blob,
@@ -868,26 +915,98 @@ class SeatTimelineStore:
         ).fetchall()
 
         if not keyframes:
-            return {
-                "show_key": show_key,
-                "snapshot_count": 0,
-                "t50_ms": None,
-                "t90_ms": None,
-                "row_survival_ms": {r: None for r in PRIME_ROWS},
-                "row_still_open": {r: False for r in PRIME_ROWS},
-                "total_reopens": 0,
-                "hold_releases": 0,
-                "cancel_reopens": 0,
-                "block_opens": 0,
-                "heavy_bookings": 0,
-                "latest_open_count": 0,
-                "latest_booked_count": 0,
-                "latest_blocked_count": 0,
-                "latest_fill_ratio": 0.0,
-                "best_time_score": 0.0,
-                "recommendation": "No snapshots recorded yet.",
-                "last_updated_ms": 0,
-            }
+            return (
+                {
+                    "show_key": show_key,
+                    "snapshot_count": 0,
+                    "t50_ms": None,
+                    "t90_ms": None,
+                    "row_survival_ms": {r: None for r in PRIME_ROWS},
+                    "row_still_open": {r: False for r in PRIME_ROWS},
+                    "total_reopens": 0,
+                    "hold_releases": 0,
+                    "cancel_reopens": 0,
+                    "block_opens": 0,
+                    "heavy_bookings": 0,
+                    "latest_open_count": 0,
+                    "latest_booked_count": 0,
+                    "latest_blocked_count": 0,
+                    "latest_fill_ratio": 0.0,
+                    "best_time_score": 0.0,
+                    "recommendation": "No snapshots recorded yet.",
+                    "last_updated_ms": 0,
+                },
+                [],
+                None,
+            )
+
+        total_reopens = 0
+        hold_releases = 0
+        cancel_reopens = 0
+        block_opens = 0
+        heavy_bookings = 0
+        trans_by_ts: dict[int, list[dict[str, Any]]] = {}
+
+        if include_frames:
+            trans_rows = self._conn.execute(
+                """
+                SELECT captured_at_ms, seat_id, row_label, from_state, to_state, event_type, is_prime_row
+                FROM seat_transitions
+                WHERE show_key = ?
+                ORDER BY captured_at_ms ASC, id ASC
+                """,
+                (show_key,),
+            ).fetchall()
+            for tr in trans_rows:
+                ts_tr = int(tr["captured_at_ms"])
+                from_st = int(tr["from_state"])
+                to_st = int(tr["to_state"])
+                ev = str(tr["event_type"])
+                if to_st == STATE_OPEN and from_st in (STATE_BOOKED, STATE_BLOCKED):
+                    total_reopens += 1
+                if ev == "HOLD_RELEASED":
+                    hold_releases += 1
+                elif ev == "CANCEL_REOPEN":
+                    cancel_reopens += 1
+                elif ev == "BLOCK_OPENED":
+                    block_opens += 1
+                elif ev == "HEAVY_BOOKING":
+                    heavy_bookings += 1
+                trans_by_ts.setdefault(ts_tr, []).append(
+                    {
+                        "id": str(tr["seat_id"]),
+                        "r": str(tr["row_label"]),
+                        "f": from_st,
+                        "t": to_st,
+                        "e": ev,
+                        "p": int(tr["is_prime_row"]),
+                    }
+                )
+        else:
+            trans_counts_rows = self._conn.execute(
+                """
+                SELECT event_type, from_state, to_state, COUNT(*) AS cnt
+                FROM seat_transitions
+                WHERE show_key = ?
+                GROUP BY event_type, from_state, to_state
+                """,
+                (show_key,),
+            ).fetchall()
+            for row in trans_counts_rows:
+                cnt = int(row["cnt"])
+                ev = str(row["event_type"])
+                from_st = int(row["from_state"])
+                to_st = int(row["to_state"])
+                if to_st == STATE_OPEN and from_st in (STATE_BOOKED, STATE_BLOCKED):
+                    total_reopens += cnt
+                if ev == "HOLD_RELEASED":
+                    hold_releases += cnt
+                elif ev == "CANCEL_REOPEN":
+                    cancel_reopens += cnt
+                elif ev == "BLOCK_OPENED":
+                    block_opens += cnt
+                elif ev == "HEAVY_BOOKING":
+                    heavy_bookings += cnt
 
         first_ts = int(keyframes[0]["captured_at_ms"])
         last_ts = int(keyframes[-1]["captured_at_ms"])
@@ -897,9 +1016,15 @@ class SeatTimelineStore:
         row_last_open_ts: dict[str, int] = {}
         row_latest_open_count: dict[str, int] = {r: 0 for r in PRIME_ROWS}
         row_latest_total_count: dict[str, int] = {r: 0 for r in PRIME_ROWS}
-        layout_cache: dict[str, tuple[list[dict[str, Any]], list[str]]] = {}
+        eff_layout_cache: dict[str, tuple[list[dict[str, Any]], list[str]]] = (
+            layout_cache if layout_cache is not None else {}
+        )
+        frames: list[dict[str, Any]] = []
+        target_frame_bundle: tuple[dict[str, Any], list[dict[str, Any]], list[str], list[int]] | None = None
+        last_idx = len(keyframes) - 1
 
         for kf_idx, kf in enumerate(keyframes):
+            lh = str(kf["layout_hash"])
             ts = int(kf["captured_at_ms"])
             open_cnt = int(kf["open_count"])
             booked_cnt = int(kf["booked_count"])
@@ -911,67 +1036,121 @@ class SeatTimelineStore:
                 if t90_ms is None and fill >= 0.90:
                     t90_ms = ts - first_ts
 
-            seats, _ = self._get_layout_cached(str(kf["layout_hash"]), layout_cache)
+            seats, rows_order = self._get_layout_cached(lh, eff_layout_cache)
+            if include_frames and layouts_out is not None and lh not in layouts_out:
+                layouts_out[lh] = {"seats": seats, "rows": rows_order}
+
+            states: list[int] = []
+            per_row_open: dict[str, int] = {}
+            per_row_total: dict[str, int] = {}
+            row_state_lists: dict[str, list[int]] = {}
             if seats:
                 states = unpack_occupancy(bytes(kf["occupancy_blob"]), len(seats))
-                per_row_open: dict[str, int] = {}
-                per_row_total: dict[str, int] = {}
                 for meta, st in zip(seats, states):
-                    r = meta["r"]
-                    if r in PRIME_ROW_SET:
+                    rl = meta["r"]
+                    if rl in PRIME_ROW_SET:
+                        if include_frames:
+                            row_state_lists.setdefault(rl, []).append(st)
                         if st != STATE_BLOCKED:
-                            per_row_total[r] = per_row_total.get(r, 0) + 1
+                            per_row_total[rl] = per_row_total.get(rl, 0) + 1
                         if st == STATE_OPEN:
-                            per_row_open[r] = per_row_open.get(r, 0) + 1
-                for r in PRIME_ROWS:
-                    if per_row_open.get(r, 0) > 0:
-                        row_ever_open[r] = True
-                        row_last_open_ts[r] = ts
-                if kf_idx == len(keyframes) - 1:
-                    for r in PRIME_ROWS:
-                        row_latest_open_count[r] = per_row_open.get(r, 0)
-                        row_latest_total_count[r] = per_row_total.get(r, 0)
+                            per_row_open[rl] = per_row_open.get(rl, 0) + 1
+                for rl in PRIME_ROWS:
+                    if per_row_open.get(rl, 0) > 0:
+                        row_ever_open[rl] = True
+                        row_last_open_ts[rl] = ts
+                if kf_idx == last_idx:
+                    for rl in PRIME_ROWS:
+                        row_latest_open_count[rl] = per_row_open.get(rl, 0)
+                        row_latest_total_count[rl] = per_row_total.get(rl, 0)
+
+            if capture_target_frame and (
+                (target_keyframe_id is not None and int(kf["id"]) == int(target_keyframe_id))
+                or (target_keyframe_id is None and kf_idx == last_idx)
+            ):
+                target_frame_bundle = (dict(kf), seats, rows_order, states)
+
+            if include_frames:
+                frame_trans = trans_by_ts.get(ts, [])
+                opened_cnt = sum(1 for tr in frame_trans if tr["t"] == STATE_OPEN)
+                closed_cnt = sum(1 for tr in frame_trans if tr["t"] == STATE_BOOKED)
+                event_types = {tr["e"] for tr in frame_trans}
+                has_prime_open = any(tr["t"] == STATE_OPEN and tr["p"] == 1 for tr in frame_trans)
+                has_block_open = "BLOCK_OPENED" in event_types or opened_cnt >= BLOCK_OPEN_THRESHOLD
+                has_cancel_reopen = "CANCEL_REOPEN" in event_types
+                has_hold_release = "HOLD_RELEASED" in event_types
+                has_heavy_booking = "HEAVY_BOOKING" in event_types or closed_cnt >= HEAVY_BOOKING_THRESHOLD
+
+                if has_block_open:
+                    dot_kind = "BLOCK_OPENED"
+                    dot_label = "Block / Wave Opened"
+                elif has_prime_open:
+                    dot_kind = "PRIME_ROW_OPENED"
+                    if has_cancel_reopen and has_hold_release:
+                        dot_label = "Prime Row Opened (Hold & Cancel)"
+                    elif has_cancel_reopen:
+                        dot_label = "Prime Row Opened (Cancel Reopen)"
+                    elif has_hold_release:
+                        dot_label = "Prime Row Opened (Hold Released)"
+                    else:
+                        dot_label = "Prime Row Opened"
+                elif has_cancel_reopen:
+                    dot_kind = "CANCEL_REOPEN"
+                    dot_label = "Cancellation Reopen (>18m)"
+                elif has_hold_release:
+                    dot_kind = "HOLD_RELEASED"
+                    dot_label = "Hold Released (<=18m)"
+                elif has_heavy_booking:
+                    dot_kind = "HEAVY_BOOKING"
+                    dot_label = "Heavy Booking Wave"
+                else:
+                    dot_kind = ""
+                    dot_label = ""
+
+                affected_ids = (
+                    [tr["id"] for tr in frame_trans if tr["t"] == STATE_OPEN]
+                    if dot_kind in {"BLOCK_OPENED", "PRIME_ROW_OPENED", "CANCEL_REOPEN", "HOLD_RELEASED"}
+                    else [tr["id"] for tr in frame_trans]
+                )
+                prime_summary = {
+                    rl: {
+                        "open": per_row_open.get(rl, 0),
+                        "total": per_row_total.get(rl, 0),
+                        "maxRun": _longest_open_run(row_state_lists.get(rl, ())),
+                    }
+                    for rl in PRIME_ROWS
+                    if rl in row_state_lists
+                }
+                frames.append(
+                    {
+                        "ts": ts,
+                        "ist": format_ist_ms(ts),
+                        "lh": lh,
+                        "occ": base64.b64encode(bytes(kf["occupancy_blob"])).decode("ascii"),
+                        "open": open_cnt,
+                        "booked": booked_cnt,
+                        "blocked": int(kf["blocked_count"]),
+                        "dOpen": opened_cnt,
+                        "dClose": closed_cnt,
+                        "dot": dot_kind,
+                        "dotLabel": dot_label,
+                        "hasPrimeOpen": has_prime_open,
+                        "changedIds": [tr["id"] for tr in frame_trans],
+                        "affectedIds": affected_ids[:16],
+                        "affectedTotal": len(affected_ids),
+                        "prime": prime_summary,
+                    }
+                )
 
         row_survival_ms: dict[str, int | None] = {}
         row_still_open: dict[str, bool] = {}
-        for r in PRIME_ROWS:
-            if not row_ever_open[r]:
-                row_survival_ms[r] = None
-                row_still_open[r] = False
+        for rl in PRIME_ROWS:
+            if not row_ever_open[rl]:
+                row_survival_ms[rl] = None
+                row_still_open[rl] = False
             else:
-                row_survival_ms[r] = row_last_open_ts[r] - first_ts
-                row_still_open[r] = row_latest_open_count[r] > 0
-
-        trans_counts_rows = self._conn.execute(
-            """
-            SELECT event_type, from_state, to_state, COUNT(*) AS cnt
-            FROM seat_transitions
-            WHERE show_key = ?
-            GROUP BY event_type, from_state, to_state
-            """,
-            (show_key,),
-        ).fetchall()
-
-        total_reopens = 0
-        hold_releases = 0
-        cancel_reopens = 0
-        block_opens = 0
-        heavy_bookings = 0
-        for row in trans_counts_rows:
-            cnt = int(row["cnt"])
-            ev = str(row["event_type"])
-            from_st = int(row["from_state"])
-            to_st = int(row["to_state"])
-            if to_st == STATE_OPEN and from_st in (STATE_BOOKED, STATE_BLOCKED):
-                total_reopens += cnt
-            if ev == "HOLD_RELEASED":
-                hold_releases += cnt
-            elif ev == "CANCEL_REOPEN":
-                cancel_reopens += cnt
-            elif ev == "BLOCK_OPENED":
-                block_opens += cnt
-            elif ev == "HEAVY_BOOKING":
-                heavy_bookings += cnt
+                row_survival_ms[rl] = row_last_open_ts[rl] - first_ts
+                row_still_open[rl] = row_latest_open_count[rl] > 0
 
         latest_open = int(keyframes[-1]["open_count"])
         latest_booked = int(keyframes[-1]["booked_count"])
@@ -1006,7 +1185,7 @@ class SeatTimelineStore:
         else:
             recommendation = "Moderate pace — keep watching H/F/I/G/E survival curve."
 
-        return {
+        analytics = {
             "show_key": show_key,
             "snapshot_count": len(keyframes),
             "t50_ms": t50_ms,
@@ -1028,13 +1207,18 @@ class SeatTimelineStore:
             "recommendation": recommendation,
             "last_updated_ms": last_ts,
         }
+        return analytics, frames, target_frame_bundle
+
+    def compute_show_analytics(self, show_key: str) -> dict[str, Any]:
+        """Compute fill curve (t50/t90), H/F/I/G/E row survival, reopen stats, and booking score."""
+        analytics, _, _ = self._compute_show_analytics_and_frames(show_key, include_frames=False)
+        return analytics
 
     def _update_rollup_after_snapshot(
         self,
         *,
         show_key: str,
         ts_ms: int,
-        is_first_snapshot: bool,
         layout_seats: Sequence[Mapping[str, Any]],
         states: Sequence[int],
         open_count: int,
@@ -1042,12 +1226,12 @@ class SeatTimelineStore:
         transitions: Sequence[RecordedTransition],
     ) -> None:
         """Incrementally update ``show_rollups`` in O(N) for chronological snapshots."""
-        if not is_first_snapshot:
-            existing = self._conn.execute(
-                "SELECT * FROM show_rollups WHERE show_key = ?",
-                (show_key,),
-            ).fetchone()
-            if existing is None or ts_ms < int(existing["last_updated_ms"]):
+        existing = self._conn.execute(
+            "SELECT * FROM show_rollups WHERE show_key = ?",
+            (show_key,),
+        ).fetchone()
+        if existing is not None:
+            if ts_ms < int(existing["last_updated_ms"]):
                 self._recompute_and_save_rollup(show_key)
                 return
             first_row = self._conn.execute(
@@ -1068,6 +1252,13 @@ class SeatTimelineStore:
             i_surv = existing["i_survival_ms"]
             total_reopens = int(existing["total_reopens"])
         else:
+            kf_cnt = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM seat_keyframes WHERE show_key = ?",
+                (show_key,),
+            ).fetchone()
+            if kf_cnt and int(kf_cnt["cnt"]) > 1:
+                self._recompute_and_save_rollup(show_key)
+                return
             first_ts = ts_ms
             t50_ms = None
             t90_ms = None
@@ -1399,132 +1590,12 @@ class SeatTimelineStore:
 
         for show in shows:
             sk = show["show_key"]
-            analytics = self.compute_show_analytics(sk)
-            kf_rows = self._conn.execute(
-                """
-                SELECT id, layout_hash, captured_at_ms, occupancy_blob,
-                       open_count, booked_count, blocked_count
-                FROM seat_keyframes
-                WHERE show_key = ?
-                ORDER BY captured_at_ms ASC, id ASC
-                """,
-                (sk,),
-            ).fetchall()
-
-            trans_rows = self._conn.execute(
-                """
-                SELECT captured_at_ms, seat_id, row_label, from_state, to_state, event_type, is_prime_row
-                FROM seat_transitions
-                WHERE show_key = ?
-                ORDER BY captured_at_ms ASC, id ASC
-                """,
-                (sk,),
-            ).fetchall()
-            trans_by_ts: dict[int, list[dict[str, Any]]] = {}
-            for tr in trans_rows:
-                ts = int(tr["captured_at_ms"])
-                trans_by_ts.setdefault(ts, []).append(
-                    {
-                        "id": str(tr["seat_id"]),
-                        "r": str(tr["row_label"]),
-                        "f": int(tr["from_state"]),
-                        "t": int(tr["to_state"]),
-                        "e": str(tr["event_type"]),
-                        "p": int(tr["is_prime_row"]),
-                    }
-                )
-
-            frames: list[dict[str, Any]] = []
-            for kf in kf_rows:
-                lh = str(kf["layout_hash"])
-                if lh not in layouts_out:
-                    seats, rows_order = self._get_layout_cached(lh, layout_cache)
-                    layouts_out[lh] = {"seats": seats, "rows": rows_order}
-                ts = int(kf["captured_at_ms"])
-                frame_trans = trans_by_ts.get(ts, [])
-                opened_cnt = sum(1 for tr in frame_trans if tr["t"] == STATE_OPEN)
-                closed_cnt = sum(1 for tr in frame_trans if tr["t"] == STATE_BOOKED)
-                event_types = {tr["e"] for tr in frame_trans}
-                has_prime_open = any(tr["t"] == STATE_OPEN and tr["p"] == 1 for tr in frame_trans)
-                has_block_open = "BLOCK_OPENED" in event_types or opened_cnt >= BLOCK_OPEN_THRESHOLD
-                has_cancel_reopen = "CANCEL_REOPEN" in event_types
-                has_hold_release = "HOLD_RELEASED" in event_types
-                has_heavy_booking = "HEAVY_BOOKING" in event_types or closed_cnt >= HEAVY_BOOKING_THRESHOLD
-
-                if has_block_open:
-                    dot_kind = "BLOCK_OPENED"
-                    dot_label = "Block / Wave Opened"
-                elif has_prime_open:
-                    dot_kind = "PRIME_ROW_OPENED"
-                    if has_cancel_reopen and has_hold_release:
-                        dot_label = "Prime Row Opened (Hold & Cancel)"
-                    elif has_cancel_reopen:
-                        dot_label = "Prime Row Opened (Cancel Reopen)"
-                    elif has_hold_release:
-                        dot_label = "Prime Row Opened (Hold Released)"
-                    else:
-                        dot_label = "Prime Row Opened"
-                elif has_cancel_reopen:
-                    dot_kind = "CANCEL_REOPEN"
-                    dot_label = "Cancellation Reopen (>18m)"
-                elif has_hold_release:
-                    dot_kind = "HOLD_RELEASED"
-                    dot_label = "Hold Released (<=18m)"
-                elif has_heavy_booking:
-                    dot_kind = "HEAVY_BOOKING"
-                    dot_label = "Heavy Booking Wave"
-                else:
-                    dot_kind = ""
-                    dot_label = ""
-
-                affected_ids = [tr["id"] for tr in frame_trans if tr["t"] == STATE_OPEN] if dot_kind in {
-                    "BLOCK_OPENED", "PRIME_ROW_OPENED", "CANCEL_REOPEN", "HOLD_RELEASED"
-                } else [tr["id"] for tr in frame_trans]
-
-                seats_in_lh = layouts_out[lh]["seats"]
-                row_counts: dict[str, list[int]] = {}
-                states_unpacked = unpack_occupancy(bytes(kf["occupancy_blob"]), len(seats_in_lh))
-                row_state_lists: dict[str, list[int]] = {}
-                for meta, st in zip(seats_in_lh, states_unpacked):
-                    rl = meta["r"]
-                    if rl in PRIME_ROW_SET:
-                        pair = row_counts.setdefault(rl, [0, 0])
-                        if st != STATE_BLOCKED:
-                            pair[1] += 1
-                        if st == STATE_OPEN:
-                            pair[0] += 1
-                        row_state_lists.setdefault(rl, []).append(st)
-
-                prime_summary = {
-                    rl: {
-                        "open": row_counts.get(rl, [0, 0])[0],
-                        "total": row_counts.get(rl, [0, 0])[1],
-                        "maxRun": _longest_open_run(row_state_lists.get(rl, ())),
-                    }
-                    for rl in PRIME_ROWS
-                    if rl in row_counts
-                }
-
-                frames.append(
-                    {
-                        "ts": ts,
-                        "ist": format_ist_ms(ts),
-                        "lh": lh,
-                        "occ": base64.b64encode(bytes(kf["occupancy_blob"])).decode("ascii"),
-                        "open": int(kf["open_count"]),
-                        "booked": int(kf["booked_count"]),
-                        "blocked": int(kf["blocked_count"]),
-                        "dOpen": opened_cnt,
-                        "dClose": closed_cnt,
-                        "dot": dot_kind,
-                        "dotLabel": dot_label,
-                        "hasPrimeOpen": has_prime_open,
-                        "changedIds": [tr["id"] for tr in frame_trans],
-                        "affectedIds": affected_ids[:16],
-                        "affectedTotal": len(affected_ids),
-                        "prime": prime_summary,
-                    }
-                )
+            analytics, frames, _ = self._compute_show_analytics_and_frames(
+                sk,
+                include_frames=True,
+                layouts_out=layouts_out,
+                layout_cache=layout_cache,
+            )
 
             shows_out.append(
                 {
@@ -1644,12 +1715,18 @@ def build_timeline_relay_payload(
 ) -> dict[str, Any]:
     """Build a bounded-size ``SEAT_TIMELINE_UPDATE`` JSON payload guaranteed under ``max_bytes`` when encrypted."""
     show = store.get_show_meta(show_key)
-    kf, layout_seats, rows_order, states = store.get_frame_layout_and_states(show_key, keyframe_id=keyframe_id)
-    if show is None or kf is None:
+    if show is None:
         raise ValueError(f"No snapshot data found for show_key={show_key!r}.")
-
+    analytics, _, target_bundle = store._compute_show_analytics_and_frames(
+        show_key,
+        include_frames=False,
+        target_keyframe_id=keyframe_id,
+        capture_target_frame=True,
+    )
+    if target_bundle is None:
+        raise ValueError(f"No snapshot data found for show_key={show_key!r}.")
+    kf, layout_seats, rows_order, states = target_bundle
     captured_at_ms = int(kf["captured_at_ms"])
-    analytics = store.compute_show_analytics(show_key)
     occ_b64, layout_rows, row_counts, prime_rows = _pack_row_major_summary(layout_seats, rows_order, states)
     recent_events = store.get_recent_event_summaries(show_key, limit=max(1, max_events), max_seats_per_event=10)
     prime_rows_placeholders = ",".join("?" for _ in ALERT_PRIME_ROWS)

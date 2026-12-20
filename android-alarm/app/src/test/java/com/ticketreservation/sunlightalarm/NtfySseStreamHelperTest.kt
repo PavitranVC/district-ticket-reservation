@@ -130,4 +130,77 @@ class NtfySseStreamHelperTest {
         assertTrue(seenOnRestart.contains("a3"))
         assertFalse(seenOnRestart.contains("a5"))
     }
+
+    @Test
+    fun ntfyHttpHelperAndPoller_supportCustomHttpsServerAndBearerAuthHeaderWithoutUrlLeak() {
+        assertEquals(
+            "https://ntfy.example.org:8443/my-topic/sse?since=30s",
+            NtfyHttpHelper.buildSseUrl("https://ntfy.example.org:8443/", "my-topic", "30s")
+        )
+        assertEquals("ntfy.sh", NtfyHttpHelper.formatServerHost("https://ntfy.sh"))
+        assertEquals("ntfy.example.org:8443", NtfyHttpHelper.formatServerHost("https://ntfy.example.org:8443/"))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            NtfyHttpHelper.buildSseUrl("http://ntfy.example.org", "my-topic", "30s")
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            NtfyHttpHelper.buildSseUrl("https://ntfy.example.org", "///!!!///", "30s")
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            NtfyHttpHelper.normalizeBearerToken("tk_bad\r\nInject: 1")
+        }
+
+        val capturedAuth = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val capturedRequestLine = java.util.concurrent.atomic.AtomicReference<String>("")
+        val body = """{"id":"ok","event":"open"}""".toByteArray(Charsets.UTF_8)
+        val serverSocket = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                serverSocket.accept().use { socket ->
+                    val reader = java.io.BufferedReader(java.io.InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                    capturedRequestLine.set(reader.readLine().orEmpty())
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Authorization:", ignoreCase = true)) {
+                            capturedAuth.set(line.substringAfter(':').trim())
+                        }
+                    }
+                    val head = (
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/x-ndjson\r\n" +
+                            "Content-Length: ${body.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(Charsets.US_ASCII)
+                    socket.getOutputStream().apply {
+                        write(head)
+                        write(body)
+                        flush()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val pollUrl = NtfyOneShotPoller.buildPollUrl(
+                server = "https://127.0.0.1:${serverSocket.localPort}",
+                topic = "private-alerts"
+            )
+            assertFalse(pollUrl.contains("tk_sse_poll_77"))
+            val lines = NtfyOneShotPoller.fetchPollLinesWithOpener(
+                urlString = pollUrl,
+                ntfyToken = "tk_sse_poll_77"
+            ) { httpsUrl ->
+                java.net.URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as java.net.HttpURLConnection
+            }
+            serverThread.join(2000)
+            assertEquals(1, lines.size)
+            assertEquals("Bearer tk_sse_poll_77", capturedAuth.get())
+            assertFalse(capturedRequestLine.get().contains("tk_sse_poll_77"))
+        } finally {
+            serverSocket.close()
+        }
+    }
 }

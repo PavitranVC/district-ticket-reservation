@@ -1241,3 +1241,32 @@ class TestBackupNotificationChannels:
         assert timeout_seen[0]["read"] == 3.0
         assert timeout_seen[1]["read"] == 7.0
         assert timeout_seen[2]["read"] == 5.0
+
+    def test_c3_redacts_bearer_and_ntfy_tokens_and_validates_ntfy_token_config(self) -> None:
+        from src.notifier import _redact_secrets
+
+        redacted = _redact_secrets(
+            "POST failed with Authorization: Bearer re_superSecret99 and token tk_AbC_123-xyz in response"
+        )
+        assert "re_superSecret99" not in redacted
+        assert "Authorization: Bearer <REDACTED>" in redacted
+        assert "tk_AbC_123-xyz" not in redacted
+        assert "<REDACTED_TOKEN>" in redacted
+
+        redacted_lower = _redact_secrets("authorization:   bearer   tk_lowerSecret42")
+        assert "tk_lowerSecret42" not in redacted_lower
+        assert redacted_lower == "Authorization: Bearer <REDACTED>"
+
+        cfg_ok = load_config(mode="prod")
+        cfg_ok.notifications.ntfy_token = "  tk_valid_123  "
+        assert validate_config(cfg_ok).notifications.ntfy_token == "tk_valid_123"
+
+        cfg_blank = load_config(mode="prod")
+        cfg_blank.notifications.ntfy_token = "   "
+        assert validate_config(cfg_blank).notifications.ntfy_token is None
+
+        cfg_bad = load_config(mode="prod")
+        cfg_bad.notifications.ntfy_token = "tk_bad\r\nInject: 1"
+        with pytest.raises(ValueError, match="whitespace") as exc_info:
+            validate_config(cfg_bad)
+        assert "tk_bad" not in str(exc_info.value)

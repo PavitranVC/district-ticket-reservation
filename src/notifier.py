@@ -49,13 +49,17 @@ _CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 _MULTI_SPLIT_RE = re.compile(r"[,\r\n]+")
 _BOT_TOKEN_REDACT_RE = re.compile(r"/bot[^/\s?#]+/")
 _QUERY_SECRET_REDACT_RE = re.compile(r"((?:[?&]|\b)(?:apikey|token|key|secret)=)[^&\s]+", re.IGNORECASE)
+_AUTH_BEARER_REDACT_RE = re.compile(r"Authorization:\s*Bearer\s+\S+", re.IGNORECASE)
+_NTFY_TOKEN_REDACT_RE = re.compile(r"tk_[A-Za-z0-9_-]+")
 
 
 def _redact_secrets(value: Any) -> str:
-    """Redact bot tokens and query-string API secrets from logged/returned strings."""
+    """Redact bot tokens, bearer headers, ntfy tk_ tokens, and query-string API secrets."""
     s = str(value or "")
     s = _BOT_TOKEN_REDACT_RE.sub("/bot<REDACTED>/", s)
-    return _QUERY_SECRET_REDACT_RE.sub(r"\1<REDACTED>", s)
+    s = _QUERY_SECRET_REDACT_RE.sub(r"\1<REDACTED>", s)
+    s = _AUTH_BEARER_REDACT_RE.sub("Authorization: Bearer <REDACTED>", s)
+    return _NTFY_TOKEN_REDACT_RE.sub("<REDACTED_TOKEN>", s)
 
 
 _HTTP2_AVAILABLE = importlib.util.find_spec("h2") is not None
@@ -184,8 +188,11 @@ def _base_headers(
             "Tags": "lock",
             "Content-Type": "text/plain; charset=utf-8",
         }
-        if cfg.ntfy_token:
-            headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+        clean_tok = (cfg.ntfy_token or "").strip()
+        if clean_tok:
+            if any(ch.isspace() for ch in clean_tok):
+                raise ValueError("notifications.ntfy_token cannot contain whitespace.")
+            headers["Authorization"] = f"Bearer {clean_tok}"
         return headers
 
     headers = {
@@ -197,8 +204,11 @@ def _base_headers(
         ascii_click = _ascii_header(click_url)
         if ascii_click:
             headers["Click"] = ascii_click
-    if cfg.ntfy_token:
-        headers["Authorization"] = f"Bearer {cfg.ntfy_token}"
+    clean_tok = (cfg.ntfy_token or "").strip()
+    if clean_tok:
+        if any(ch.isspace() for ch in clean_tok):
+            raise ValueError("notifications.ntfy_token cannot contain whitespace.")
+        headers["Authorization"] = f"Bearer {clean_tok}"
     return headers
 
 

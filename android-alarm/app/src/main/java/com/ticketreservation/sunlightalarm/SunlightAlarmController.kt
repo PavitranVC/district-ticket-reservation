@@ -112,20 +112,23 @@ class SunlightAlarmController(
     private fun stopBotAndDismiss() {
         val appContext = context.applicationContext
         val pin = AlarmPreferences.getRemotePin(appContext)
+        val server = AlarmPreferences.getNtfyServer(appContext)
+        val ntfyToken = AlarmPreferences.getNtfyToken(appContext)
         val commandTopic = AlarmPreferences.getCommandTopic(appContext)
 
         if (pin.isNotEmpty()) {
             RemoteCommandSender.sendCommandAsync(
-                server = AlarmPreferences.DEFAULT_SERVER,
+                server = server,
                 commandTopic = commandTopic,
                 cmd = "STOP",
-                pin = pin
+                pin = pin,
+                ntfyToken = ntfyToken
             ) { result ->
                 Handler(Looper.getMainLooper()).post {
                     val msg = if (result.success) {
                         "Sent STOP to $commandTopic"
                     } else {
-                        "Stop Bot failed: ${result.message}"
+                        "Stop Bot failed: ${CryptoAuth.redactSecrets(result.message)}"
                     }
                     Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
                 }

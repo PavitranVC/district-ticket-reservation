@@ -52,9 +52,14 @@ object NotificationBridgeMatcher {
         "TEST: SEAT LOCKED" to Regex("""\btest\s*:\s*seat\s+locked\b""", RegexOption.IGNORE_CASE),
         "SEAT LOCKED" to Regex("""\bseat\s+locked\b""", RegexOption.IGNORE_CASE),
         "HOLD EXPIRED" to Regex("""\bhold\s+expired\b""", RegexOption.IGNORE_CASE),
-        "CAPTCHA" to Regex("""\bcaptcha\b""", RegexOption.IGNORE_CASE),
+        "CAPTCHA" to Regex(
+            """\b(?:captcha\s*/\s*verification|verify\s+you\s+are\s+human|cloudflare.*challenge|solve\s+captcha)\b""",
+            RegexOption.IGNORE_CASE
+        ),
         "BOOK-FAST" to Regex("""\bbook[-_\s]?fast\b""", RegexOption.IGNORE_CASE)
     )
+
+    private val BARE_CAPTCHA_REGEX = Regex("""\bcaptcha\b""", RegexOption.IGNORE_CASE)
 
     private val BOT_AND_MOVIE_MARKERS: List<Pair<String, Regex>> = listOf(
         "Dune3TicketBot" to Regex("""\bdune3ticketbot\b""", RegexOption.IGNORE_CASE)
@@ -114,10 +119,15 @@ object NotificationBridgeMatcher {
             input.latestMessageSender.trim()
         ).filter { it.isNotEmpty() }.distinct().joinToString("\n")
 
+        val allowlistedBotMarker = BOT_AND_MOVIE_MARKERS.firstOrNull { (_, regex) ->
+            regex.containsMatchIn(senderText)
+        }?.first
+
         val matchedMarker = highPriorityMatch
-            ?: BOT_AND_MOVIE_MARKERS.firstOrNull { (_, regex) ->
-                regex.containsMatchIn(senderText)
-            }?.first
+            ?: when {
+                allowlistedBotMarker != null && BARE_CAPTCHA_REGEX.containsMatchIn(combinedText) -> "CAPTCHA"
+                else -> allowlistedBotMarker
+            }
             ?: return null
 
         val sourceLabel = sourceLabelFor(input.packageName)

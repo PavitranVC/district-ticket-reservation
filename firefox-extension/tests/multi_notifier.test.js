@@ -890,5 +890,23 @@ describe("WebAudio chime, config normalization, manifest & popup UI wiring", () 
         JSON.stringify({ v: 2, topic: "t", key: "dtk_" + "ab".repeat(32), server: "http://ntfy.sh" })
       );
     }, /https:\/\//);
+
+    // C3 secret redaction for Authorization: Bearer and tk_ tokens without corrupting dtk_ keys
+    const bearerSample = "ERR Authorization: Bearer mySecretJwt123 standalone=tk_liveToken_ABC-9 master=dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const redactedBearer = multiNotifier.redactSecrets(bearerSample);
+    assert.equal(redactedBearer.includes("mySecretJwt123"), false);
+    assert.equal(redactedBearer.includes("tk_liveToken_ABC-9"), false);
+    assert.match(redactedBearer, /Authorization: Bearer <REDACTED>/);
+    assert.match(redactedBearer, /standalone=<REDACTED_TOKEN>/);
+    assert.match(redactedBearer, /master=dtk_0123456789abcdef/);
+
+    // ntfyToken normalization + masked input wiring in popup.html / popup.js
+    assert.equal(theatres.normalizeConfig({ ntfyToken: "  tk_valid_123  " }).ntfyToken, "tk_valid_123");
+    assert.equal(theatres.normalizeConfig({ ntfyToken: "tk_bad\r\nInject: 1" }).ntfyToken, "");
+    const popupHtml = fs.readFileSync(path.join(__dirname, "../popup.html"), "utf8");
+    const popupJs = fs.readFileSync(path.join(__dirname, "../popup.js"), "utf8");
+    assert.match(popupHtml, /id="ntfyToken"[^>]*type="password"|type="password"[^>]*id="ntfyToken"/);
+    assert.match(popupJs, /ntfyToken/);
+    assert.match(popupJs, /ntfy_token/);
   });
 });

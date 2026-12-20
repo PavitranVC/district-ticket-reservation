@@ -1033,3 +1033,141 @@ class TestPhoneTimelineRelayAndAtomicReport:
         cfg.safety.save_screenshots = False
         asyncio.run(run_palazzo_seat_sweep(cfg, db_path=db, report_path=existing_report, once=True))
         assert regen_calls["n"] == 0
+
+    def test_out_of_order_backfill_preserves_rollup_accuracy(self, tmp_path: Path) -> None:
+        db = tmp_path / "backfill.db"
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+        ids = [("H", 1), ("H", 2), ("F", 1), ("F", 2), ("I", 1), ("I", 2), ("A", 1), ("A", 2)]
+
+        def make_frame(booked_ids: set[str]) -> list[dict]:
+            return [
+                _make_seat(f"{r}{c}", r, c, state=STATE_BOOKED if f"{r}{c}" in booked_ids else STATE_OPEN)
+                for r, c in ids
+            ]
+
+        with SeatTimelineStore(db) as store:
+            # Record chronological snapshots at t0+10m (50% booked), t0+25m (reopen H1), t0+40m (all booked except I2).
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"H1", "H2", "A1", "A2"}), captured_at_ms=t0 + 10 * 60_000,
+            )
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"H2", "A1", "A2"}), captured_at_ms=t0 + 25 * 60_000,
+            )
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame({"H1", "H2", "F1", "F2", "I1", "A1", "A2"}), captured_at_ms=t0 + 40 * 60_000,
+            )
+
+            # Now insert an EARLIER backfill snapshot at t0 (0% booked). prev_row is None, MUST NOT clobber rollup!
+            store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=make_frame(set()), captured_at_ms=t0,
+            )
+
+            an = store.compute_show_analytics(sk)
+            rollup = store.get_rollup(sk)
+            assert rollup is not None
+            assert an["t50_ms"] == 10 * 60_000
+            assert an["total_reopens"] == 1
+            assert rollup["t50_ms"] == an["t50_ms"]
+            assert rollup["t90_ms"] == an["t90_ms"]
+            assert rollup["h_survival_ms"] == an["row_survival_ms"]["H"]
+            assert rollup["f_survival_ms"] == an["row_survival_ms"]["F"]
+            assert rollup["i_survival_ms"] == an["row_survival_ms"]["I"]
+            assert rollup["total_reopens"] == an["total_reopens"] == 1
+            assert rollup["last_updated_ms"] == t0 + 40 * 60_000
+
+    def test_keyframe_dedup_heartbeat_and_single_pass_report_export(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from src import seat_timeline
+
+        db = tmp_path / "dedup.db"
+        sk = build_show_key("Dune 3", "PVR Palazzo", "2026-12-20", "07:45 PM", "IMAX 2D")
+        t0 = 1_700_000_000_000
+        heartbeat_ms = 6 * 3600_000
+        seats_v1 = [_make_seat("H1", "H", 1, state=STATE_OPEN), _make_seat("F1", "F", 1, state=STATE_BOOKED)]
+        seats_v2 = [_make_seat("H1", "H", 1, state=STATE_BOOKED), _make_seat("F1", "F", 1, state=STATE_BOOKED)]
+
+        with SeatTimelineStore(db) as store:
+            r0 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=seats_v1, captured_at_ms=t0,
+            )
+            assert r0.deduplicated is False
+
+            # Identical frame 10m later -> deduplicated! Updates last_seen_ms & last_updated_ms.
+            r1 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=seats_v1, captured_at_ms=t0 + 10 * 60_000,
+            )
+            assert r1.deduplicated is True
+            assert r1.keyframe_id == r0.keyframe_id
+            assert store._conn.execute("SELECT COUNT(*) FROM seat_keyframes").fetchone()[0] == 1
+            assert store.get_show_meta(sk)["last_seen_ms"] == t0 + 10 * 60_000
+            assert store.get_rollup(sk)["last_updated_ms"] == t0 + 10 * 60_000
+
+            # count_recent_fetches still reflects sweep_runs even when keyframes are deduplicated.
+            store.record_sweep_run(
+                started_at_ms=t0, finished_at_ms=t0 + 1000, shows_scanned=2, fetch_count=2, status="OK"
+            )
+            assert store.count_recent_fetches(t0 + 15 * 60_000) == 2
+
+            # Unchanged frame at exact 6h heartbeat writes a new keyframe!
+            r2 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=seats_v1, captured_at_ms=t0 + heartbeat_ms,
+            )
+            assert r2.deduplicated is False
+            assert r2.keyframe_id != r0.keyframe_id
+            assert store._conn.execute("SELECT COUNT(*) FROM seat_keyframes").fetchone()[0] == 2
+
+            # Changed frame writes normally.
+            r3 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=seats_v2, captured_at_ms=t0 + heartbeat_ms + 5 * 60_000,
+            )
+            assert r3.deduplicated is False
+            assert store._conn.execute("SELECT COUNT(*) FROM seat_keyframes").fetchone()[0] == 3
+
+            # unchanged_dedup=False writes duplicate frame normally.
+            r4 = store.record_snapshot(
+                show_key=sk, theatre_name="PVR Palazzo", movie_name="Dune 3",
+                format_label="IMAX 2D", show_date="2026-12-20", show_time="07:45 PM",
+                raw_seats=seats_v2, captured_at_ms=t0 + heartbeat_ms + 10 * 60_000,
+                unchanged_dedup=False,
+            )
+            assert r4.deduplicated is False
+            assert store._conn.execute("SELECT COUNT(*) FROM seat_keyframes").fetchone()[0] == 4
+
+            # Single-pass export_report_payload matches compute_show_analytics 100% and unpacks once per frame!
+            expected_an = store.compute_show_analytics(sk)
+            unpack_calls = {"n": 0}
+            orig_unpack = seat_timeline.unpack_occupancy
+
+            def spy_unpack(*args, **kwargs):
+                unpack_calls["n"] += 1
+                return orig_unpack(*args, **kwargs)
+
+            monkeypatch.setattr(seat_timeline, "unpack_occupancy", spy_unpack)
+            report = store.export_report_payload(selected_show_key=sk)
+            assert unpack_calls["n"] == 4
+            assert report["shows"][0]["analytics"] == expected_an
+            assert len(report["shows"][0]["frames"]) == 4
+
+            # build_timeline_relay_payload also unpacks each frame only once (no double-unpack of target keyframe).
+            unpack_calls["n"] = 0
+            relay = build_timeline_relay_payload(store, sk, keyframe_id=r3.keyframe_id)
+            assert unpack_calls["n"] == 4
+            assert relay["booked_count"] == 2

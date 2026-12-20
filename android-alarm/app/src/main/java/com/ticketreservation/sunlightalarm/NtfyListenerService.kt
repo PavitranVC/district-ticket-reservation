@@ -22,7 +22,6 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -62,6 +61,7 @@ class NtfyListenerService : Service() {
         private val lastPersistedKeepaliveEpochMs = AtomicLong(0L)
         private val connectAttemptStartedElapsedMs = AtomicLong(0L)
         private val lastForceDisconnectElapsedMs = AtomicLong(0L)
+        private val lastRecoveryPollElapsedMs = AtomicLong(0L)
         private val handoffWakeLock = TimedWakeLock("SunlightAlarm:WatchdogHandoff")
 
         @Volatile
@@ -371,6 +371,12 @@ class NtfyListenerService : Service() {
     private var activeTopic: String? = null
 
     @Volatile
+    private var activeServer: String? = null
+
+    @Volatile
+    private var activeTokenHash: String? = null
+
+    @Volatile
     private var lastListenerNotificationText: String = "Listening for ntfy.sh alerts"
 
     @Volatile
@@ -409,14 +415,25 @@ class NtfyListenerService : Service() {
         }
 
         val topic = AlarmPreferences.getTopic(this)
-        val topicChanged = activeTopic != topic
-        if (topicChanged) {
+        val server = AlarmPreferences.getNtfyServer(this)
+        val serverHost = NtfyHttpHelper.formatServerHost(server)
+        val tokenHash = AlarmPreferences.getNtfyToken(this).let {
+            if (it.isEmpty()) "" else CryptoAuth.sha256Hex(it)
+        }
+        val endpointChanged = activeTopic != topic || activeServer != server
+        val tokenChanged = activeTokenHash != tokenHash
+        if (endpointChanged) {
             activeTopic = topic
+            activeServer = server
             cursorTracker.reset()
+            lastRecoveryPollElapsedMs.set(0L)
+        }
+        if (tokenChanged) {
+            activeTokenHash = tokenHash
         }
 
-        val alreadyHealthy = !topicChanged && isWorkerHealthy()
-        val notifText = if (alreadyHealthy) lastListenerNotificationText else "Listening on ntfy.sh/$topic"
+        val alreadyHealthy = !endpointChanged && !tokenChanged && isWorkerHealthy()
+        val notifText = if (alreadyHealthy) lastListenerNotificationText else "Listening on $serverHost/$topic"
         AlarmPreferences.setListenerEnabled(this, true)
         try {
             promoteToForeground(notifText)
@@ -812,6 +829,9 @@ class NtfyListenerService : Service() {
 
         while (isCurrentWorker(gen)) {
             val topic = AlarmPreferences.getTopic(this)
+            val server = AlarmPreferences.getNtfyServer(this)
+            val serverHost = NtfyHttpHelper.formatServerHost(server)
+            val ntfyToken = AlarmPreferences.getNtfyToken(this)
             var conn: HttpURLConnection? = null
             var reader: BufferedReader? = null
             var connectedAtMs = 0L
@@ -843,25 +863,29 @@ class NtfyListenerService : Service() {
                 ioWakeLock.acquire(this)
                 handoffWakeLock.release()
 
+                val nowElapsed = SystemClock.elapsedRealtime()
                 val keepaliveAge = getLastKeepaliveAgeMs(this)
                 if (ListenerWatchdogPolicy.shouldRunRecoveryPollOnReconnect(
                         startupRecoveryPollDone = startupRecoveryPollDone,
-                        keepaliveAgeMs = keepaliveAge
+                        keepaliveAgeMs = keepaliveAge,
+                        lastRecoveryPollElapsedMs = lastRecoveryPollElapsedMs.get(),
+                        nowElapsedMs = nowElapsed
                     )
                 ) {
                     startupRecoveryPollDone = true
+                    lastRecoveryPollElapsedMs.set(nowElapsed)
                     NtfyOneShotPoller.pollMissedAlerts(this, connectTimeoutMs = 5_000, readTimeoutMs = 5_000)
                 } else {
                     startupRecoveryPollDone = true
                 }
+                if (!isCurrentWorker(gen)) break
 
-                publishStatusIfCurrent(gen, "CONNECTING", "Connecting to ntfy.sh/$topic...")
-                val encodedTopic = URLEncoder.encode(topic, "UTF-8").replace("+", "%20")
-                val sinceValue = URLEncoder.encode(cursorTracker.buildSinceQueryValue(), "UTF-8")
-                val sseUrl = "${AlarmPreferences.DEFAULT_SERVER}/$encodedTopic/sse?since=$sinceValue"
-                require(CryptoAuth.isStrictHttpsUrl(sseUrl)) {
-                    "ntfy SSE stream requires strict https://"
-                }
+                publishStatusIfCurrent(gen, "CONNECTING", "Connecting to $serverHost/$topic...")
+                val sseUrl = NtfyHttpHelper.buildSseUrl(
+                    server = server,
+                    topic = topic,
+                    since = cursorTracker.buildSinceQueryValue()
+                )
 
                 val cm = connectivityManager
                     ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.also {
@@ -876,6 +900,7 @@ class NtfyListenerService : Service() {
                     setRequestProperty("Accept", "text/event-stream")
                     setRequestProperty("Accept-Encoding", "identity")
                     setRequestProperty("Cache-Control", "no-cache")
+                    NtfyHttpHelper.applyBearerAuthHeader(this, ntfyToken)
                 }
                 if (!streamSlot.tryRegisterConnection(gen, conn, connNetwork)) {
                     break
@@ -886,13 +911,13 @@ class NtfyListenerService : Service() {
                     if (code == 429 || code == 503) {
                         retryAfterMsOverride = SseCursorTracker.parseRetryAfterMs(conn.getHeaderField("Retry-After"))
                     }
-                    throw IllegalStateException("HTTP $code from ntfy.sh")
+                    throw IllegalStateException("HTTP $code from $serverHost")
                 }
 
                 connectedAtMs = System.currentTimeMillis()
-                publishStatusIfCurrent(gen, "LISTENING", "Live SSE connected to ntfy.sh/$topic")
+                publishStatusIfCurrent(gen, "LISTENING", "Live SSE connected to $serverHost/$topic")
                 if (isCurrentWorker(gen)) {
-                    updateListenerNotification("Live SSE active: ntfy.sh/$topic")
+                    updateListenerNotification("Live SSE active: $serverHost/$topic")
                 }
 
                 reader = BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8))
@@ -932,7 +957,7 @@ class NtfyListenerService : Service() {
                 Log.i(TAG, "SSE stream closed by server (EOF); reconnecting in ${backoffMs / 1000}s")
                 publishStatusIfCurrent(gen, "RECONNECTING", "Stream closed. Reconnecting in ${backoffMs / 1000}s...")
                 if (isCurrentWorker(gen)) {
-                    updateListenerNotification("Reconnecting in ${backoffMs / 1000}s (ntfy.sh/$topic)")
+                    updateListenerNotification("Reconnecting in ${backoffMs / 1000}s ($serverHost/$topic)")
                 }
                 when (waitForBackoffOrWake(gen, backoffMs)) {
                     BackoffWaitResult.STOPPED -> break
@@ -943,16 +968,16 @@ class NtfyListenerService : Service() {
                 break
             } catch (e: Exception) {
                 if (!isCurrentWorker(gen)) break
-                val msg = e.message ?: e.javaClass.simpleName
+                val msg = CryptoAuth.redactSecrets(e.message ?: e.javaClass.simpleName)
                 val sessionDurationMs = if (connectedAtMs > 0L) System.currentTimeMillis() - connectedAtMs else 0L
                 if (sessionDurationMs >= HEALTHY_CONNECTION_MS) {
                     backoffMs = INITIAL_BACKOFF_MS
                 }
                 val delayMs = (retryAfterMsOverride ?: backoffMs).coerceAtLeast(INITIAL_BACKOFF_MS)
-                Log.w(TAG, "SSE connection interrupted/failed: $msg", e)
+                Log.w(TAG, "SSE connection interrupted/failed: $msg")
                 publishStatusIfCurrent(gen, "RECONNECTING", "Disconnected ($msg). Retrying in ${delayMs / 1000}s...")
                 if (isCurrentWorker(gen)) {
-                    updateListenerNotification("Reconnecting in ${delayMs / 1000}s (ntfy.sh/$topic)")
+                    updateListenerNotification("Reconnecting in ${delayMs / 1000}s ($serverHost/$topic)")
                 }
                 when (waitForBackoffOrWake(gen, delayMs)) {
                     BackoffWaitResult.STOPPED -> break

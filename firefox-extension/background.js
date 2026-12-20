@@ -56,8 +56,12 @@
     let pollTimerId = null;
     let scheduledPollCadence = null;
     let activeCycleToken = 0;
+    let activeLoadCancel = null;
+    let lastLoadedTabUrl = "";
+    let pendingPreClickUrl = "";
 
     let remoteEventSource = null;
+    let remoteSseAbortController = null;
     let remoteReconnectTimerId = null;
     let remoteDebounceTimerId = null;
     let remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
@@ -72,13 +76,28 @@
     let cachedLogs = [];
     let logsLoaded = false;
 
+    const MAX_FALLBACK_SHOWTIME_CANDIDATES = 3;
+    const MAX_SSE_BUFFER_CHARS = 1024 * 1024;
+
+    function isValidNtfyTokenSafe(raw) {
+      if (theatresMod && typeof theatresMod.isValidNtfyToken === "function") {
+        return theatresMod.isValidNtfyToken(raw);
+      }
+      const clean = String(raw ?? "").trim();
+      if (!clean) return false;
+      // eslint-disable-next-line no-control-regex
+      return clean.length <= 512 && !/[\s\x00-\x1f\x7f]/.test(clean);
+    }
+
     function redactSecretsSafe(value) {
       if (multiNotifier && typeof multiNotifier.redactSecrets === "function") {
         return multiNotifier.redactSecrets(value);
       }
       return String(value ?? "")
         .replace(/\/bot[^/\s?#]+/gi, "/bot<REDACTED>")
-        .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>");
+        .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>")
+        .replace(/Authorization:\s*Bearer\s+\S+/gi, "Authorization: Bearer <REDACTED>")
+        .replace(/\btk_[A-Za-z0-9_-]+/g, "<REDACTED_TOKEN>");
     }
 
     const runtimeState = {
@@ -202,9 +221,48 @@
       }
     }
 
+    function cancelActiveLoadWait() {
+      if (typeof activeLoadCancel === "function") {
+        const cancelFn = activeLoadCancel;
+        activeLoadCancel = null;
+        try {
+          cancelFn();
+        } catch (_) {
+          // Ignore cancel errors
+        }
+      }
+    }
+
+    function trackLoadWaiter(waiter) {
+      cancelActiveLoadWait();
+      const cancelFn = () => {
+        if (activeLoadCancel === cancelFn) {
+          activeLoadCancel = null;
+        }
+        waiter.cancel();
+      };
+      activeLoadCancel = cancelFn;
+      const clearIfCurrent = () => {
+        if (activeLoadCancel === cancelFn) {
+          activeLoadCancel = null;
+        }
+      };
+      waiter.promise.then(clearIfCurrent, clearIfCurrent);
+      return cancelFn;
+    }
+
     function closeRemoteEventSource() {
       clearRemoteReconnectTimer();
       clearRemoteDebounceTimer();
+      if (remoteSseAbortController) {
+        const abortCtrl = remoteSseAbortController;
+        remoteSseAbortController = null;
+        try {
+          abortCtrl.abort();
+        } catch (_) {
+          // Ignore abort errors
+        }
+      }
       if (remoteEventSource) {
         try {
           remoteEventSource.onopen = null;
@@ -238,6 +296,10 @@
       }
       if (!fetchFn) {
         throw new Error("fetch API unavailable.");
+      }
+      const ntfyToken = String((config && config.ntfyToken) || "").trim();
+      if (ntfyToken && !isValidNtfyTokenSafe(ntfyToken)) {
+        throw new Error("Invalid ntfyToken format.");
       }
       const cleanKey = String((config && (config.authKey || config.remotePin)) || "").trim();
       let wireBody = body;
@@ -273,6 +335,9 @@
         if (clickUrl) {
           headers.Click = asciiHeader(clickUrl);
         }
+      }
+      if (ntfyToken) {
+        headers.Authorization = `Bearer ${ntfyToken}`;
       }
 
       const url = `${server}/${encodeURIComponent(topic)}`;
@@ -487,6 +552,7 @@
       let settled = false;
       let sawLoading = false;
       let sawTargetUrl = false;
+      let sawUrlChange = false;
       let timer = null;
       let resolveFn = null;
       let rejectFn = null;
@@ -500,11 +566,11 @@
         browserApi.tabs.onRemoved.removeListener(onRemoved);
       }
 
-      function settleResolve() {
+      function settleResolve(completed = true) {
         if (settled) return;
         settled = true;
         cleanup();
-        resolveFn();
+        resolveFn(completed);
       }
 
       function settleReject(err) {
@@ -519,15 +585,17 @@
         if (changeInfo && changeInfo.status === "loading") {
           sawLoading = true;
         }
+        const nextUrl = (changeInfo && changeInfo.url) || (tabInfo && tabInfo.url) || "";
         if (targetUrl) {
-          const nextUrl = (changeInfo && changeInfo.url) || (tabInfo && tabInfo.url) || "";
           if (nextUrl && urlsMatch(nextUrl, targetUrl) && (!oldUrl || !urlsMatch(oldUrl, targetUrl) || sawLoading)) {
             sawTargetUrl = true;
           }
+        } else if (oldUrl && nextUrl && !urlsMatch(nextUrl, oldUrl)) {
+          sawUrlChange = true;
         }
         if (changeInfo && changeInfo.status === "complete") {
-          if (!requireTransition || sawLoading || sawTargetUrl) {
-            settleResolve();
+          if (!requireTransition || sawLoading || sawTargetUrl || sawUrlChange) {
+            settleResolve(true);
           }
         }
       }
@@ -552,7 +620,7 @@
         if (!requireTransition) {
           browserApi.tabs.get(tabId).then((tab) => {
             if (!settled && tab && tab.status === "complete" && (!targetUrl || sawLoading || urlsMatch(tab.url, targetUrl))) {
-              settleResolve();
+              settleResolve(true);
             }
           }).catch((err) => {
             settleReject(err);
@@ -563,9 +631,7 @@
       return {
         promise,
         cancel() {
-          if (settled) return;
-          settled = true;
-          cleanup();
+          settleResolve(false);
         }
       };
     }
@@ -576,14 +642,19 @@
         oldUrl,
         requireTransition: true
       });
+      const cancelWait = trackLoadWaiter(waiter);
       waiter.promise.catch(() => {});
       try {
         await browserApi.tabs.update(tabId, { url: targetUrl });
       } catch (err) {
-        waiter.cancel();
+        cancelWait();
         throw err;
       }
-      await waiter.promise;
+      const completed = await waiter.promise;
+      if (completed) {
+        lastLoadedTabUrl = targetUrl;
+      }
+      return completed;
     }
 
     async function ensureWatcherTab(targetUrl, timeoutMs = 25000) {
@@ -596,14 +667,15 @@
               oldUrl: existing.url || null,
               requireTransition: true
             });
+            const cancelWait = trackLoadWaiter(waiter);
             waiter.promise.catch(() => {});
             try {
               await browserApi.tabs.update(existing.id, { url: targetUrl });
             } catch (updateErr) {
-              waiter.cancel();
+              cancelWait();
               throw updateErr;
             }
-            return { tabId: existing.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
+            return { tabId: existing.id, loadPromise: waiter.promise, cancelWait };
           }
         } catch (err) {
           console.debug("[DistrictWatcher] Previously tracked tab no longer exists:", err);
@@ -621,14 +693,15 @@
             oldUrl: tab.url || null,
             requireTransition: true
           });
+          const cancelWait = trackLoadWaiter(waiter);
           waiter.promise.catch(() => {});
           try {
             await browserApi.tabs.update(tab.id, { url: targetUrl });
           } catch (updateErr) {
-            waiter.cancel();
+            cancelWait();
             throw updateErr;
           }
-          return { tabId: tab.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
+          return { tabId: tab.id, loadPromise: waiter.promise, cancelWait };
         }
       } catch (err) {
         console.warn("[DistrictWatcher] Tab query failed; creating new tab:", err);
@@ -637,11 +710,14 @@
       const created = await browserApi.tabs.create({ url: targetUrl, active: true });
       runtimeState.tabId = created.id;
       const waiter = createTabLoadWaiter(created.id, timeoutMs, { targetUrl, requireTransition: false });
-      return { tabId: created.id, loadPromise: waiter.promise, cancelWait: waiter.cancel };
+      const cancelWait = trackLoadWaiter(waiter);
+      return { tabId: created.id, loadPromise: waiter.promise, cancelWait };
     }
 
     function waitForTabComplete(tabId, timeoutMs = 25000, options = {}) {
-      return createTabLoadWaiter(tabId, timeoutMs, options).promise;
+      const waiter = createTabLoadWaiter(tabId, timeoutMs, options);
+      trackLoadWaiter(waiter);
+      return waiter.promise;
     }
 
     async function sendTabMessageWithRetry(tabId, payload, maxAttempts = 12, shouldAbort = null) {
@@ -967,6 +1043,7 @@
     async function enterHoldMonitoring(res, config, tabId, cycleToken) {
       clearPollTimer();
       runtimeState.pendingShowMeta = null;
+      pendingPreClickUrl = "";
       runtimeState.consecutiveErrors = 0;
       runtimeState.lastSoftEligible = false;
       runtimeState.lastWasSoftRefresh = false;
@@ -1038,6 +1115,32 @@
       );
     }
 
+    function normalizeFallbackCandidates(rawList, excludeUrl = "", maxItems = MAX_FALLBACK_SHOWTIME_CANDIDATES - 1) {
+      if (!Array.isArray(rawList) || maxItems <= 0) return [];
+      const seen = new Set();
+      if (excludeUrl) seen.add(String(excludeUrl).trim());
+      const out = [];
+      for (const entry of rawList) {
+        if (out.length >= maxItems) break;
+        const candidateUrl = typeof entry === "string"
+          ? entry.trim()
+          : (entry && typeof entry.url === "string" ? entry.url.trim() : "");
+        if (!candidateUrl || seen.has(candidateUrl)) continue;
+        if (!isDistrictUrl(candidateUrl)) {
+          appendLog(`Blocked fallback seat-map navigation to untrusted URL: ${candidateUrl}`, "warn");
+          continue;
+        }
+        seen.add(candidateUrl);
+        out.push({
+          url: candidateUrl,
+          showMeta: (entry && typeof entry === "object" && entry.showMeta && typeof entry.showMeta === "object")
+            ? entry.showMeta
+            : {}
+        });
+      }
+      return out;
+    }
+
     async function handleContentResult(res, config, tabId, cycleToken, citySlug, depth = 0) {
       if (cycleToken !== activeCycleToken) return { done: true };
       if (!res || !res.status) {
@@ -1058,8 +1161,8 @@
           return { done: false, note: "Blocked untrusted navigation URL" };
         }
         await appendLog(`${res.detail || "Navigating"} -> ${res.url}`, "info");
-        await navigateTabAndWait(tabId, res.url, 25000);
-        if (cycleToken !== activeCycleToken) return { done: true };
+        const loaded = await navigateTabAndWait(tabId, res.url, 25000);
+        if (!loaded || cycleToken !== activeCycleToken) return { done: true };
         const nextRes = await sendTabMessageWithRetry(
           tabId,
           { type: "RUN_POLL_STEP", config, citySlug },
@@ -1071,21 +1174,27 @@
 
       if (res.status === "SEAT_MAP_NAVIGATING") {
         runtimeState.pendingShowMeta = res.showMeta || {};
+        const ownFallbacks = normalizeFallbackCandidates(res.fallbackCandidates, res.url || "");
         await syncState({
           status: "CHECKING",
           statusText: "Showtime clicked — loading seat map..."
         });
+        let loaded = false;
         if (res.url) {
           if (!isDistrictUrl(res.url)) {
             runtimeState.pendingShowMeta = null;
+            pendingPreClickUrl = "";
             await appendLog(`Blocked seat-map navigation to untrusted URL: ${res.url}`, "warn");
             return { done: false, note: "Blocked untrusted seat-map URL" };
           }
-          await navigateTabAndWait(tabId, res.url, 20000);
+          loaded = await navigateTabAndWait(tabId, res.url, 20000);
         } else {
-          await waitForTabComplete(tabId, 20000);
+          loaded = await waitForTabComplete(tabId, 20000, {
+            oldUrl: pendingPreClickUrl || lastLoadedTabUrl || null,
+            requireTransition: true
+          });
         }
-        if (cycleToken !== activeCycleToken) return { done: true };
+        if (!loaded || cycleToken !== activeCycleToken) return { done: true };
         const seatRes = await sendTabMessageWithRetry(
           tabId,
           {
@@ -1097,12 +1206,34 @@
           () => cycleToken !== activeCycleToken
         );
         runtimeState.pendingShowMeta = null;
+        pendingPreClickUrl = "";
+        if (seatRes && seatRes.status === "NO_ACCEPTABLE_SEATS" && ownFallbacks.length > 0 && depth < 6) {
+          const [nextFallback, ...restFallbacks] = ownFallbacks;
+          await appendLog(
+            `No acceptable seats for ${(res.showMeta && res.showMeta.showtime) || res.url} — trying fallback showtime ${(nextFallback.showMeta && nextFallback.showMeta.showtime) || nextFallback.url}...`,
+            "info"
+          );
+          return handleContentResult(
+            {
+              status: "SEAT_MAP_NAVIGATING",
+              url: nextFallback.url,
+              showMeta: nextFallback.showMeta,
+              fallbackCandidates: restFallbacks
+            },
+            config,
+            tabId,
+            cycleToken,
+            citySlug,
+            depth + 1
+          );
+        }
         return handleContentResult(seatRes, config, tabId, cycleToken, citySlug, depth + 1);
       }
 
       if (res.status === "CAPTCHA") {
         clearPollTimer();
         runtimeState.pendingShowMeta = null;
+        pendingPreClickUrl = "";
         runtimeState.consecutiveErrors = 0;
         runtimeState.lastSoftEligible = false;
         runtimeState.lastWasSoftRefresh = false;
@@ -1144,6 +1275,7 @@
       if (res.status === "LOGIN_REQUIRED") {
         clearPollTimer();
         runtimeState.pendingShowMeta = null;
+        pendingPreClickUrl = "";
         runtimeState.consecutiveErrors = 0;
         runtimeState.lastSoftEligible = false;
         runtimeState.lastWasSoftRefresh = false;
@@ -1192,6 +1324,27 @@
       }
 
       if (res.status === "NO_ACCEPTABLE_SEATS") {
+        const inlineFallbacks = normalizeFallbackCandidates(res.fallbackCandidates, "");
+        if (inlineFallbacks.length > 0 && depth < 6) {
+          const [nextFallback, ...restFallbacks] = inlineFallbacks;
+          await appendLog(
+            `No acceptable seats (${res.detail || "unavailable"}) — trying fallback showtime ${(nextFallback.showMeta && nextFallback.showMeta.showtime) || nextFallback.url}...`,
+            "info"
+          );
+          return handleContentResult(
+            {
+              status: "SEAT_MAP_NAVIGATING",
+              url: nextFallback.url,
+              showMeta: nextFallback.showMeta,
+              fallbackCandidates: restFallbacks
+            },
+            config,
+            tabId,
+            cycleToken,
+            citySlug,
+            depth + 1
+          );
+        }
         return {
           done: false,
           usedSoftRefresh: Boolean(res.usedSoftRefresh),
@@ -1252,8 +1405,9 @@
         if (nav.cancelWait) nav.cancelWait();
         return { done: true };
       }
-      await nav.loadPromise;
-      if (cycleToken !== activeCycleToken) return { done: true };
+      const loaded = await nav.loadPromise;
+      if (!loaded || cycleToken !== activeCycleToken) return { done: true };
+      lastLoadedTabUrl = url;
 
       try {
         const res = await sendTabMessageWithRetry(
@@ -1267,8 +1421,12 @@
         if (cycleToken !== activeCycleToken) return { done: true };
         if (runtimeState.pendingShowMeta) {
           await appendLog("Showtime navigation detected — continuing seat selection on new route...", "info");
-          await waitForTabComplete(tabId, 20000);
-          if (cycleToken !== activeCycleToken) return { done: true };
+          const oldUrl = pendingPreClickUrl || lastLoadedTabUrl || url;
+          const navCompleted = await waitForTabComplete(tabId, 20000, {
+            oldUrl,
+            requireTransition: true
+          });
+          if (!navCompleted || cycleToken !== activeCycleToken) return { done: true };
           const seatRes = await sendTabMessageWithRetry(
             tabId,
             {
@@ -1280,6 +1438,7 @@
             () => cycleToken !== activeCycleToken
           );
           runtimeState.pendingShowMeta = null;
+          pendingPreClickUrl = "";
           return await handleContentResult(seatRes, config, tabId, cycleToken, citySlug, 1);
         }
         throw stepErr;
@@ -1345,6 +1504,7 @@
       } catch (err) {
         if (cycleToken !== activeCycleToken) return;
         runtimeState.pendingShowMeta = null;
+        pendingPreClickUrl = "";
         runtimeState.consecutiveErrors += 1;
         runtimeState.lastSoftEligible = false;
         runtimeState.lastWasSoftRefresh = false;
@@ -1359,6 +1519,7 @@
 
     async function startWatcher(rawConfig, startReason = null) {
       clearPollTimer();
+      cancelActiveLoadWait();
       activeCycleToken += 1;
       const cycleToken = activeCycleToken;
       const cfg = normalizeConfig(rawConfig || runtimeState.activeConfig || DEFAULT_CONFIG);
@@ -1386,6 +1547,7 @@
       runtimeState.activeConfig = cfg;
       runtimeState.pollCount = 0;
       runtimeState.pendingShowMeta = null;
+      pendingPreClickUrl = "";
       runtimeState.holdDeadlineAt = null;
       runtimeState.lockedMeta = null;
       runtimeState.consecutiveErrors = 0;
@@ -1412,8 +1574,10 @@
 
     async function stopWatcher(statusText = "Stopped by user", logMessage = "Watcher stopped by user.") {
       clearPollTimer();
+      cancelActiveLoadWait();
       activeCycleToken += 1;
       runtimeState.pendingShowMeta = null;
+      pendingPreClickUrl = "";
       runtimeState.holdDeadlineAt = null;
       runtimeState.lockedMeta = null;
       runtimeState.consecutiveErrors = 0;
@@ -1496,7 +1660,7 @@
           return { ok: false, ignored: true, reason: parsed.reason };
         }
         await appendLog(`Rejected remote command (${parsed.reason}).`, "warn");
-        await syncRemoteState({ lastError: parsed.reason });
+        await syncRemoteState({ lastError: redactSecretsSafe(parsed.reason) });
         return { ok: false, reason: parsed.reason };
       }
 
@@ -1533,6 +1697,7 @@
         if (activeStatuses.includes(runtimeState.status)) {
           runtimeState.pausedFromHold = runtimeState.status === "HOLD_MONITORING";
           clearPollTimer();
+          cancelActiveLoadWait();
           activeCycleToken += 1;
           await syncState({
             status: "PAUSED",
@@ -1594,7 +1759,7 @@
           const summary = await postRemoteStatus(norm);
           return { ok: true, cmd: "STATUS", summary };
         } catch (err) {
-          const msg = err && err.message ? err.message : String(err);
+          const msg = redactSecretsSafe(err && err.message ? err.message : String(err));
           await appendLog(`Remote STATUS reply failed: ${msg}`, "error");
           await syncRemoteState({ lastError: msg });
           return { ok: false, cmd: "STATUS", error: msg };
@@ -1602,6 +1767,243 @@
       }
 
       return { ok: false, reason: `Unhandled command ${parsed.cmd}` };
+    }
+
+    function createSseLineParser(onMessage) {
+      let buffer = "";
+      let dataLines = [];
+      let dataChars = 0;
+      let eventType = "";
+      let pendingId = null;
+      let lastWasCR = false;
+
+      function resetEvent() {
+        dataLines = [];
+        dataChars = 0;
+        eventType = "";
+      }
+
+      function processLine(line) {
+        if (line === "") {
+          if (dataLines.length > 0) {
+            const payload = dataLines.join("\n");
+            const effectiveType = eventType || "message";
+            const evId = pendingId;
+            resetEvent();
+            if (effectiveType === "message") {
+              onMessage({ data: payload, lastEventId: evId || "" });
+            }
+          } else {
+            resetEvent();
+          }
+          return;
+        }
+        if (line.startsWith(":")) {
+          return;
+        }
+        const colonIdx = line.indexOf(":");
+        let field;
+        let value;
+        if (colonIdx === -1) {
+          field = line;
+          value = "";
+        } else {
+          field = line.slice(0, colonIdx);
+          value = line.slice(colonIdx + 1);
+          if (value.startsWith(" ")) {
+            value = value.slice(1);
+          }
+        }
+        if (field === "data") {
+          dataChars += value.length;
+          if (dataChars > MAX_SSE_BUFFER_CHARS) {
+            throw new Error("SSE event exceeded maximum buffer size.");
+          }
+          dataLines.push(value);
+        } else if (field === "event") {
+          eventType = value;
+        } else if (field === "id") {
+          if (!value.includes("\0")) {
+            pendingId = value;
+          }
+        }
+      }
+
+      return {
+        push(chunk) {
+          let text = String(chunk || "");
+          if (!text) return;
+          if (lastWasCR) {
+            lastWasCR = false;
+            if (text.startsWith("\n")) {
+              text = text.slice(1);
+            }
+          }
+          buffer += text;
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error("SSE line buffer exceeded maximum size.");
+          }
+          let start = 0;
+          for (let i = 0; i < buffer.length; i++) {
+            const ch = buffer.charCodeAt(i);
+            if (ch === 10 || ch === 13) {
+              const line = buffer.slice(start, i);
+              processLine(line);
+              if (ch === 13) {
+                if (i + 1 < buffer.length) {
+                  if (buffer.charCodeAt(i + 1) === 10) {
+                    i += 1;
+                  }
+                } else {
+                  lastWasCR = true;
+                }
+              }
+              start = i + 1;
+            }
+          }
+          buffer = start > 0 ? buffer.slice(start) : buffer;
+        }
+      };
+    }
+
+    function enqueueRemoteSseEvent(event, isStillCurrent) {
+      if (!isStillCurrent()) return;
+      if (event && typeof event.lastEventId === "string" && event.lastEventId.trim()) {
+        lastRemoteEventId = event.lastEventId.trim();
+      }
+      const rawData = event && event.data;
+      remoteCmdQueue = remoteCmdQueue
+        .then(() => {
+          if (!isStillCurrent() || isShutdown) return undefined;
+          return handleRemoteSseMessage(rawData);
+        })
+        .catch((err) => {
+          const msg = redactSecretsSafe(err && err.message ? err.message : String(err || "Remote command error"));
+          console.warn("[DistrictWatcher] Remote SSE command error:", msg);
+          return appendLog(`Remote SSE command error: ${msg}`, "error");
+        });
+    }
+
+    function scheduleRemoteReconnect(norm, cmdTopic, errorMsg = null) {
+      if (isShutdown) return;
+      closeRemoteEventSource();
+      const currentCfg = normalizeConfig(runtimeState.activeConfig || norm);
+      const stillCmdTopic = holdHygiene.getCommandTopic(currentCfg.ntfyTopic);
+      const currentKey = currentCfg.authKey || currentCfg.remotePin;
+      if (!currentCfg.remoteControlEnabled || !currentKey || !stillCmdTopic) {
+        syncRemoteState({ status: "OFF", commandTopic: stillCmdTopic || "" });
+        return;
+      }
+      const delayMs = remoteBackoffMs;
+      remoteBackoffMs = Math.min(holdHygiene.REMOTE_SSE_BACKOFF_MAX_MS, remoteBackoffMs * 2);
+      const safeErr = errorMsg
+        ? redactSecretsSafe(errorMsg)
+        : `Disconnected — retrying in ${Math.round(delayMs / 1000)}s`;
+      syncRemoteState({
+        status: "RECONNECTING",
+        commandTopic: stillCmdTopic,
+        lastError: safeErr
+      });
+      clearRemoteReconnectTimer();
+      remoteReconnectTimerId = setTimeoutFn(() => {
+        remoteReconnectTimerId = null;
+        if (isShutdown) return;
+        const latestCfg = normalizeConfig(runtimeState.activeConfig || currentCfg);
+        const latestTopic = holdHygiene.getCommandTopic(latestCfg.ntfyTopic);
+        const latestKey = latestCfg.authKey || latestCfg.remotePin;
+        if (latestCfg.remoteControlEnabled && latestKey && latestTopic) {
+          connectRemoteSse(latestCfg, latestTopic);
+        }
+      }, delayMs);
+    }
+
+    function connectRemoteFetchSse(norm, cmdTopic, url, ntfyToken) {
+      if (typeof fetchFn !== "function") {
+        syncRemoteState({ status: "ERROR", commandTopic: cmdTopic, lastError: "fetch API unavailable" });
+        return;
+      }
+      if (!isValidNtfyTokenSafe(ntfyToken)) {
+        syncRemoteState({ status: "ERROR", commandTopic: cmdTopic, lastError: "Invalid ntfyToken format" });
+        return;
+      }
+      if (typeof AbortController !== "function") {
+        syncRemoteState({ status: "ERROR", commandTopic: cmdTopic, lastError: "AbortController unavailable" });
+        return;
+      }
+
+      const abortController = new AbortController();
+      remoteSseAbortController = abortController;
+      const isStillCurrent = () => remoteSseAbortController === abortController && !isShutdown;
+
+      (async () => {
+        let reader = null;
+        try {
+          const resp = await fetchFn(url, {
+            method: "GET",
+            headers: {
+              Accept: "text/event-stream",
+              Authorization: `Bearer ${ntfyToken}`,
+              "Cache-Control": "no-cache"
+            },
+            signal: abortController.signal
+          });
+          if (!isStillCurrent()) return;
+          if (!resp || !resp.ok) {
+            throw new Error(`SSE HTTP ${resp ? resp.status : "unknown"}`);
+          }
+          remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
+          syncRemoteState({
+            status: "LISTENING",
+            commandTopic: cmdTopic,
+            lastError: null
+          });
+
+          const parser = createSseLineParser((ev) => enqueueRemoteSseEvent(ev, isStillCurrent));
+          const decoder = new TextDecoder("utf-8");
+
+          if (resp.body && typeof resp.body.getReader === "function") {
+            reader = resp.body.getReader();
+            while (isStillCurrent()) {
+              const { value, done } = await reader.read();
+              if (!isStillCurrent()) break;
+              if (done) {
+                const tail = decoder.decode();
+                if (tail) parser.push(tail);
+                break;
+              }
+              if (value) {
+                const textChunk = typeof value === "string" ? value : decoder.decode(value, { stream: true });
+                parser.push(textChunk);
+              }
+            }
+          } else if (typeof resp.text === "function") {
+            const textBody = await resp.text();
+            if (!isStillCurrent()) return;
+            parser.push(textBody);
+          } else {
+            throw new Error("SSE response body stream unavailable");
+          }
+
+          if (isStillCurrent()) {
+            scheduleRemoteReconnect(norm, cmdTopic);
+          }
+        } catch (err) {
+          if (!isStillCurrent() || (err && err.name === "AbortError")) return;
+          const msg = redactSecretsSafe(err && err.message ? err.message : String(err || "SSE connection error"));
+          scheduleRemoteReconnect(norm, cmdTopic, `${msg} — retrying in ${Math.round(remoteBackoffMs / 1000)}s`);
+        } finally {
+          if (reader) {
+            try {
+              if (!isStillCurrent()) {
+                Promise.resolve(reader.cancel()).catch(() => {});
+              }
+              reader.releaseLock();
+            } catch (_) {
+              // Ignore release errors
+            }
+          }
+        }
+      })();
     }
 
     function connectRemoteSse(norm, cmdTopic) {
@@ -1617,18 +2019,25 @@
       }
       const sinceParam = encodeURIComponent(lastRemoteEventId || "30s");
       const url = `${norm.ntfyServer}/${encodeURIComponent(cmdTopic)}/sse?since=${sinceParam}`;
+      const ntfyToken = String(norm.ntfyToken || "").trim();
       syncRemoteState({
         status: "CONNECTING",
         commandTopic: cmdTopic,
         lastError: null
       });
 
+      if (ntfyToken) {
+        connectRemoteFetchSse(norm, cmdTopic, url, ntfyToken);
+        return;
+      }
+
       try {
         const es = new EventSourceCtor(url);
         remoteEventSource = es;
+        const isStillCurrent = () => remoteEventSource === es && !isShutdown;
 
         es.onopen = () => {
-          if (remoteEventSource !== es) return;
+          if (!isStillCurrent()) return;
           remoteBackoffMs = holdHygiene.REMOTE_SSE_BACKOFF_INITIAL_MS;
           syncRemoteState({
             status: "LISTENING",
@@ -1638,51 +2047,12 @@
         };
 
         es.onmessage = (event) => {
-          if (remoteEventSource !== es) return;
-          if (event && typeof event.lastEventId === "string" && event.lastEventId.trim()) {
-            lastRemoteEventId = event.lastEventId.trim();
-          }
-          const rawData = event && event.data;
-          remoteCmdQueue = remoteCmdQueue
-            .then(() => {
-              if (remoteEventSource !== es || isShutdown) return undefined;
-              return handleRemoteSseMessage(rawData);
-            })
-            .catch((err) => {
-              const msg = redactSecretsSafe(err && err.message ? err.message : String(err || "Remote command error"));
-              console.warn("[DistrictWatcher] Remote SSE command error:", msg);
-              return appendLog(`Remote SSE command error: ${msg}`, "error");
-            });
+          enqueueRemoteSseEvent(event, isStillCurrent);
         };
 
         es.onerror = () => {
-          if (remoteEventSource !== es || isShutdown) return;
-          closeRemoteEventSource();
-          const currentCfg = normalizeConfig(runtimeState.activeConfig || norm);
-          const stillCmdTopic = holdHygiene.getCommandTopic(currentCfg.ntfyTopic);
-          const currentKey = currentCfg.authKey || currentCfg.remotePin;
-          if (!currentCfg.remoteControlEnabled || !currentKey || !stillCmdTopic) {
-            syncRemoteState({ status: "OFF", commandTopic: stillCmdTopic || "" });
-            return;
-          }
-          const delayMs = remoteBackoffMs;
-          remoteBackoffMs = Math.min(holdHygiene.REMOTE_SSE_BACKOFF_MAX_MS, remoteBackoffMs * 2);
-          syncRemoteState({
-            status: "RECONNECTING",
-            commandTopic: stillCmdTopic,
-            lastError: `Disconnected — retrying in ${Math.round(delayMs / 1000)}s`
-          });
-          clearRemoteReconnectTimer();
-          remoteReconnectTimerId = setTimeoutFn(() => {
-            remoteReconnectTimerId = null;
-            if (isShutdown) return;
-            const latestCfg = normalizeConfig(runtimeState.activeConfig || currentCfg);
-            const latestTopic = holdHygiene.getCommandTopic(latestCfg.ntfyTopic);
-            const latestKey = latestCfg.authKey || latestCfg.remotePin;
-            if (latestCfg.remoteControlEnabled && latestKey && latestTopic) {
-              connectRemoteSse(latestCfg, latestTopic);
-            }
-          }, delayMs);
+          if (!isStillCurrent()) return;
+          scheduleRemoteReconnect(norm, cmdTopic);
         };
       } catch (err) {
         const msg = redactSecretsSafe(err && err.message ? err.message : String(err));
@@ -1699,12 +2069,16 @@
       const norm = normalizeConfig(config || runtimeState.activeConfig || DEFAULT_CONFIG);
       const cmdTopic = holdHygiene.getCommandTopic(norm.ntfyTopic);
       const activeKey = norm.authKey || norm.remotePin;
+      const ntfyToken = String(norm.ntfyToken || "").trim();
+      const hasTransport = ntfyToken
+        ? typeof fetchFn === "function"
+        : typeof EventSourceCtor === "function";
       const canListen = Boolean(
         norm.remoteControlEnabled &&
         activeKey &&
         cmdTopic &&
         isStrictHttpsUrl(norm.ntfyServer) &&
-        typeof EventSourceCtor === "function"
+        hasTransport
       );
 
       if (!canListen) {
@@ -1722,11 +2096,13 @@
         return;
       }
 
-      const nextKey = `${norm.ntfyServer}|${cmdTopic}|${activeKey}`;
-      if (
-        activeRemoteKey === nextKey &&
-        (remoteReconnectTimerId !== null || (remoteEventSource && remoteEventSource.readyState !== 2))
-      ) {
+      const nextKey = `${norm.ntfyServer}|${cmdTopic}|${activeKey}|${ntfyToken}`;
+      const isStreamActive = Boolean(
+        remoteReconnectTimerId !== null ||
+        (remoteEventSource && remoteEventSource.readyState !== 2) ||
+        remoteSseAbortController !== null
+      );
+      if (activeRemoteKey === nextKey && isStreamActive) {
         clearRemoteDebounceTimer();
         return;
       }
@@ -1761,6 +2137,7 @@
 
       if (message.type === "SHOWTIME_CLICKED") {
         runtimeState.pendingShowMeta = message.showMeta || {};
+        pendingPreClickUrl = typeof message.preClickUrl === "string" ? message.preClickUrl : "";
         return { ok: true };
       }
 
@@ -1922,7 +2299,10 @@
     function shutdown() {
       isShutdown = true;
       clearPollTimer();
+      cancelActiveLoadWait();
       activeCycleToken += 1;
+      runtimeState.pendingShowMeta = null;
+      pendingPreClickUrl = "";
       activeRemoteKey = "";
       activeRemoteTopic = "";
       closeRemoteEventSource();

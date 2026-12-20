@@ -300,4 +300,41 @@ class SunlightAlarmCoordinatorTest {
         assertFalse(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = false, isKeyguardLocked = true))
         assertTrue(SunlightAlarmDispatcher.shouldUseOverlayFallback(canOverlay = true, isKeyguardLocked = false))
     }
+
+    @Test
+    fun shadeDismissAction_silencesMatchingAlarmAndIgnoresStaleAlertId() {
+        val backend = FakeAlarmPlatformBackend()
+        val core = SunlightAlarmCoordinator.AlarmSessionCore(backend)
+
+        val first = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "First hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+        val second = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "Second hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+
+        // Stale dismiss action from first alarm must NOT silence active second alarm.
+        core.stopAlarm(appContext = null, expectedAlertId = first.alertId)
+        assertTrue(core.isAlertActive(second.alertId))
+        assertEquals(0, backend.vibrationCancelCount)
+
+        // Matching dismiss action silences vibration, releases WakeLock, cancels notification, and dismisses overlay.
+        core.stopAlarm(appContext = null, expectedAlertId = second.alertId)
+        assertNull(core.currentState())
+        assertTrue(core.isAlertDismissed(second.alertId))
+        assertEquals(1, backend.vibrationCancelCount)
+        assertEquals(1, backend.wakeLockReleaseCount)
+        assertEquals(1, backend.notificationCancelCount)
+        assertEquals(1, backend.overlayDismissCount)
+        assertEquals("com.ticketreservation.sunlightalarm.DISMISS_ALARM", AlarmDismissReceiver.ACTION_DISMISS_ALARM)
+        assertEquals("extra_alert_id", AlarmDismissReceiver.EXTRA_ALERT_ID)
+    }
 }

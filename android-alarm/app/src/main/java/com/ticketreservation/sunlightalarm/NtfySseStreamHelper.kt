@@ -3,6 +3,56 @@ package com.ticketreservation.sunlightalarm
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URLEncoder
+
+/**
+ * Shared pure-JVM helpers for HTTPS ntfy SSE/poll/publish URLs, Bearer auth headers,
+ * and safe server display names (never exposing tokens in URLs or logs).
+ */
+object NtfyHttpHelper {
+    fun normalizeBearerToken(rawToken: String?): String {
+        val clean = rawToken?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        require(!clean.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) {
+            "ntfy Bearer token must not contain whitespace or control characters."
+        }
+        return clean
+    }
+
+    fun applyBearerAuthHeader(conn: HttpURLConnection, rawToken: String?) {
+        val clean = normalizeBearerToken(rawToken)
+        if (clean.isNotEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer $clean")
+        }
+    }
+
+    fun formatServerHost(server: String): String =
+        try {
+            val uri = URI(server.trim())
+            val host = uri.host ?: return server.trim().removePrefix("https://")
+            if (uri.port > 0) "$host:${uri.port}" else host
+        } catch (_: Exception) {
+            server.trim().removePrefix("https://")
+        }
+
+    fun buildSseUrl(
+        server: String = AlarmPreferences.DEFAULT_SERVER,
+        topic: String,
+        since: String = "30s"
+    ): String {
+        val cleanServer = server.trim().trimEnd('/')
+        require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
+            "ntfy SSE server URL must use strict https://: ${CryptoAuth.redactSecrets(server)}"
+        }
+        val cleanTopic = TopicSanitizer.sanitize(topic, fallback = "")
+        require(cleanTopic.isNotEmpty()) { "ntfy SSE topic cannot be blank." }
+        val encodedTopic = URLEncoder.encode(cleanTopic, "UTF-8").replace("+", "%20")
+        val encodedSince = URLEncoder.encode(since.trim().ifEmpty { "30s" }, "UTF-8")
+        return "$cleanServer/$encodedTopic/sse?since=$encodedSince"
+    }
+}
 
 data class SseFrame(
     val event: String,

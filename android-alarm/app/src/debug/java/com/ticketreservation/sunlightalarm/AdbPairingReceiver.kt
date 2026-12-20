@@ -35,15 +35,22 @@ class AdbPairingReceiver : BroadcastReceiver() {
         val rawPayload = intent.getStringExtra("payload")?.trim().orEmpty()
         val rawKey = intent.getStringExtra("key")?.trim().orEmpty()
         val rawTopic = intent.getStringExtra("topic")?.trim().orEmpty()
+        val rawServer = intent.getStringExtra("server")?.trim()?.trimEnd('/').orEmpty()
+        val rawNtfyToken = intent.getStringExtra("ntfy_token")?.trim().orEmpty()
+            .ifEmpty { intent.getStringExtra("ntfyToken")?.trim().orEmpty() }
 
         val resolvedTopic: String?
         val resolvedKey: String
+        val resolvedServer: String?
+        val resolvedToken: String?
 
         try {
             if (rawPayload.isNotEmpty()) {
                 val parsed = CryptoAuth.parsePairingPayload(rawPayload)
                 resolvedKey = parsed.key
                 resolvedTopic = parsed.topic ?: rawTopic.takeIf { it.isNotEmpty() }
+                resolvedServer = parsed.server ?: rawServer.takeIf { it.isNotEmpty() }
+                resolvedToken = parsed.ntfyToken ?: rawNtfyToken.takeIf { it.isNotEmpty() }
             } else {
                 val normalized = CryptoAuth.normalizeAuthKey(rawKey)
                 require(CryptoAuth.isMasterKeyFormat(normalized)) {
@@ -51,11 +58,32 @@ class AdbPairingReceiver : BroadcastReceiver() {
                 }
                 resolvedKey = normalized
                 resolvedTopic = rawTopic.takeIf { it.isNotEmpty() }
+                resolvedServer = rawServer.takeIf { it.isNotEmpty() }
+                resolvedToken = rawNtfyToken.takeIf { it.isNotEmpty() }
             }
+            if (resolvedServer != null) {
+                require(CryptoAuth.isStrictHttpsUrl(resolvedServer)) {
+                    "Pairing server URL must use strict https://: ${CryptoAuth.redactSecrets(resolvedServer)}"
+                }
+            }
+            if (resolvedToken != null) {
+                NtfyHttpHelper.normalizeBearerToken(resolvedToken)
+            }
+
+            val previousServer = AlarmPreferences.getNtfyServer(context)
+            val serverChanged = resolvedServer != null && !resolvedServer.equals(previousServer, ignoreCase = true)
             AlarmPreferences.setAuthKey(context, resolvedKey)
+            if (resolvedToken != null) {
+                AlarmPreferences.setNtfyToken(context, resolvedToken)
+            } else if (serverChanged) {
+                AlarmPreferences.clearNtfyToken(context)
+            }
+            if (resolvedServer != null) {
+                AlarmPreferences.setNtfyServer(context, resolvedServer)
+            }
         } catch (e: Exception) {
             resultCode = Activity.RESULT_CANCELED
-            resultData = "ERROR:${e.message ?: "Invalid pairing input"}"
+            resultData = "ERROR:${CryptoAuth.redactSecrets(e.message ?: "Invalid pairing input")}"
             return
         }
 

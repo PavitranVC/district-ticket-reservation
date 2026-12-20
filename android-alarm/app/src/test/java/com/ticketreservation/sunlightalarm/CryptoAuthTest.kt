@@ -56,6 +56,43 @@ class CryptoAuthTest {
             """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","server":"https://ntfy.example.org/"}"""
         )
         assertEquals("https://ntfy.example.org", withHttps.server)
+        assertNull(withHttps.ntfyToken)
+
+        val withSnakeToken = CryptoAuth.parsePairingPayload(
+            """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","server":"https://ntfy.example.org","ntfy_token":" tk_secret_123-abc "}"""
+        )
+        assertEquals("tk_secret_123-abc", withSnakeToken.ntfyToken)
+
+        val withCamelToken = CryptoAuth.parsePairingPayload(
+            """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","ntfyToken":"tk_camel_456"}"""
+        )
+        assertEquals("tk_camel_456", withCamelToken.ntfyToken)
+
+        val withNonStringToken = CryptoAuth.parsePairingPayload(
+            """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","ntfy_token":12345}"""
+        )
+        assertNull(withNonStringToken.ntfyToken)
+
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoAuth.parsePairingPayload(
+                """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","ntfy_token":"tk_bad\r\nX-Inject: 1"}"""
+            )
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CryptoAuth.parsePairingPayload(
+                """{"v":2,"topic":"abc","key":"$TEST_MASTER_KEY","ntfy_token":"tk_bad token"}"""
+            )
+        }
+
+        // Secret redaction contract (C3)
+        assertEquals(
+            "Failed: Authorization: Bearer <REDACTED> and <REDACTED_TOKEN>",
+            CryptoAuth.redactSecrets("Failed: Authorization: Bearer tk_alpha_99 and tk_beta-12")
+        )
+        assertEquals(
+            "Authorization: Bearer <REDACTED>",
+            CryptoAuth.redactSecrets("authorization:   bearer mySecretJwt.token")
+        )
     }
 
     @Test

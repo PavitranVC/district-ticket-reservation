@@ -341,4 +341,65 @@ class RemoteCommandSenderTest {
             server2.close()
         }
     }
+
+    @Test
+    fun sendCommandSync_attachesBearerTokenHeaderRedactsErrorSecretsAndRejectsBadToken() {
+        val capturedRef = AtomicReference<CapturedHttpRequest>()
+        val authKey = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val (okSocket, okThread) = startSingleRequestServer(200, """{"id":"ok"}""") { req ->
+            capturedRef.set(req)
+        }
+        try {
+            val res = RemoteCommandSender.sendCommandSyncWithOpener(
+                server = "https://127.0.0.1:${okSocket.localPort}",
+                commandTopic = "private-topic-cmd",
+                cmd = "STOP",
+                pin = authKey,
+                ntfyToken = "tk_private_token_42"
+            ) { httpsUrl ->
+                URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
+            }
+            assertTrue(res.success)
+            okThread.join(2000)
+            assertEquals("Bearer tk_private_token_42", capturedRef.get().headers["authorization"])
+            assertFalse(capturedRef.get().requestLine.contains("tk_private_token_42"))
+        } finally {
+            okSocket.close()
+        }
+
+        val (errSocket, errThread) = startSingleRequestServer(
+            401,
+            "rejected Authorization: Bearer tk_err_111 and tk_err_222"
+        ) { }
+        try {
+            val errRes = RemoteCommandSender.sendCommandSyncWithOpener(
+                server = "https://127.0.0.1:${errSocket.localPort}",
+                commandTopic = "private-topic-cmd",
+                cmd = "STATUS",
+                pin = authKey,
+                ntfyToken = "tk_err_111"
+            ) { httpsUrl ->
+                URL(httpsUrl.replaceFirst("https://", "http://")).openConnection() as HttpURLConnection
+            }
+            errThread.join(2000)
+            assertFalse(errRes.success)
+            assertEquals(401, errRes.statusCode)
+            assertFalse(errRes.message.contains("tk_err_111"))
+            assertFalse(errRes.message.contains("tk_err_222"))
+            assertTrue(errRes.message.contains("Authorization: Bearer <REDACTED>"))
+            assertTrue(errRes.message.contains("<REDACTED_TOKEN>"))
+        } finally {
+            errSocket.close()
+        }
+
+        val badTokenRes = RemoteCommandSender.sendCommandSync(
+            server = "https://ntfy.example.org",
+            commandTopic = "private-topic-cmd",
+            cmd = "STOP",
+            pin = authKey,
+            ntfyToken = "tk_bad\r\nX-Inject: 1"
+        )
+        assertFalse(badTokenRes.success)
+        assertFalse(badTokenRes.message.contains("tk_bad"))
+    }
 }

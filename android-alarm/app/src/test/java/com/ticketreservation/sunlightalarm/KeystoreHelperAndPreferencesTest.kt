@@ -260,4 +260,69 @@ class KeystoreHelperAndPreferencesTest {
         AlarmPreferences.setStrictV2Only(legacySp, true)
         assertTrue(AlarmPreferences.isStrictV2Only(legacySp, wrapper))
     }
+
+    @Test
+    fun alarmPreferences_persistsStrictHttpsNtfyServerAndWrapsNtfyTokenFailClosed() {
+        val wrapper = AesGcmSecretKeyWrapper.generateRandom()
+        val sp = InMemorySharedPreferences()
+
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, AlarmPreferences.getNtfyServer(sp))
+        assertEquals("https://ntfy.example.org:8443", AlarmPreferences.setNtfyServer(sp, " https://ntfy.example.org:8443/ "))
+        assertEquals("https://ntfy.example.org:8443", AlarmPreferences.getNtfyServer(sp))
+
+        // Invalid or non-HTTPS server falls back to DEFAULT_SERVER
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, AlarmPreferences.setNtfyServer(sp, "http://ntfy.example.org"))
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, AlarmPreferences.getNtfyServer(sp))
+        sp.edit().putString(AlarmPreferences.KEY_NTFY_SERVER, "https://user:pass@ntfy.example.org").commit()
+        assertEquals(AlarmPreferences.DEFAULT_SERVER, AlarmPreferences.getNtfyServer(sp))
+
+        // ntfy_token Keystore wrapping
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
+        assertEquals("tk_priv_abc123", AlarmPreferences.setNtfyToken(sp, "  tk_priv_abc123  ", wrapper))
+        assertTrue(AlarmPreferences.hasStoredNtfyToken(sp))
+        val rawTokenAtRest = sp.getString(AlarmPreferences.KEY_NTFY_TOKEN, null)
+        assertTrue(wrapper.isWrapped(rawTokenAtRest))
+        assertFalse(rawTokenAtRest!!.contains("tk_priv_abc123"))
+        assertEquals("tk_priv_abc123", AlarmPreferences.getNtfyToken(sp, wrapper))
+
+        // Reject whitespace / CRLF injection in token
+        assertThrows(IllegalArgumentException::class.java) {
+            AlarmPreferences.setNtfyToken(sp, "tk_bad\nX-Evil: 1", wrapper)
+        }
+
+        // Plaintext token migrates to wrapped storage on read
+        val plainSp = InMemorySharedPreferences()
+        plainSp.edit().putString(AlarmPreferences.KEY_NTFY_TOKEN, "tk_legacy_999").commit()
+        assertEquals("tk_legacy_999", AlarmPreferences.getNtfyToken(plainSp, wrapper))
+        assertTrue(wrapper.isWrapped(plainSp.getString(AlarmPreferences.KEY_NTFY_TOKEN, null)))
+
+        // Corrupt wrapped token fails closed while hasStoredNtfyToken remains true
+        val corruptSp = InMemorySharedPreferences()
+        corruptSp.edit().putString(AlarmPreferences.KEY_NTFY_TOKEN, "ks1:AAAA:BBBB").commit()
+        assertEquals("", AlarmPreferences.getNtfyToken(corruptSp, wrapper))
+        assertTrue(AlarmPreferences.hasStoredNtfyToken(corruptSp))
+
+        // Strict mode refuses plaintext fallback when Keystore fails
+        val brokenWrapper = object : SecretKeyWrapper {
+            override fun encrypt(plaintext: String): String {
+                throw GeneralSecurityException("Simulated Keystore failure")
+            }
+
+            override fun decrypt(ciphertext: String): String {
+                throw GeneralSecurityException("Simulated Keystore failure")
+            }
+
+            override fun isWrapped(value: String?): Boolean = KeystoreCipherCodec.isWrapped(value)
+        }
+        val strictSp = InMemorySharedPreferences()
+        assertThrows(IllegalStateException::class.java) {
+            AlarmPreferences.setNtfyToken(strictSp, "tk_secret_nope", brokenWrapper, allowPlaintextFallback = false)
+        }
+        assertNull(strictSp.getString(AlarmPreferences.KEY_NTFY_TOKEN, null))
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(strictSp))
+
+        AlarmPreferences.clearNtfyToken(sp)
+        assertFalse(AlarmPreferences.hasStoredNtfyToken(sp))
+        assertEquals("", AlarmPreferences.getNtfyToken(sp, wrapper))
+    }
 }

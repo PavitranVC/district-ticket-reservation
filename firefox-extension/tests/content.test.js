@@ -774,4 +774,231 @@ describe("content.js DOM extraction & multi-seat checkout", () => {
       delete globalThis.MutationObserver;
     }
   });
+
+  it("extracts zero-whitespace React sibling tags via joinText without calling innerText and skips script/style/noscript", async () => {
+    let innerTextReads = 0;
+    function makeDomNode(tag, attrs = {}, children = []) {
+      const el = new FakeElement(tag, attrs, "");
+      Object.defineProperty(el, "nodeType", { value: 1 });
+      Object.defineProperty(el, "innerText", {
+        get() {
+          innerTextReads += 1;
+          throw new Error(`innerText must not be read on <${tag}> during zero-reflow scan`);
+        },
+        configurable: true
+      });
+      el.childNodes = [];
+      for (const ch of children) {
+        if (typeof ch === "string") {
+          el.childNodes.push({ nodeType: 3, nodeValue: ch, textContent: ch });
+        } else {
+          ch.parentElement = el;
+          el.children.push(ch);
+          el.childNodes.push(ch);
+        }
+      }
+      Object.defineProperty(el, "textContent", {
+        get() {
+          return el.childNodes.map((n) => n.textContent || "").join("");
+        },
+        configurable: true
+      });
+      return el;
+    }
+
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    });
+    const content = require("../content.js");
+    body.childNodes = [];
+    Object.defineProperty(body, "nodeType", { value: 1 });
+    Object.defineProperty(body, "innerText", {
+      get() {
+        innerTextReads += 1;
+        throw new Error("innerText must not be read on <body>");
+      },
+      configurable: true
+    });
+    Object.defineProperty(body, "textContent", {
+      get() {
+        return body.childNodes.map((n) => n.textContent || "").join("");
+      },
+      configurable: true
+    });
+
+    const addBody = (child) => {
+      child.parentElement = body;
+      body.children.push(child);
+      body.childNodes.push(child);
+      return child;
+    };
+
+    // Zero-whitespace date sibling tags: <a><div>Sun</div><div>27</div><div>Dec</div></a>
+    const dateA = addBody(makeDomNode("a", { class: "cinemaDates active", href: "?fromdate=2026-12-27" }, [
+      makeDomNode("div", {}, ["Sun"]),
+      makeDomNode("div", {}, ["27"]),
+      makeDomNode("div", {}, ["Dec"]),
+      makeDomNode("script", {}, ["window.__noise=1;"])
+    ]));
+    assert.ok(dateA);
+
+    // Format pill with adjacent spans: <button><span>IMAX</span><span>2D</span></button>
+    const pill = addBody(makeDomNode("button", { "aria-selected": "true", class: "active" }, [
+      makeDomNode("span", {}, ["IMAX"]),
+      makeDomNode("span", {}, ["2D"])
+    ]));
+    assert.ok(pill);
+
+    // Showtime row with zero-whitespace sibling tags and script/style/noscript noise
+    const showBlock = makeDomNode("div", { class: "timeblock" }, [
+      makeDomNode("a", { href: "/seat-layout/imax-1" }, [
+        makeDomNode("div", {}, ["1:05 PM"]),
+        makeDomNode("span", {}, ["IMAX 2D"]),
+        makeDomNode("style", {}, [".x{color:red}"]),
+        makeDomNode("noscript", {}, ["enable js"])
+      ])
+    ]);
+    const row = addBody(makeDomNode("li", { class: "movieSessions" }, [
+      makeDomNode("h3", {}, ["PVR Palazzo, The Nexus Vijaya Mall"]),
+      showBlock
+    ]));
+    assert.ok(row);
+
+    assert.equal(content.joinText(showBlock), "1:05 PM IMAX 2D");
+    const dates = content.extractDates();
+    assert.equal(dates.length, 1);
+    assert.equal(dates[0].text, "Sun 27 Dec");
+
+    const sessions = content.extractSessions();
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].time_text, "1:05 PM");
+    assert.equal(sessions[0].format_text, "IMAX 2D");
+
+    // Tier header + hold countdown with zero-whitespace React sibling tags
+    const tierHdr = makeDomNode("div", {}, [
+      makeDomNode("span", {}, ["ELITE"]),
+      makeDomNode("span", {}, ["₹250"])
+    ]);
+    tierHdr._rect = { left: 20, top: 60, width: 200, height: 24 };
+    const seat = makeDomNode("span", {
+      id: "available-seat",
+      role: "button",
+      class: "available",
+      "aria-label": "available seat, row H, column 10"
+    }, ["10"]);
+    seat._rect = { left: 100, top: 120, width: 28, height: 28 };
+    const holdNode = makeDomNode("div", {}, [
+      makeDomNode("span", {}, ["Time Left"]),
+      makeDomNode("span", {}, ["07:54"])
+    ]);
+    body.children.length = 0;
+    body.childNodes.length = 0;
+    addBody(tierHdr);
+    addBody(seat);
+    addBody(holdNode);
+
+    const snap = content.extractSeatsSnapshot();
+    assert.equal(snap.seats.length, 1);
+    assert.equal(snap.seats[0].tier_label, "ELITE ₹250");
+    assert.equal(content.extractCheckoutHoldSeconds(), 474);
+    assert.equal(innerTextReads, 0);
+
+    // Format filter tab switching with zero-whitespace sibling spans
+    body.children.length = 0;
+    body.childNodes.length = 0;
+    const inactivePill = addBody(makeDomNode("button", { "aria-selected": "false" }, [
+      makeDomNode("span", {}, ["IMAX"]),
+      makeDomNode("span", {}, ["2D"])
+    ]));
+    inactivePill._clickHandlers.push(() => inactivePill.setAttribute("aria-selected", "true"));
+    const switched = await content.tryActivateFormatFilterTab("IMAX 2D");
+    assert.equal(switched, true);
+    assert.equal(innerTextReads, 0);
+  });
+
+  it("returns up to 2 fallbackCandidates (3 total showtimes) from runPollStep for href and inline showtimes", async () => {
+    const { body } = setupFakeDom({
+      url: "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    });
+    const content = require("../content.js");
+    const cfg = {
+      movieNames: "Dune",
+      region: "Chennai",
+      selectedTheatreIds: ["pvr-palazzo-nexus-vijaya"],
+      customTheatreKeywords: "",
+      showFormat: "IMAX 2D",
+      targetDate: "27",
+      targetMonthHint: "Dec",
+      preferredTime: "1:05 PM",
+      timeWindowMinutes: 30,
+      seatCount: 2
+    };
+
+    const dateA = new FakeElement("a", { class: "cinemaDates active", href: "?fromdate=2026-12-27" }, "Sun 27 Dec");
+    const row = new FakeElement("li", { class: "movieSessions" }, "");
+    row.appendChild(new FakeElement("h3", {}, "PVR Palazzo, The Nexus Vijaya Mall"));
+
+    for (const [time, href] of [
+      ["1:05 PM", "/seat-layout/show-1"],
+      ["1:10 PM", "https://evil.example/seat-layout/bad"],
+      ["1:15 PM", "/seat-layout/show-2"],
+      ["1:20 PM", "/seat-layout/show-1"],
+      ["1:25 PM", "/seat-layout/show-3"],
+      ["1:30 PM", "/seat-layout/show-4"]
+    ]) {
+      const slot = new FakeElement("li", { class: "timeblock" }, `${time} IMAX 2D`);
+      slot.appendChild(new FakeElement("a", { href }, `${time} IMAX 2D`));
+      row.appendChild(slot);
+    }
+    body.appendChild(dateA);
+    body.appendChild(row);
+
+    const navRes = await content.runPollStep(cfg, "chennai");
+    assert.equal(navRes.status, "SEAT_MAP_NAVIGATING");
+    assert.equal(navRes.url, "https://www.district.in/seat-layout/show-1");
+    assert.equal(navRes.fallbackCandidates.length, 2);
+    assert.deepEqual(
+      navRes.fallbackCandidates.map((c) => c.url),
+      [
+        "https://www.district.in/seat-layout/show-2",
+        "https://www.district.in/seat-layout/show-3"
+      ]
+    );
+
+    // Inline click fallback: ranked[0] has no href and returns NO_ACCEPTABLE_SEATS -> attaches fallbackCandidates
+    body.children.length = 0;
+    const inlineDate = new FakeElement("a", { class: "cinemaDates active", href: "?fromdate=2026-12-27" }, "Sun 27 Dec");
+    const inlineRow = new FakeElement("li", { class: "movieSessions" }, "");
+    inlineRow.appendChild(new FakeElement("h3", {}, "PVR Palazzo, The Nexus Vijaya Mall"));
+    const primarySlot = new FakeElement("li", { class: "timeblock" }, "1:05 PM IMAX 2D");
+    primarySlot._clickHandlers.push(() => {
+      const bookedSeat = new FakeElement("span", {
+        id: "available-seat",
+        role: "button",
+        class: "unavailable",
+        "aria-label": "unavailable seat, row A, column 1"
+      }, "1");
+      body.appendChild(bookedSeat);
+    });
+    const fbSlot1 = new FakeElement("li", { class: "timeblock" }, "1:15 PM IMAX 2D");
+    fbSlot1.appendChild(new FakeElement("a", { href: "/seat-layout/fb-1" }, "1:15 PM IMAX 2D"));
+    const fbSlot2 = new FakeElement("li", { class: "timeblock" }, "1:25 PM IMAX 2D");
+    fbSlot2.appendChild(new FakeElement("a", { href: "/seat-layout/fb-2" }, "1:25 PM IMAX 2D"));
+    inlineRow.appendChild(primarySlot);
+    inlineRow.appendChild(fbSlot1);
+    inlineRow.appendChild(fbSlot2);
+    body.appendChild(inlineDate);
+    body.appendChild(inlineRow);
+
+    const inlineRes = await content.runPollStep(cfg, "chennai");
+    assert.equal(inlineRes.status, "NO_ACCEPTABLE_SEATS");
+    assert.equal(inlineRes.fallbackCandidates.length, 2);
+    assert.deepEqual(
+      inlineRes.fallbackCandidates.map((c) => c.url),
+      [
+        "https://www.district.in/seat-layout/fb-1",
+        "https://www.district.in/seat-layout/fb-2"
+      ]
+    );
+  });
 });

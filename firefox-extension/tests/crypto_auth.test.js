@@ -361,5 +361,30 @@ describe("CryptoAuth v2 AES-256-GCM+HMAC-SHA256, 256-bit Master Keys, & PQC disp
     assert.throws(() =>
       cryptoAuth.parsePairingPayload(JSON.stringify({ v: 2, key: TEST_MASTER_KEY, server: "https://ntfy.sh:0" }))
     );
+
+    // Optional ntfy_token / ntfyToken support in PairingPayload (C2)
+    const withToken = cryptoAuth.parsePairingPayload(
+      JSON.stringify({ v: 2, topic: "priv", key: TEST_MASTER_KEY, server: "https://ntfy.example.com", ntfy_token: "  tk_abc123_XYZ  " })
+    );
+    assert.equal(withToken.ntfyToken, "tk_abc123_XYZ");
+    const withCamelToken = cryptoAuth.parsePairingPayload(
+      JSON.stringify({ v: 2, topic: "priv", key: TEST_MASTER_KEY, ntfyToken: "tk_camel99" })
+    );
+    assert.equal(withCamelToken.ntfyToken, "tk_camel99");
+    const withoutToken = cryptoAuth.parsePairingPayload(
+      JSON.stringify({ v: 2, topic: "priv", key: TEST_MASTER_KEY })
+    );
+    assert.equal(withoutToken.ntfyToken, null);
+    assert.throws(
+      () =>
+        cryptoAuth.parsePairingPayload(
+          JSON.stringify({ v: 2, key: TEST_MASTER_KEY, ntfy_token: "tk_bad\r\nX-Injected: 1" })
+        ),
+      (err) => !err.message.includes("tk_bad") && /invalid characters/i.test(err.message)
+    );
+    assert.throws(
+      () => cryptoAuth.parsePairingPayload(JSON.stringify({ v: 2, key: TEST_MASTER_KEY, ntfy_token: 12345 })),
+      /string/i
+    );
   });
 });

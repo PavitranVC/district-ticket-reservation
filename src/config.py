@@ -366,6 +366,7 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         cfg.notifications.strict_v2_only = True
 
     for attr in (
+        "ntfy_token",
         "telegram_bot_token",
         "telegram_chat_id",
         "discord_webhook_url",
@@ -391,6 +392,9 @@ def validate_config(cfg: BotConfig) -> BotConfig:
         if val is not None:
             cleaned = str(val).strip()
             setattr(cfg.notifications, attr, cleaned or None)
+
+    if cfg.notifications.ntfy_token is not None and any(ch.isspace() for ch in cfg.notifications.ntfy_token):
+        raise ValueError("notifications.ntfy_token cannot contain whitespace.")
 
     cfg.notifications.gmail_webhook_enabled = _parse_bool_flag(
         cfg.notifications.gmail_webhook_enabled,

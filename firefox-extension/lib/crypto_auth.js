@@ -391,13 +391,23 @@
     }
   }
 
+  function isValidNtfyTokenSafe(raw) {
+    if (theatresMod && typeof theatresMod.isValidNtfyToken === "function") {
+      return theatresMod.isValidNtfyToken(raw);
+    }
+    const clean = String(raw ?? "").trim();
+    if (!clean) return false;
+    // eslint-disable-next-line no-control-regex
+    return clean.length <= 512 && !/[\s\x00-\x1f\x7f]/.test(clean);
+  }
+
   function parsePairingPayload(rawText) {
     const clean = String(rawText ?? "").trim();
     if (!clean) {
       throw new Error("Pairing payload cannot be empty.");
     }
     if (MASTER_KEY_REGEX.test(clean)) {
-      return { v: ENVELOPE_VERSION_V2, topic: null, key: normalizeAuthKey(clean), server: null };
+      return { v: ENVELOPE_VERSION_V2, topic: null, key: normalizeAuthKey(clean), server: null, ntfyToken: null };
     }
     if (!clean.startsWith("{")) {
       throw new Error("Expected pairing JSON object or dtk_<64-hex> key.");
@@ -426,11 +436,25 @@
     if (server !== null && !isStrictHttpsUrlSafe(server)) {
       throw new Error("Pairing JSON 'server' must use https://.");
     }
+    const rawNtfyToken = obj.ntfy_token !== undefined ? obj.ntfy_token : obj.ntfyToken;
+    let ntfyToken = null;
+    if (rawNtfyToken !== undefined && rawNtfyToken !== null) {
+      if (typeof rawNtfyToken !== "string") {
+        throw new Error("Pairing JSON 'ntfy_token' must be a string.");
+      }
+      const trimmedToken = rawNtfyToken.trim();
+      if (trimmedToken) {
+        if (!isValidNtfyTokenSafe(trimmedToken)) {
+          throw new Error("Pairing JSON 'ntfy_token' contains invalid characters.");
+        }
+        ntfyToken = trimmedToken;
+      }
+    }
     const rawV = obj.v !== undefined ? obj.v : ENVELOPE_VERSION_V2;
     if (typeof rawV !== "number" || !Number.isInteger(rawV) || (rawV !== 1 && rawV !== 2)) {
       throw new Error(`Unsupported pairing version: ${rawV}`);
     }
-    return { v: rawV, topic, key, server };
+    return { v: rawV, topic, key, server, ntfyToken };
   }
 
   function clearKeyCache() {

@@ -404,3 +404,139 @@ def test_discover_movie_url_uses_urljoin_and_rejects_external_hosts(monkeypatch)
 
     found = asyncio.run(_discover_movie_url(FakePage(), cfg))
     assert found == "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+
+
+def test_join_text_react_siblings_and_hold_timer_proximity_parity() -> None:
+    from src.district_bot import (
+        _EXTRACT_DATES_JS,
+        _EXTRACT_HOLD_CANDIDATES_JS,
+        _EXTRACT_SESSIONS_JS,
+        _proceed_to_checkout_stop,
+        parse_hold_countdown_seconds,
+    )
+
+    cfg = load_config(mode="demo")
+    cfg.browser.headless = True
+    cfg.notifications.notify_on_captcha = False
+
+    async def _run() -> None:
+        async with async_playwright() as p:
+            browser = await p.firefox.launch(headless=True)
+            try:
+                page = await browser.new_page(viewport={"width": 1280, "height": 900})
+
+                # 1. C1 / P0-1: zero-whitespace React sibling tags preserve word boundaries
+                await page.set_content(
+                    """
+                    <html><body>
+                      <a class="cinemaDates_tab" href="?fromdate=2026-12-27" style="display:inline-flex;width:60px;height:40px;"><div>Sun</div><div>27</div><div>Dec</div></a>
+                      <ul>
+                        <li class="movieSessions_row">
+                          <a href="/cinemas/pvr-palazzo-CD1"><div>PVR</div><div>Palazzo</div></a>
+                          <div class="timeblock" data-time-selection="1"><div>1:05 PM</div><script>const secret='IGNORED_SCRIPT';</script><span>IMAX 2D</span></div>
+                        </li>
+                      </ul>
+                      <div class="SeatLayout-module__seatLayoutContainer">
+                        <div class="tier-header"><style>.x{color:red}</style><span>RECLINER</span><span>₹850</span></div>
+                        <li class="row-li">
+                          <span class="seatName">A</span>
+                          <div class="seatDiv"><span class="available" role="button" style="display:inline-block;width:28px;height:28px;"><label>1</label></span></div>
+                        </li>
+                        <div class="tier-header"><span>ELITE</span><span>₹508</span></div>
+                        <li class="row-li">
+                          <span class="seatName">H</span>
+                          <div class="seatDiv"><span class="available" role="button" style="display:inline-block;width:28px;height:28px;"><label>10</label></span></div>
+                        </li>
+                        <div class="screen"><span>SCREEN</span><span>THIS WAY</span></div>
+                      </div>
+                      <div class="timer-banner"><span>Time Left</span><span>07:54</span></div>
+                    </body></html>
+                    """
+                )
+
+                dates = await page.evaluate(_EXTRACT_DATES_JS)
+                assert len(dates) == 1
+                assert dates[0]["text"] == "Sun 27 Dec"
+
+                sessions = await page.evaluate(_EXTRACT_SESSIONS_JS)
+                assert len(sessions) == 1
+                assert sessions[0]["theatre_name"] == "PVR Palazzo"
+                assert sessions[0]["time_text"] == "1:05 PM"
+                assert sessions[0]["format_text"] == "IMAX 2D"
+                assert "IGNORED_SCRIPT" not in sessions[0]["status_text"]
+
+                seat_snap = await page.evaluate(SINGLE_PASS_SEAT_EXTRACT_JS)
+                assert seat_snap["screen"] is not None
+                seats_by_label = {s["label"]: s for s in seat_snap["seats"]}
+                assert seats_by_label["A1"]["tier_label"] == "RECLINER ₹850"
+                assert seats_by_label["H10"]["tier_label"] == "ELITE ₹508"
+
+                hold_cands = await page.evaluate(_EXTRACT_HOLD_CANDIDATES_JS)
+                assert any(parse_hold_countdown_seconds(c) == 474 for c in hold_cands)
+
+                # 2. P1-1: /seat-layout/1 with "1:05 PM" + "seat hold policy" + "Pay ₹508" must NOT trigger SEAT_LOCKED
+                import src.district_bot as db_mod
+
+                async def _run_proceed_once(url: str, html_body: str) -> bool:
+                    await page.route(
+                        url,
+                        lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html_body),
+                    )
+                    await page.goto(url, wait_until="domcontentloaded")
+                    orig_time = db_mod.time
+                    calls = {"n": 0}
+
+                    def fake_mono():
+                        calls["n"] += 1
+                        now = orig_time.monotonic()
+                        return now if calls["n"] <= 2 else now + 20.0
+
+                    class _TimeProxy:
+                        monotonic = staticmethod(fake_mono)
+
+                        def __getattr__(self, name: str):
+                            return getattr(orig_time, name)
+
+                    db_mod.time = _TimeProxy()
+                    try:
+                        locked, _ = await _proceed_to_checkout_stop(page, cfg)
+                        return locked
+                    finally:
+                        db_mod.time = orig_time
+
+                false_pos_html = """
+                <html><body>
+                  <div>Showtime: 1:05 PM</div>
+                  <div>Read our seat hold policy before continuing.</div>
+                  <div>Pay ₹508</div>
+                  <button id="safe">Proceed</button>
+                </body></html>
+                """
+                assert await _run_proceed_once("https://www.district.in/seat-layout/1", false_pos_html) is False
+
+                # Distant MM:SS (>80 chars from "hold") also must NOT trigger on /seat-layout/1
+                filler = "x" * 120
+                distant_html = f"""
+                <html><body>
+                  <div>07:54</div>
+                  <div>{filler}</div>
+                  <div>seat hold policy</div>
+                  <div>Pay ₹508</div>
+                  <button id="safe">Proceed</button>
+                </body></html>
+                """
+                assert await _run_proceed_once("https://www.district.in/seat-layout/2", distant_html) is False
+
+                # Valid proximity countdown within 80 chars DOES trigger checkout stop
+                valid_html = """
+                <html><body>
+                  <div>Time Left 07:54 to finish</div>
+                  <div>Pay ₹508</div>
+                  <button id="safe">Proceed</button>
+                </body></html>
+                """
+                assert await _run_proceed_once("https://www.district.in/seat-layout/3", valid_html) is True
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())

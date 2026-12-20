@@ -741,3 +741,177 @@ class TestBookingLoopIntegrationMocks:
         assert retry_res.success is True
         assert proceed_calls["n"] == 2
         assert all("CAPTCHA" not in t for t in alerts)
+
+    def test_multi_showtime_fallback_on_no_acceptable_seats(self, monkeypatch, tmp_path: Path) -> None:
+        from src.matcher import MatchedShowtime, ShowtimeCandidate
+        from src.seat_scorer import SeatSelectionResult
+
+        cfg = load_config(mode="demo")
+        cfg.browser.profile_dir = str(tmp_path / "ff_fb")
+        cfg.browser.headless = True
+        cfg.safety.save_screenshots = False
+
+        def _make_empty_seats() -> SeatSelectionResult:
+            return SeatSelectionResult(None, [], 20, 0, 0, 0, "bottom")
+
+        def _make_winner_seats(label: str) -> SeatSelectionResult:
+            seat = RawSeat("bot-seat-1", label, 100, 100, 30, 30, True, "H", "ELITE", "")
+            return SeatSelectionResult(
+                ScoredSeat(seat, 1, "middle_center", 0.55, 0.5, 500.0), [], 20, 5, 0, 0, "bottom"
+            )
+
+        def _make_show_list(shows: list[ShowtimeCandidate]) -> list[MatchedShowtime]:
+            return [MatchedShowtime(c, 780 + i * 15, i * 15, i == 0) for i, c in enumerate(shows)]
+
+        def _run_scenario(shows: list[ShowtimeCandidate], seat_map: dict[str, SeatSelectionResult]):
+            visited: list[str] = []
+            seat_calls: list[str] = []
+
+            class FallbackPage:
+                def __init__(self) -> None:
+                    self.url = cfg.target.direct_movie_url or "https://www.district.in/movies/dune-MV207332"
+
+                def set_default_navigation_timeout(self, _ms: int) -> None:
+                    pass
+
+                def set_default_timeout(self, _ms: int) -> None:
+                    pass
+
+                def locator(self, sel: str):
+                    page_ref = self
+
+                    class _Loc:
+                        first = None
+
+                        def __init__(self) -> None:
+                            self.first = self
+
+                        async def scroll_into_view_if_needed(self) -> None:
+                            pass
+
+                        async def click(self) -> None:
+                            if "data-bot-show-idx" in sel:
+                                idx_str = sel.split('"')[1]
+                                target = shows[int(idx_str)]
+                                page_ref.url = f"https://www.district.in/seat-layout/{idx_str}"
+                                visited.append(f"click:{target.time_text}")
+
+                    return _Loc()
+
+                async def goto(self, url: str, **_kw):
+                    self.url = url
+                    visited.append(f"goto:{url}")
+                    return type("Resp", (), {"status": 200})()
+
+                async def wait_for_selector(self, _sel: str, timeout: int = 8000) -> None:
+                    pass
+
+                async def evaluate(self, script: str):
+                    if "edgesuite" in script:
+                        return None
+                    if "rate_limit" in script:
+                        return {"rate_limit": False, "empty_hydration": False}
+                    if "data-bot-date-idx" in script:
+                        return [{"dom_idx": 0, "text": "Sun 20 Dec", "href": "", "is_active": True}]
+                    if "document.querySelector('h1')" in script:
+                        return "Dune: Part Three"
+                    return ""
+
+            class FakeCtx:
+                def __init__(self) -> None:
+                    self.pages = [FallbackPage()]
+
+                async def close(self) -> None:
+                    pass
+
+            class FakePW:
+                async def __aenter__(self):
+                    return object()
+
+                async def __aexit__(self, *_a):
+                    pass
+
+            async def fake_launch(*_a, **_kw):
+                return FakeCtx()
+
+            async def fake_shows(_p, _c):
+                return _make_show_list(shows)
+
+            async def fake_seats(page, _c):
+                seat_calls.append(page.url)
+                return seat_map[page.url]
+
+            async def fake_proceed(page, _c):
+                page.url = "https://www.district.in/checkout/fb-ok"
+                return True, "Seat locked"
+
+            async def fake_extract_hold(_p):
+                return None
+
+            async def fake_send(_p) -> bool:
+                return True
+
+            monkeypatch.setattr("src.district_bot.async_playwright", lambda: FakePW())
+            monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch)
+            monkeypatch.setattr("src.district_bot._find_matching_showtimes", fake_shows)
+            monkeypatch.setattr("src.district_bot._extract_and_score_seats", fake_seats)
+            monkeypatch.setattr("src.district_bot._proceed_to_checkout_stop", fake_proceed)
+            monkeypatch.setattr("src.district_bot.extract_checkout_hold_seconds", fake_extract_hold)
+            monkeypatch.setattr("src.district_bot.send_ntfy", fake_send)
+
+            res = asyncio.run(run_booking_loop(cfg, once=True, wait_on_lock=False))
+            return res, visited, seat_calls
+
+        # Case A: [0] empty, [1] insecure external href (skipped), [2] valid https relative href wins!
+        shows_a = [
+            ShowtimeCandidate("1:00 PM", "IMAX 2D", "PVR Palazzo", "1:00 PM", True, 0, href="/seat-layout/0"),
+            ShowtimeCandidate("1:15 PM", "IMAX 2D", "PVR Palazzo", "1:15 PM", True, 1, href="http://evil.example/seat-layout/1"),
+            ShowtimeCandidate("1:30 PM", "IMAX 2D", "PVR Palazzo", "1:30 PM", True, 2, href="/seat-layout/2"),
+            ShowtimeCandidate("1:45 PM", "IMAX 2D", "PVR Palazzo", "1:45 PM", True, 3, href="/seat-layout/3"),
+        ]
+        res_a, visited_a, calls_a = _run_scenario(
+            shows_a,
+            {
+                "https://www.district.in/seat-layout/0": _make_empty_seats(),
+                "https://www.district.in/seat-layout/2": _make_winner_seats("H12"),
+            },
+        )
+        assert res_a.success is True
+        assert res_a.showtime == "1:30 PM"
+        assert res_a.seat_label == "H12"
+        assert not any("evil.example" in v for v in visited_a)
+        assert calls_a == ["https://www.district.in/seat-layout/0", "https://www.district.in/seat-layout/2"]
+
+        # Case B: Button-only fallback (href=None) reloads movie_url and picks show[1]
+        shows_b = [
+            ShowtimeCandidate("1:00 PM", "IMAX 2D", "PVR Palazzo", "1:00 PM", True, 0, href=None),
+            ShowtimeCandidate("1:15 PM", "IMAX 2D", "PVR Palazzo", "1:15 PM", True, 1, href=None),
+        ]
+        res_b, visited_b, calls_b = _run_scenario(
+            shows_b,
+            {
+                "https://www.district.in/seat-layout/0": _make_empty_seats(),
+                "https://www.district.in/seat-layout/1": _make_winner_seats("F10"),
+            },
+        )
+        assert res_b.success is True
+        assert res_b.showtime == "1:15 PM"
+        assert res_b.seat_label == "F10"
+        assert "click:1:00 PM" in visited_b and "click:1:15 PM" in visited_b
+        assert len(calls_b) == 2
+
+        # Case C: 4 shows all empty -> tries ONLY ranked_shows[:3]
+        shows_c = [
+            ShowtimeCandidate(f"1:{i*15:02d} PM", "IMAX 2D", "PVR Palazzo", "open", True, i, href=f"/seat-layout/{i}")
+            for i in range(4)
+        ]
+        res_c, _visited_c, calls_c = _run_scenario(
+            shows_c,
+            {f"https://www.district.in/seat-layout/{i}": _make_empty_seats() for i in range(4)},
+        )
+        assert res_c.success is False
+        assert calls_c == [
+            "https://www.district.in/seat-layout/0",
+            "https://www.district.in/seat-layout/1",
+            "https://www.district.in/seat-layout/2",
+        ]

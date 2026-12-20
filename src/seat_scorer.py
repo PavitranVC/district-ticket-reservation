@@ -322,9 +322,52 @@ def select_best_seat(
     )
 
 
+_JOIN_TEXT_JS = r"""
+  const joinText = (el, maxLen = 0) => {
+    if (!el) return '';
+    if (el.nodeType === 3) {
+      const s = String(el.nodeValue || '').replace(/\s+/g, ' ').trim();
+      return (maxLen > 0 && s.length > maxLen) ? '' : s;
+    }
+    const fc = el.firstChild;
+    if (fc && fc === el.lastChild && fc.nodeType === 3) {
+      const s = String(fc.nodeValue || '').replace(/\s+/g, ' ').trim();
+      return (maxLen > 0 && s.length > maxLen) ? '' : s;
+    }
+    const parts = [];
+    let total = 0;
+    let exceeded = false;
+    const walk = (node) => {
+      if (exceeded || !node) return;
+      const nt = node.nodeType;
+      if (nt === 3) {
+        const v = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (v) {
+          total += (parts.length > 0 ? 1 : 0) + v.length;
+          if (maxLen > 0 && total > maxLen) {
+            exceeded = true;
+            return;
+          }
+          parts.push(v);
+        }
+        return;
+      }
+      if (nt === 1) {
+        const tag = String(node.tagName || '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+        for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+      }
+    };
+    walk(el);
+    return exceeded ? '' : parts.join(' ');
+  };
+"""
+
 # Executed inside a single fast page.evaluate() pass on District seat-map DOMs.
-SINGLE_PASS_SEAT_EXTRACT_JS = r"""
+SINGLE_PASS_SEAT_EXTRACT_JS = (
+    r"""
 () => {
+  /*__JOIN_TEXT_JS__*/
   const scrollX = window.scrollX || 0;
   const scrollY = window.scrollY || 0;
   const geomCache = new Map();
@@ -355,10 +398,8 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
   const allEyesRegex = /all\s*eyes\s*this\s*way/i;
   const screenCandidates = [];
   for (const el of document.querySelectorAll('div, span, p, text, svg, header, footer')) {
-    const rawTxt = el.textContent || '';
-    if (!rawTxt || rawTxt.length > 90) continue;
-    const txt = rawTxt.replace(/\s+/g, ' ').trim();
-    if (!txt || txt.length > 45) continue;
+    const txt = joinText(el, 45);
+    if (!txt) continue;
     if (!screenKeywords.test(txt) && !allEyesRegex.test(txt)) continue;
     const g = readGeom(el);
     if (!g || !g.visible) continue;
@@ -383,23 +424,37 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
   const seenHeaderTexts = new Set();
   const mapRoot = document.querySelector('[class*="seatLayoutContainer" i], [class*="seatLayoutWrap" i]') || document.body;
 
+  const tierHeaderEls = new Set();
+  const rawTierHeaders = [];
   mapRoot.querySelectorAll('h1, h2, h3, h4, h5, p, span, div').forEach(el => {
     if (el.children.length > 3) return;
-    const rawTxt = el.textContent || '';
-    if (!rawTxt || rawTxt.length > 140) return;
-    const txt = rawTxt.replace(/\s+/g, ' ').trim();
-    if (!txt || txt.length > 75) return;
+    const txt = joinText(el, 75);
+    if (!txt) return;
     if (!tierHeaderRegex.test(txt) || statusWordRegex.test(txt)) return;
     if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
+    if (el.querySelector('li, [class*="seatDiv" i]')) return;
     const g = readGeom(el);
     if (!g || !g.visible) return;
-    const absY = g.r.top + scrollY;
-    const key = `${Math.round(absY)}:${txt}`;
+    tierHeaderEls.add(el);
+    rawTierHeaders.push({ el, y: g.r.top + scrollY, text: txt });
+  });
+  for (const h of rawTierHeaders) {
+    let cur = h.el.parentElement;
+    let hasHeaderAncestor = false;
+    while (cur && cur !== mapRoot) {
+      if (tierHeaderEls.has(cur)) {
+        hasHeaderAncestor = true;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    if (hasHeaderAncestor) continue;
+    const key = `${Math.round(h.y)}:${h.text}`;
     if (!seenHeaderTexts.has(key)) {
       seenHeaderTexts.add(key);
-      tierHeaders.push({ y: absY, text: txt });
+      tierHeaders.push({ y: h.y, text: h.text });
     }
-  });
+  }
   tierHeaders.sort((a, b) => a.y - b.y);
 
   // 3. Locate actual seat elements on District (primary: aria-label="... seat, ...", seatDiv spans, span.available)
@@ -479,7 +534,7 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
     const dataTier = el.getAttribute('data-tier') || el.getAttribute('data-category') || tierHost?.getAttribute('data-tier') || tierHost?.getAttribute('data-category') || '';
 
     const labelChild = el.querySelector('label');
-    const textLabel = ((labelChild ? labelChild.textContent : el.textContent) || '').replace(/\s+/g, ' ').trim();
+    const textLabel = joinText(labelChild || el);
     const classStr = typeof el.className === 'string' ? el.className : (el.getAttribute('class') || '');
     const disabledAttr = el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('data-disabled') === 'true';
     const dataStatus = (el.getAttribute('data-status') || el.getAttribute('data-state') || '').toLowerCase();
@@ -519,7 +574,7 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
       const li = el.closest('li');
       const rowNameEl = li ? li.querySelector('[class*="seatName" i], [class*="row-name" i], [class*="rowLabel" i]') : null;
       if (rowNameEl) {
-        rowLabel = (rowNameEl.textContent || '').trim().toUpperCase();
+        rowLabel = joinText(rowNameEl).toUpperCase();
       }
     }
     if (!rowLabel) {
@@ -589,4 +644,5 @@ SINGLE_PASS_SEAT_EXTRACT_JS = r"""
     url: window.location.href,
   };
 }
-"""
+""".replace("/*__JOIN_TEXT_JS__*/", _JOIN_TEXT_JS)
+)

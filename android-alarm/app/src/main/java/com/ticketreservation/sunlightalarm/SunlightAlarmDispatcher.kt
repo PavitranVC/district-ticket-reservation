@@ -421,6 +421,13 @@ object SunlightAlarmDispatcher {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val dismissPendingIntent = PendingIntent.getBroadcast(
+            appContext,
+            NtfyListenerService.NOTIFICATION_ID_ALARM + 1,
+            AlarmDismissReceiver.createIntent(appContext, session.alertId),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val km = appContext.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -442,6 +449,13 @@ object SunlightAlarmDispatcher {
             .setSound(null)
             .setAutoCancel(true)
             .setContentIntent(fullScreenPendingIntent)
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    0,
+                    "Dismiss Alarm",
+                    dismissPendingIntent
+                ).build()
+            )
 
         if (isLockedOrScreenOff || !canOverlay) {
             notifBuilder.setFullScreenIntent(fullScreenPendingIntent, true)

@@ -107,7 +107,8 @@ data class PairingPayload(
     val version: Int,
     val topic: String?,
     val key: String,
-    val server: String?
+    val server: String?,
+    val ntfyToken: String? = null
 )
 
 /**
@@ -157,6 +158,8 @@ object CryptoAuth {
     private val IV_HEX_REGEX = Regex("^[0-9a-fA-F]{24}$")
     private val HEX_SIG_REGEX = Regex("^[0-9a-fA-F]{64}$")
     private val CTX_HEX_REGEX = Regex("^[0-9a-fA-F]{16}$")
+    private val BEARER_HEADER_REGEX = Regex("""Authorization:\s*Bearer\s+\S+""", RegexOption.IGNORE_CASE)
+    private val NTFY_TOKEN_REGEX = Regex("""tk_[A-Za-z0-9_-]+""")
     private val PBKDF2_SALT_BYTES = PBKDF2_SALT.toByteArray(StandardCharsets.UTF_8)
     private val ENC_V2_DOMAIN = "enc-v2".toByteArray(StandardCharsets.UTF_8)
     private val MAC_V2_DOMAIN = "mac-v2".toByteArray(StandardCharsets.UTF_8)
@@ -270,6 +273,13 @@ object CryptoAuth {
 
     fun isMasterKeyFormat(secret: String?): Boolean =
         MASTER_KEY_REGEX.matches(secret?.trim().orEmpty())
+
+    fun redactSecrets(input: String?): String {
+        if (input.isNullOrEmpty()) return ""
+        return input
+            .replace(BEARER_HEADER_REGEX, "Authorization: Bearer <REDACTED>")
+            .replace(NTFY_TOKEN_REGEX, "<REDACTED_TOKEN>")
+    }
 
     fun isStrictHttpsUrl(url: String?): Boolean {
         val clean = url?.trim().orEmpty()
@@ -457,8 +467,17 @@ object CryptoAuth {
             }
         if (server != null) {
             require(isStrictHttpsUrl(server)) {
-                "Pairing server URL must use strict https://: $server"
+                "Pairing server URL must use strict https://: ${redactSecrets(server)}"
             }
+        }
+
+        val ntfyToken = listOf("ntfy_token", "ntfyToken")
+            .firstNotNullOfOrNull { k ->
+                val v = obj.opt(k)
+                if (v is String) v.trim().takeIf { it.isNotEmpty() } else null
+            }
+        if (ntfyToken != null) {
+            NtfyHttpHelper.normalizeBearerToken(ntfyToken)
         }
 
         val rawV = if (obj.has("v")) obj.opt("v") else ENVELOPE_VERSION_V2
@@ -475,7 +494,13 @@ object CryptoAuth {
         }
         require(version == 1 || version == 2) { "Unsupported pairing version: $version" }
 
-        return PairingPayload(version = version, topic = topic, key = normalizedKey, server = server)
+        return PairingPayload(
+            version = version,
+            topic = topic,
+            key = normalizedKey,
+            server = server,
+            ntfyToken = ntfyToken
+        )
     }
 
     fun clearKeyCache() {

@@ -228,7 +228,13 @@ def parse_pairing_payload(raw_text: str) -> dict[str, Any]:
         raise ValueError("Pairing payload cannot be empty.")
 
     if _MASTER_KEY_RE.match(clean):
-        return {"v": ENVELOPE_VERSION_V2, "topic": None, "key": normalize_auth_key(clean), "server": None}
+        return {
+            "v": ENVELOPE_VERSION_V2,
+            "topic": None,
+            "key": normalize_auth_key(clean),
+            "server": None,
+            "ntfy_token": None,
+        }
 
     if not clean.startswith("{"):
         raise ValueError("Expected pairing JSON object or dtk_<64-hex> key.")
@@ -256,11 +262,22 @@ def parse_pairing_payload(raw_text: str) -> dict[str, Any]:
     if server is not None and not is_strict_https_url(server):
         raise ValueError("Pairing JSON 'server' must use https://.")
 
+    raw_token = obj.get("ntfy_token") or obj.get("ntfyToken")
+    ntfy_token: str | None = None
+    if raw_token is not None:
+        if not isinstance(raw_token, str):
+            raise ValueError("Pairing JSON 'ntfy_token' must be a string.")
+        stripped_tok = raw_token.strip()
+        if stripped_tok:
+            if any(ch.isspace() for ch in stripped_tok):
+                raise ValueError("Pairing JSON 'ntfy_token' cannot contain whitespace.")
+            ntfy_token = stripped_tok
+
     raw_v = obj.get("v", ENVELOPE_VERSION_V2)
     if isinstance(raw_v, bool) or not isinstance(raw_v, int) or raw_v not in (1, 2):
         raise ValueError(f"Unsupported pairing version: {raw_v!r}")
 
-    return {"v": raw_v, "topic": topic, "key": key, "server": server}
+    return {"v": raw_v, "topic": topic, "key": key, "server": server, "ntfy_token": ntfy_token}
 
 
 def clear_key_cache() -> None:

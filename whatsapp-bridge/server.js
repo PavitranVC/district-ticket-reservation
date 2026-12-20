@@ -10,7 +10,9 @@ const BRIDGE_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 const MAX_BODY_BYTES = 64 * 1024;
 const ALLOWED_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
-const DEFAULT_SEND_TIMEOUT_MS = 15000;
+const ALLOWED_ORIGIN_RE = /^(?:moz-extension:\/\/|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$)/i;
+const DEFAULT_SEND_TIMEOUT_MS = 8000;
+const MAX_SEND_CONCURRENCY = 3;
 const HTTP_HEADERS_TIMEOUT_MS = 5000;
 const HTTP_REQUEST_TIMEOUT_MS = 10000;
 const PHONE_RE = /^\+?\d{7,18}$/;
@@ -96,6 +98,23 @@ function isTokenValid(providedToken, expectedToken) {
     return false;
   }
   return crypto.timingSafeEqual(sha256Buffer(providedToken), sha256Buffer(expectedToken));
+}
+
+function isOriginAllowed(origin) {
+  if (typeof origin !== "string") {
+    return false;
+  }
+  const match = ALLOWED_ORIGIN_RE.exec(origin);
+  if (!match) {
+    return false;
+  }
+  if (match[1] !== undefined) {
+    const portNum = Number(match[1]);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function resolveOrCreateBridgeToken({
@@ -301,6 +320,12 @@ function createBridgeApp(options = {}) {
         return;
       }
 
+      const originHeader = req.headers?.origin;
+      if (originHeader !== undefined && !isOriginAllowed(originHeader)) {
+        sendJson(res, 403, { ok: false, error: "Forbidden: invalid Origin header" });
+        return;
+      }
+
       const providedHeader = req.headers["x-bridge-token"];
       const providedToken = Array.isArray(providedHeader) ? providedHeader[0] : providedHeader;
       if (!isTokenValid(providedToken, bridgeToken)) {
@@ -342,30 +367,61 @@ function createBridgeApp(options = {}) {
         return;
       }
 
-      const sent = [];
-      const failed = [];
-      for (const target of jids) {
+      const results = new Array(jids.length);
+      let nextIndex = 0;
+
+      async function sendOne(idx) {
+        const target = jids[idx];
         if (!activeSock || activeSock !== sock || !state.connected || state.stopped) {
-          failed.push({
-            recipient: target.recipient,
-            jid: target.jid,
-            error: "WhatsApp WebSocket disconnected during send"
-          });
-          continue;
+          results[idx] = {
+            ok: false,
+            entry: {
+              recipient: target.recipient,
+              jid: target.jid,
+              error: "WhatsApp WebSocket disconnected during send"
+            }
+          };
+          return;
         }
         try {
           const result = await sendMessageWithTimeout(sock, target.jid, { text: message });
-          sent.push({
-            recipient: target.recipient,
-            jid: target.jid,
-            id: result?.key?.id || null
-          });
+          results[idx] = {
+            ok: true,
+            entry: {
+              recipient: target.recipient,
+              jid: target.jid,
+              id: result?.key?.id || null
+            }
+          };
         } catch (err) {
-          failed.push({
-            recipient: target.recipient,
-            jid: target.jid,
-            error: err?.message ? err.message : String(err)
-          });
+          results[idx] = {
+            ok: false,
+            entry: {
+              recipient: target.recipient,
+              jid: target.jid,
+              error: err?.message ? err.message : String(err)
+            }
+          };
+        }
+      }
+
+      const workerCount = Math.min(MAX_SEND_CONCURRENCY, jids.length);
+      await Promise.allSettled(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIndex < jids.length) {
+            const idx = nextIndex++;
+            await sendOne(idx);
+          }
+        })
+      );
+
+      const sent = [];
+      const failed = [];
+      for (const item of results) {
+        if (item?.ok) {
+          sent.push(item.entry);
+        } else if (item) {
+          failed.push(item.entry);
         }
       }
 
@@ -643,9 +699,12 @@ if (require.main === module) {
 module.exports = {
   BRIDGE_HOST,
   DEFAULT_PORT,
+  DEFAULT_SEND_TIMEOUT_MS,
+  MAX_SEND_CONCURRENCY,
   normalizePhoneToJid,
   parseRecipients,
   isTokenValid,
+  isOriginAllowed,
   resolveOrCreateBridgeToken,
   createBridgeApp
 };

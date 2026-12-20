@@ -139,3 +139,92 @@ class TestPairPhoneCli:
         out = capsys.readouterr().out
         assert f"Paired Key: ••••{auth_key[-4:]}" in out
         assert '"v":2' in out
+
+    def test_private_ntfy_server_and_token_flags_propagate_and_redact(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        cfg_path = tmp_path / "config.prod.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "mode": "prod",
+                    "target": {"movie_names": ["Dune: Part Three"]},
+                    "notifications": {"ntfy_server": "https://ntfy.sh", "ntfy_topic": "old-topic"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        secret_tok = "tk_privateServerToken_99"
+        server_url = "https://ntfy.private.example/"
+
+        # Reject insecure server and whitespace token cleanly.
+        assert pair_phone.main(["--server", "http://ntfy.private.example", "--no-adb", "--no-write-configs"]) == 2
+        assert pair_phone.main(["--server", "https://user@ntfy.private.example", "--no-adb", "--no-write-configs"]) == 2
+        bad_err = capsys.readouterr().err
+        assert "https://" in bad_err
+        assert pair_phone.main(["--ntfy-token", "tk_bad token", "--no-adb", "--no-write-configs"]) == 2
+        assert "tk_bad" not in capsys.readouterr().err
+
+        # shared_prefs XML merge writes ntfy_server (trimmed) and ntfy_token.
+        test_key = "dtk_" + ("ef" * 32)
+        merged = pair_phone.merge_shared_prefs_xml(
+            None,
+            topic="priv-topic",
+            auth_key=test_key,
+            server=server_url,
+            ntfy_token=secret_tok,
+        )
+        root = ET.fromstring(merged)
+        strings = {el.get("name"): el.text for el in root.findall("string")}
+        assert strings["ntfy_server"] == "https://ntfy.private.example"
+        assert strings["ntfy_token"] == secret_tok
+
+        # ADB broadcast includes --es server and --es ntfy_token extras.
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(list(cmd))
+            if "broadcast" in cmd:
+                return type("Proc", (), {"returncode": 0, "stdout": f"result=-1, data=PAIRED:efef:12345678", "stderr": ""})()
+            return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        monkeypatch.setattr(pair_phone.subprocess, "run", fake_run)
+        monkeypatch.setattr(pair_phone, "find_adb_executable", lambda: "adb.exe")
+        monkeypatch.setattr(
+            pair_phone,
+            "list_adb_devices",
+            lambda _adb: [pair_phone.AdbDevice(serial="MOTO54", state="device")],
+        )
+
+        rc = pair_phone.main(
+            [
+                "--topic",
+                "priv-topic",
+                "--key",
+                test_key,
+                "--server",
+                server_url,
+                "--ntfy-token",
+                secret_tok,
+                "--configs",
+                str(cfg_path),
+            ]
+        )
+        assert rc == 0
+        b_cmd = next(c for c in cmds if "broadcast" in c)
+        assert "--es" in b_cmd and "server" in b_cmd and "https://ntfy.private.example" in b_cmd
+        assert "ntfy_token" in b_cmd and secret_tok in b_cmd
+
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        assert raw_cfg["notifications"]["ntfy_server"] == "https://ntfy.private.example"
+        assert raw_cfg["notifications"]["ntfy_token"] == secret_tok
+
+        out = capsys.readouterr().out
+        header_part, json_part = out.split("--- ONE-TIME FIREFOX EXTENSION IMPORT JSON", 1)
+        assert secret_tok not in header_part
+        assert "Auth Token:  configured (hidden)" in header_part
+        assert "https://ntfy.private.example" in header_part
+        json_line = next(line.strip() for line in json_part.splitlines() if line.strip().startswith("{"))
+        pairing_obj = json.loads(json_line)
+        assert pairing_obj["server"] == "https://ntfy.private.example"
+        assert pairing_obj["ntfy_token"] == secret_tok

@@ -26,7 +26,7 @@ object NtfyOneShotPoller {
     ): String {
         val cleanServer = server.trim().trimEnd('/')
         require(CryptoAuth.isStrictHttpsUrl(cleanServer)) {
-            "ntfy poll server URL must use https://: $server"
+            "ntfy poll server URL must use https://: ${CryptoAuth.redactSecrets(server)}"
         }
         val cleanTopic = TopicSanitizer.sanitize(topic)
         val encodedTopic = URLEncoder.encode(cleanTopic, "UTF-8").replace("+", "%20")
@@ -37,11 +37,13 @@ object NtfyOneShotPoller {
     fun fetchPollLines(
         urlString: String,
         connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
-        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
+        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        ntfyToken: String = ""
     ): List<String> = fetchPollLinesWithOpener(
         urlString = urlString,
         connectTimeoutMs = connectTimeoutMs,
         readTimeoutMs = readTimeoutMs,
+        ntfyToken = ntfyToken,
         connectionOpener = null
     )
 
@@ -49,11 +51,13 @@ object NtfyOneShotPoller {
         urlString: String,
         connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        ntfyToken: String = "",
         connectionOpener: ((String) -> HttpURLConnection)? = null
     ): List<String> {
         require(CryptoAuth.isStrictHttpsUrl(urlString)) {
-            "Poller URL must use https://: $urlString"
+            "Poller URL must use https://: ${CryptoAuth.redactSecrets(urlString)}"
         }
+        val cleanToken = NtfyHttpHelper.normalizeBearerToken(ntfyToken)
         var conn: HttpURLConnection? = null
         return try {
             conn = (connectionOpener?.invoke(urlString)
@@ -65,6 +69,7 @@ object NtfyOneShotPoller {
                 setRequestProperty("Accept", "application/x-ndjson")
                 setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Cache-Control", "no-cache")
+                NtfyHttpHelper.applyBearerAuthHeader(this, cleanToken)
             }
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -98,6 +103,7 @@ object NtfyOneShotPoller {
         expectedTopic: String? = null,
         expectedChannel: String? = "ntfy-alert",
         requireContextBinding: Boolean? = null,
+        hasStoredAuthKey: Boolean = false,
         onVerifiedNonce: ((String) -> Unit)? = null
     ): List<NtfyAlarmPayload> {
         val triggered = mutableListOf<NtfyAlarmPayload>()
@@ -113,6 +119,7 @@ object NtfyOneShotPoller {
                 expectedTopic = expectedTopic,
                 expectedChannel = expectedChannel,
                 requireContextBinding = requireContextBinding,
+                hasStoredAuthKey = hasStoredAuthKey,
                 onVerifiedNonce = onVerifiedNonce
             ) ?: continue
             if (payload.id.isNotBlank() && seenIds != null) {
@@ -135,8 +142,10 @@ object NtfyOneShotPoller {
             return 0
         }
         val topic = AlarmPreferences.getTopic(appContext)
+        val server = AlarmPreferences.getNtfyServer(appContext)
+        val ntfyToken = AlarmPreferences.getNtfyToken(appContext)
         val pollUrl = buildPollUrl(
-            server = AlarmPreferences.DEFAULT_SERVER,
+            server = server,
             topic = topic,
             since = ListenerWatchdogPolicy.POLL_LOOKBACK_WINDOW
         )
@@ -144,7 +153,8 @@ object NtfyOneShotPoller {
             val lines = fetchPollLines(
                 urlString = pollUrl,
                 connectTimeoutMs = connectTimeoutMs,
-                readTimeoutMs = readTimeoutMs
+                readTimeoutMs = readTimeoutMs,
+                ntfyToken = ntfyToken
             )
             var triggeredCount = 0
             for (line in lines) {
@@ -163,7 +173,9 @@ object NtfyOneShotPoller {
             }
             triggeredCount
         } catch (e: Exception) {
-            Log.w(TAG, "One-shot ntfy poll failed ($pollUrl): ${e.message ?: e.javaClass.simpleName}")
+            val safeUrl = CryptoAuth.redactSecrets(pollUrl)
+            val safeMsg = CryptoAuth.redactSecrets(e.message ?: e.javaClass.simpleName)
+            Log.w(TAG, "One-shot ntfy poll failed ($safeUrl): $safeMsg")
             0
         }
     }

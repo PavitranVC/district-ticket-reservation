@@ -21,6 +21,7 @@ object ListenerWatchdogPolicy {
     const val SSE_READ_TIMEOUT_MS = 55_000
     const val SSE_CATCHUP_MAX_CLOCK_SKEW_MS = 12 * 60_000L
     const val RECONNECT_GAP_POLL_THRESHOLD_MS = 120_000L
+    const val RECOVERY_POLL_COOLDOWN_MS = 30_000L
     const val POLL_LOOKBACK_WINDOW = "15m"
     const val POLL_MAX_CLOCK_SKEW_MS = 16 * 60_000L
     const val TASK_REMOVED_ALARM_DELAY_MS = 2_000L
@@ -132,8 +133,17 @@ object ListenerWatchdogPolicy {
         startupRecoveryPollDone: Boolean,
         keepaliveAgeMs: Long?,
         startupPollThresholdMs: Long = 25_000L,
-        reconnectGapThresholdMs: Long = RECONNECT_GAP_POLL_THRESHOLD_MS
+        reconnectGapThresholdMs: Long = RECONNECT_GAP_POLL_THRESHOLD_MS,
+        lastRecoveryPollElapsedMs: Long = 0L,
+        nowElapsedMs: Long = 0L,
+        cooldownMs: Long = RECOVERY_POLL_COOLDOWN_MS
     ): Boolean {
+        if (lastRecoveryPollElapsedMs > 0L && nowElapsedMs > 0L) {
+            val elapsedSinceLastPoll = (nowElapsedMs - lastRecoveryPollElapsedMs).coerceAtLeast(0L)
+            if (elapsedSinceLastPoll < cooldownMs) {
+                return false
+            }
+        }
         if (!startupRecoveryPollDone) {
             return keepaliveAgeMs == null || keepaliveAgeMs >= startupPollThresholdMs
         }

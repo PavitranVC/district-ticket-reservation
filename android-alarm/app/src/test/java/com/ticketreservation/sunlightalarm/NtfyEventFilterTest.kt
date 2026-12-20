@@ -338,5 +338,21 @@ class NtfyEventFilterTest {
         val parsed = NtfyEventFilter.parseAndFilter(multiUrl)
         assertNotNull(parsed)
         assertEquals("https://www.district.in/checkout/real", parsed!!.clickUrl)
+
+        // One-shot poller forwards hasStoredAuthKey to fail closed on unsigned alerts
+        val polledFailClosed = NtfyOneShotPoller.parsePollLines(
+            lines = listOf(plainUrgent),
+            remotePin = "",
+            requireSignedAlerts = false,
+            hasStoredAuthKey = true
+        )
+        assertEquals(0, polledFailClosed.size)
+
+        val polledUnpaired = NtfyOneShotPoller.parsePollLines(
+            lines = listOf(plainUrgent),
+            remotePin = "",
+            requireSignedAlerts = false
+        )
+        assertEquals(1, polledUnpaired.size)
     }
 }

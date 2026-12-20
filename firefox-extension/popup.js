@@ -57,6 +57,7 @@
     patternFeedback: document.getElementById("patternFeedback"),
     ntfyTopic: document.getElementById("ntfyTopic"),
     ntfyServer: document.getElementById("ntfyServer"),
+    ntfyToken: document.getElementById("ntfyToken"),
     toggleTopicLockBtn: document.getElementById("toggleTopicLockBtn"),
     topicLockStatusText: document.getElementById("topicLockStatusText"),
     remoteControlEnabled: document.getElementById("remoteControlEnabled"),
@@ -238,6 +239,7 @@
       topicLocked: Boolean(currentConfig.topicLocked),
       ntfyTopic: els.ntfyTopic.disabled ? currentConfig.ntfyTopic : sanitizeNtfyTopic(els.ntfyTopic.value),
       ntfyServer: (els.ntfyServer.value.trim() || DEFAULT_CONFIG.ntfyServer).replace(/\/+$/, ""),
+      ntfyToken: els.ntfyToken ? els.ntfyToken.value.trim() : "",
       laptopChimeEnabled: els.laptopChimeEnabled ? Boolean(els.laptopChimeEnabled.checked) : DEFAULT_CONFIG.laptopChimeEnabled,
       telegramEnabled: els.telegramEnabled ? Boolean(els.telegramEnabled.checked) : false,
       telegramBotToken: els.telegramBotToken ? els.telegramBotToken.value.trim() : "",
@@ -312,6 +314,7 @@
     if (els.strictV2Only) els.strictV2Only.checked = Boolean(currentConfig.strictV2Only);
     els.ntfyTopic.value = currentConfig.ntfyTopic;
     els.ntfyServer.value = currentConfig.ntfyServer;
+    if (els.ntfyToken) els.ntfyToken.value = currentConfig.ntfyToken || "";
     if (els.laptopChimeEnabled) els.laptopChimeEnabled.checked = Boolean(currentConfig.laptopChimeEnabled);
     if (els.telegramEnabled) els.telegramEnabled.checked = Boolean(currentConfig.telegramEnabled);
     if (els.telegramBotToken) els.telegramBotToken.value = currentConfig.telegramBotToken;
@@ -488,6 +491,10 @@
     }
     if (!isStrictHttpsUrl(normalized.ntfyServer)) {
       return "ntfy Server must use https:// (insecure http:// is not allowed).";
+    }
+    // eslint-disable-next-line no-control-regex
+    if (raw && raw.ntfyToken && /[\s\x00-\x1f\x7f]/.test(String(raw.ntfyToken))) {
+      return "ntfy Bearer Token must not contain whitespace or control characters.";
     }
     if (normalized.discordEnabled && normalized.discordWebhookUrl && multiNotifier) {
       const dcBatch = multiNotifier.buildDiscordRequests(normalized, {});
@@ -679,6 +686,9 @@
     if (currentConfig.ntfyServer && currentConfig.ntfyServer !== DEFAULT_CONFIG.ntfyServer) {
       pairingObj.server = currentConfig.ntfyServer;
     }
+    if (currentConfig.ntfyToken) {
+      pairingObj.ntfy_token = currentConfig.ntfyToken;
+    }
     ephemeralPairingJson = JSON.stringify(pairingObj);
 
     try {
@@ -788,6 +798,12 @@
       currentConfig.ntfyServer = parsed.server;
       els.ntfyServer.value = parsed.server;
     }
+    if (Object.prototype.hasOwnProperty.call(parsed, "ntfyToken") && parsed.ntfyToken !== null) {
+      currentConfig.ntfyToken = parsed.ntfyToken;
+      if (els.ntfyToken) {
+        els.ntfyToken.value = parsed.ntfyToken;
+      }
+    }
     currentConfig = normalizeConfig(currentConfig);
     await browser.storage.local.set({ watcherConfig: currentConfig });
     await notifyBackgroundConfigUpdated(currentConfig);
@@ -840,6 +856,7 @@
       els.strictV2Only,
       els.ntfyTopic,
       els.ntfyServer,
+      els.ntfyToken,
       els.laptopChimeEnabled,
       els.telegramEnabled,
       els.telegramBotToken,
@@ -1085,6 +1102,9 @@
         }
         if (els.ntfyServer && document.activeElement !== els.ntfyServer && els.ntfyServer.value !== currentConfig.ntfyServer) {
           els.ntfyServer.value = currentConfig.ntfyServer;
+        }
+        if (els.ntfyToken && document.activeElement !== els.ntfyToken && els.ntfyToken.value !== (currentConfig.ntfyToken || "")) {
+          els.ntfyToken.value = currentConfig.ntfyToken || "";
         }
         if (els.strictV2Only) {
           els.strictV2Only.checked = Boolean(currentConfig.strictV2Only);

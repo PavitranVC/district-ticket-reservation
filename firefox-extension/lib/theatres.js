@@ -159,6 +159,7 @@
     topicLocked: false,
     ntfyServer: "https://ntfy.sh",
     ntfyTopic: "district-palazzo-dune3-chennai-alert",
+    ntfyToken: "",
     telegramEnabled: false,
     telegramBotToken: "",
     telegramChatId: "",
@@ -285,6 +286,13 @@
       .replace(/^-+|-+$/g, "");
   }
 
+  function isValidNtfyToken(raw) {
+    const clean = String(raw ?? "").trim();
+    if (!clean) return false;
+    // eslint-disable-next-line no-control-regex
+    return clean.length <= 512 && !/[\s\x00-\x1f\x7f]/.test(clean);
+  }
+
   function parsePreferredRows(raw) {
     if (raw === undefined || raw === null) return [];
     const rawItems = Array.isArray(raw) ? raw : [raw];
@@ -394,6 +402,8 @@
     const rawServer = String(merged.ntfyServer ?? "").trim().replace(/\/+$/, "");
     merged.ntfyServer = rawServer || DEFAULT_CONFIG.ntfyServer;
     merged.ntfyTopic = sanitizeNtfyTopic(merged.ntfyTopic);
+    const rawNtfyToken = String(merged.ntfyToken ?? "").trim();
+    merged.ntfyToken = rawNtfyToken && isValidNtfyToken(rawNtfyToken) ? rawNtfyToken : "";
 
     const hasBoolFlag = (key) => rawConfig && Object.prototype.hasOwnProperty.call(rawConfig, key);
     merged.telegramEnabled = parseBooleanFlag(
@@ -542,6 +552,7 @@
     isDistrictUrl,
     isLoopbackBridgeUrl,
     sanitizeNtfyTopic,
+    isValidNtfyToken,
     parsePreferredRows,
     normalizeConfig,
     getTheatresByRegion,

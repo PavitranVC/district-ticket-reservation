@@ -30,7 +30,9 @@
   function redactSecrets(value) {
     return String(value ?? "")
       .replace(/\/bot[^/\s?#]+/gi, "/bot<REDACTED>")
-      .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>");
+      .replace(/([?&](?:apikey|token|key|secret)=)[^&\s]+/gi, "$1<REDACTED>")
+      .replace(/Authorization:\s*Bearer\s+\S+/gi, "Authorization: Bearer <REDACTED>")
+      .replace(/\btk_[A-Za-z0-9_-]+/g, "<REDACTED_TOKEN>");
   }
 
   function fallbackHasAuthorityUserinfoOrBackslash(clean) {

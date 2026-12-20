@@ -495,6 +495,8 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Unpair") { _, _ ->
                 keyField.text?.clear()
                 AlarmPreferences.clearAuthKey(this)
+                AlarmPreferences.clearNtfyToken(this)
+                AlarmPreferences.clearNtfyServer(this)
                 refreshUi()
                 Toast.makeText(this, "Paired key cleared", Toast.LENGTH_SHORT).show()
             }
@@ -530,21 +532,31 @@ class MainActivity : AppCompatActivity() {
         val parsed = try {
             CryptoAuth.parsePairingPayload(rawText)
         } catch (e: Exception) {
-            val msg = e.message ?: "Invalid pairing QR/key"
+            val msg = CryptoAuth.redactSecrets(e.message ?: "Invalid pairing QR/key")
             remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
             remoteFeedbackText.text = "Pairing failed: $msg"
             Toast.makeText(this, "Pairing failed: $msg", Toast.LENGTH_LONG).show()
             return
         }
 
+        val previousServer = AlarmPreferences.getNtfyServer(this)
+        val serverChanged = parsed.server != null && !parsed.server.equals(previousServer, ignoreCase = true)
         try {
             AlarmPreferences.setAuthKey(this, parsed.key)
+            if (parsed.ntfyToken != null) {
+                AlarmPreferences.setNtfyToken(this, parsed.ntfyToken)
+            } else if (serverChanged) {
+                AlarmPreferences.clearNtfyToken(this)
+            }
         } catch (e: Exception) {
-            val msg = e.message ?: "Unable to store key securely in Android Keystore"
+            val msg = CryptoAuth.redactSecrets(e.message ?: "Unable to store credentials securely in Android Keystore")
             remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
             remoteFeedbackText.text = "Pairing failed: $msg"
             Toast.makeText(this, "Pairing failed: $msg", Toast.LENGTH_LONG).show()
             return
+        }
+        if (parsed.server != null) {
+            AlarmPreferences.setNtfyServer(this, parsed.server)
         }
         if (!parsed.topic.isNullOrBlank()) {
             val sanitized = AlarmPreferences.setTopic(this, parsed.topic)
@@ -561,27 +573,27 @@ class MainActivity : AppCompatActivity() {
 
         val fp = CryptoAuth.keyFingerprint(parsed.key)
         refreshUi()
-        val serverNote = parsed.server?.trim()?.trimEnd('/')
-        val hasCustomServer = !serverNote.isNullOrEmpty() && !serverNote.equals("https://ntfy.sh", ignoreCase = true)
-        if (hasCustomServer) {
-            remoteFeedbackText.setTextColor(Color.parseColor("#FBBF24"))
-            remoteFeedbackText.text =
-                "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix}). Note: custom server $serverNote is not yet supported on Android — listening on https://ntfy.sh."
-            Toast.makeText(
-                this,
-                "Paired (custom server $serverNote ignored; Android uses https://ntfy.sh)",
-                Toast.LENGTH_LONG
-            ).show()
+        val activeServer = AlarmPreferences.getNtfyServer(this)
+        val isCustomServer = !activeServer.equals(AlarmPreferences.DEFAULT_SERVER, ignoreCase = true)
+        val authBadge = if (AlarmPreferences.hasStoredNtfyToken(this)) " + Bearer auth" else ""
+        remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
+        remoteFeedbackText.text = if (isCustomServer) {
+            "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix}) • Server: $activeServer$authBadge"
         } else {
-            remoteFeedbackText.setTextColor(Color.parseColor("#34D399"))
-            remoteFeedbackText.text = "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix})"
-            Toast.makeText(this, "Paired Key: ${fp.masked}", Toast.LENGTH_SHORT).show()
+            "Paired via $sourceLabel: ${fp.masked} (SHA-256: ${fp.sha256Prefix})$authBadge"
         }
+        Toast.makeText(
+            this,
+            if (isCustomServer) "Paired Key: ${fp.masked} ($activeServer)" else "Paired Key: ${fp.masked}",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun sendRemoteCommand(cmd: String) {
         saveTopicInputToPrefs()
         val authKey = AlarmPreferences.getAuthKey(this)
+        val server = AlarmPreferences.getNtfyServer(this)
+        val ntfyToken = AlarmPreferences.getNtfyToken(this)
         val commandTopic = AlarmPreferences.getCommandTopic(this)
         remoteTopicHint.text = "Command topic: $commandTopic"
 
@@ -596,10 +608,11 @@ class MainActivity : AppCompatActivity() {
         remoteFeedbackText.text = "Sending encrypted $cmd to $commandTopic..."
 
         RemoteCommandSender.sendCommandAsync(
-            server = AlarmPreferences.DEFAULT_SERVER,
+            server = server,
             commandTopic = commandTopic,
             cmd = cmd,
-            pin = authKey
+            pin = authKey,
+            ntfyToken = ntfyToken
         ) { result ->
             runOnUiThread {
                 if (isFinishing || isDestroyed || reqId != remoteReqSeq) return@runOnUiThread
@@ -608,7 +621,7 @@ class MainActivity : AppCompatActivity() {
                     remoteFeedbackText.text = "Sent ${result.command} (AES-256-GCM) to ${result.commandTopic}"
                 } else {
                     remoteFeedbackText.setTextColor(Color.parseColor("#F87171"))
-                    remoteFeedbackText.text = "Failed (${result.command}): ${result.message}"
+                    remoteFeedbackText.text = "Failed (${result.command}): ${CryptoAuth.redactSecrets(result.message)}"
                 }
             }
         }

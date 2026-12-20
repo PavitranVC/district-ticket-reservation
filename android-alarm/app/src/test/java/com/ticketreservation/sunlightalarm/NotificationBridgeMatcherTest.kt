@@ -119,4 +119,65 @@ class NotificationBridgeMatcherTest {
         assertNotNull(mixedMatch)
         org.junit.Assert.assertEquals("https://www.district.in/checkout/real", mixedMatch!!.checkoutUrl)
     }
+
+    @Test
+    fun casualCaptchaIsIgnoredUnlessCompoundPhraseOrAllowlistedBotSender() {
+        // Casual mentions on Discord / Telegram / ntfy must NOT fire false alarms
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "com.discord",
+                    title = "General Chat",
+                    text = "This website has the worst captcha ever"
+                )
+            )
+        )
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "org.telegram.messenger",
+                    title = "Friends",
+                    text = "Did you get a captcha on login?"
+                )
+            )
+        )
+        assertNull(
+            NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "com.discord",
+                    title = "District Ticket Watcher",
+                    text = "CAPTCHA detected — please look at PC"
+                )
+            )
+        )
+
+        // Compound phrases trigger CAPTCHA alert across watched apps
+        for (phrase in listOf(
+            "CAPTCHA / Verification needed (Extension)",
+            "Please verify you are human to continue",
+            "Cloudflare Turnstile challenge active",
+            "Please solve captcha in Firefox"
+        )) {
+            val match = NotificationBridgeMatcher.match(
+                NotificationBridgeInput(
+                    packageName = "com.discord",
+                    title = "District Ticket Watcher",
+                    text = phrase
+                )
+            )
+            assertNotNull("Expected match for: $phrase", match)
+            org.junit.Assert.assertEquals("CAPTCHA", match!!.matchedMarker)
+        }
+
+        // Allowlisted bot sender Dune3TicketBot triggers even on bare captcha text
+        val botMatch = NotificationBridgeMatcher.match(
+            NotificationBridgeInput(
+                packageName = "org.telegram.messenger",
+                title = "@Dune3TicketBot",
+                text = "Captcha required right now"
+            )
+        )
+        assertNotNull(botMatch)
+        org.junit.Assert.assertEquals("CAPTCHA", botMatch!!.matchedMarker)
+    }
 }

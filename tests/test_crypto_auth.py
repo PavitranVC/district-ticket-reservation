@@ -478,3 +478,45 @@ class TestSignedNotifierPayloads:
         assert verified_v2.valid is True
         clear_key_cache()
         assert len(crypto_auth._SUBKEY_V2_CACHE) == 0
+
+    def test_pairing_payload_ntfy_token_variants_and_validation(self) -> None:
+        p_snake = parse_pairing_payload(
+            json.dumps(
+                {
+                    "v": 2,
+                    "topic": "priv-topic",
+                    "key": TEST_MASTER_KEY,
+                    "server": "https://ntfy.example.com/",
+                    "ntfy_token": "  tk_abc123_XYZ-9  ",
+                }
+            )
+        )
+        assert p_snake["server"] == "https://ntfy.example.com"
+        assert p_snake["ntfy_token"] == "tk_abc123_XYZ-9"
+
+        p_camel = parse_pairing_payload(
+            json.dumps(
+                {
+                    "v": 2,
+                    "topic": "priv-topic",
+                    "key": TEST_MASTER_KEY,
+                    "ntfyToken": "tk_camelCase_42",
+                }
+            )
+        )
+        assert p_camel["ntfy_token"] == "tk_camelCase_42"
+
+        assert parse_pairing_payload(TEST_MASTER_KEY)["ntfy_token"] is None
+
+        # Whitespace/CRLF rejected without leaking the secret token in exception text.
+        secret_bad = "tk_leakme\r\nX-Evil: 1"
+        with pytest.raises(ValueError, match="whitespace") as exc_info:
+            parse_pairing_payload(
+                json.dumps({"v": 2, "topic": "t", "key": TEST_MASTER_KEY, "ntfy_token": secret_bad})
+            )
+        assert "tk_leakme" not in str(exc_info.value)
+
+        with pytest.raises(ValueError, match="string"):
+            parse_pairing_payload(
+                json.dumps({"v": 2, "topic": "t", "key": TEST_MASTER_KEY, "ntfy_token": 12345})
+            )

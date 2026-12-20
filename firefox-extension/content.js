@@ -35,6 +35,8 @@
   const CHECKOUT_URL_RE = /(?:^|\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\/|$|\?)/i;
   const NON_CHECKOUT_PATH_RE = /\/(?:seat-layout|movies)\//i;
   const CHECKOUT_UI_RE = /(?:order\s+summary|payment\s+options|complete\s+(?:your\s+)?booking|pay\s*₹|proceed\s+to\s+pay|time\s+left\s+to\s+complete)/i;
+  const SKIP_TEXT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT"]);
+  const MAX_FALLBACK_SHOWTIME_CANDIDATES = 3;
   const MUTATION_COALESCE_MS = 16;
 
   let stepBusy = false;
@@ -133,6 +135,99 @@
     return String(text || "").replace(/\s+/g, " ").trim();
   }
 
+  function pushTextChunk(parts, rawChunk, splitLines, state, maxChars) {
+    const raw = String(rawChunk ?? "");
+    if (!raw) return false;
+    if (splitLines) {
+      const lines = raw.split(/\n+/);
+      for (const line of lines) {
+        const cleaned = cleanSpace(line);
+        if (!cleaned) continue;
+        state.totalLen += (parts.length > 0 ? 1 : 0) + cleaned.length;
+        parts.push(cleaned);
+        if (maxChars > 0 && state.totalLen >= maxChars) return true;
+      }
+      return false;
+    }
+    const cleaned = cleanSpace(raw);
+    if (!cleaned) return false;
+    state.totalLen += (parts.length > 0 ? 1 : 0) + cleaned.length;
+    parts.push(cleaned);
+    return maxChars > 0 && state.totalLen >= maxChars;
+  }
+
+  function collectTextParts(el, { splitLines = false, maxChars = 0 } = {}) {
+    if (!el) return [];
+    const parts = [];
+    const state = { totalLen: 0 };
+
+    if (el.nodeType === 3) {
+      pushTextChunk(parts, el.nodeValue !== undefined ? el.nodeValue : el.textContent, splitLines, state, maxChars);
+      return parts;
+    }
+    if (el.nodeType === 1 && SKIP_TEXT_TAGS.has(String(el.tagName || "").toUpperCase())) {
+      return parts;
+    }
+
+    if (el.childNodes && typeof el.childNodes.length === "number") {
+      const stack = [];
+      for (let i = el.childNodes.length - 1; i >= 0; i--) {
+        stack.push(el.childNodes[i]);
+      }
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node) continue;
+        const nt = node.nodeType;
+        if (nt === 3) {
+          const val = node.nodeValue !== undefined ? node.nodeValue : node.textContent;
+          if (pushTextChunk(parts, val, splitLines, state, maxChars)) {
+            break;
+          }
+        } else if (nt === 1) {
+          const tag = String(node.tagName || "").toUpperCase();
+          if (SKIP_TEXT_TAGS.has(tag)) continue;
+          const children = node.childNodes;
+          if (children && typeof children.length === "number") {
+            for (let i = children.length - 1; i >= 0; i--) {
+              stack.push(children[i]);
+            }
+          }
+        }
+      }
+      return parts;
+    }
+
+    // Minimal Node mock fallback when childNodes is not implemented
+    if (Array.isArray(el.children) && el.children.length > 0) {
+      const own = String(el.innerText || el.textContent || "");
+      if (cleanSpace(own)) {
+        pushTextChunk(parts, own, splitLines, state, maxChars);
+        return parts;
+      }
+      for (const ch of el.children) {
+        const childParts = collectTextParts(ch, {
+          splitLines,
+          maxChars: maxChars > 0 ? Math.max(1, maxChars - state.totalLen) : 0
+        });
+        for (const cp of childParts) {
+          state.totalLen += (parts.length > 0 ? 1 : 0) + cp.length;
+          parts.push(cp);
+          if (maxChars > 0 && state.totalLen >= maxChars) {
+            return parts;
+          }
+        }
+      }
+      return parts;
+    }
+
+    pushTextChunk(parts, el.innerText || el.textContent || "", splitLines, state, maxChars);
+    return parts;
+  }
+
+  function joinText(el, maxChars = 0) {
+    return collectTextParts(el, { splitLines: false, maxChars }).join(" ");
+  }
+
   function safeResolveUrl(rawHref) {
     const clean = String(rawHref || "").trim();
     if (!clean) return null;
@@ -164,7 +259,7 @@
 
   function detectCaptchaOrBlock() {
     const title = (document.title || "").toLowerCase();
-    const bodyText = (document.body ? document.body.innerText : "").slice(0, 4000).toLowerCase();
+    const bodyText = joinText(document.body, 4000).slice(0, 4000).toLowerCase();
     const url = (window.location.href || "").toLowerCase();
 
     if (title.includes("access denied") || bodyText.includes("errors.edgesuite.net") || bodyText.includes("reference #")) {
@@ -198,7 +293,7 @@
   }
 
   function detectTransientPageError() {
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "").toLowerCase();
+    const bodyText = joinText(document.body).toLowerCase();
     const title = cleanSpace(document.title || "").toLowerCase();
     const combined = `${title} ${bodyText}`.trim();
     if (/\b(429\s*too\s*many\s*requests|too\s*many\s*requests|rate\s*limit(?:ed|\s+exceeded)|403\s*forbidden)\b/i.test(combined)) {
@@ -226,7 +321,8 @@
     const candidates = [];
     const nodes = document.querySelectorAll("div, span, p, time, strong, b, small, label, h1, h2, h3, h4");
     for (const el of nodes) {
-      const text = cleanSpace(el.innerText || el.textContent);
+      if (el.childNodes && typeof el.textContent === "string" && !MMSS_FAST_RE.test(el.textContent)) continue;
+      const text = joinText(el, 205);
       if (!text || text.length > 200 || !MMSS_FAST_RE.test(text)) continue;
       if (!isVisible(el)) continue;
       candidates.push({ el, text });
@@ -241,7 +337,7 @@
     }
 
     if (document.body) {
-      const bodyText = cleanSpace(document.body.innerText || document.body.textContent);
+      const bodyText = joinText(document.body);
       if (bodyText) {
         return holdHygiene.parseHoldCountdownSeconds(bodyText);
       }
@@ -261,7 +357,7 @@
     }
 
     const url = window.location.href || "";
-    const bodyText = cleanSpace(document.body ? (document.body.innerText || document.body.textContent || "") : "");
+    const bodyText = joinText(document.body);
     const detectedHoldSeconds = extractCheckoutHoldSeconds();
     const evaluated = holdHygiene.evaluateCheckoutHoldState({
       url,
@@ -287,7 +383,7 @@
       if (!href.includes("-MV")) continue;
       const imgAlt = a.querySelector("img[alt]") ? a.querySelector("img[alt]").getAttribute("alt") : "";
       const candidateText = cleanSpace(
-        [a.innerText, a.getAttribute("aria-label"), imgAlt].filter(Boolean).join(" ")
+        [joinText(a), a.getAttribute("aria-label"), imgAlt].filter(Boolean).join(" ")
       );
       if (
         matcher.matchMovieTitle(candidateText, config.movieNames) ||
@@ -331,7 +427,7 @@
     const currentUrl = window.location.href || "";
 
     outerNodes.forEach((el, idx) => {
-      const text = cleanSpace(el.innerText || el.textContent || el.getAttribute("data-date"));
+      const text = joinText(el) || cleanSpace(el.getAttribute("data-date"));
       const href = el.getAttribute("href") || "";
       const cls = typeof el.className === "string" ? el.className : "";
       const key = `${text}::${href}`;
@@ -379,7 +475,8 @@
     }
 
     const rawRows = Array.from(document.querySelectorAll("li, section, div")).filter((el) => {
-      const txt = el.innerText || "";
+      if (el.childNodes && typeof el.textContent === "string" && el.textContent.length <= 15) return false;
+      const txt = joinText(el, 2205);
       if (txt.length <= 15 || txt.length >= 2200) return false;
       if (!TIME_TOKEN_RE.test(txt)) return false;
       const cinemaLinks = new Set(
@@ -412,18 +509,16 @@
     for (const sel of selectors) {
       const matches = Array.from(row.querySelectorAll(sel));
       for (const el of matches) {
-        if (TIME_TOKEN_RE.test(el.innerText || "")) continue;
-        const txt = cleanSpace(el.innerText);
-        if (txt && !/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
+        const txt = joinText(el);
+        if (!txt || TIME_TOKEN_RE.test(txt)) continue;
+        if (!/^(info|directions|m-ticket|cancel)$/i.test(txt)) {
           return txt;
         }
       }
     }
 
     const imgAlt = cleanSpace(row.querySelector("img[alt]")?.getAttribute("alt"));
-    const lines = String(row.innerText || "")
-      .split(/\n+/)
-      .map((l) => cleanSpace(l))
+    const lines = collectTextParts(row, { splitLines: true })
       .filter((l) => l && !TIME_TOKEN_RE.test(l) && !/^(info|m-ticket|food|cancel)/i.test(l));
     return lines[0] || imgAlt || "";
   }
@@ -434,14 +529,14 @@
     );
     if (blocks.length === 0) {
       blocks = Array.from(row.querySelectorAll('[role="button"], button, a')).filter((el) => {
-        const txt = cleanSpace(el.innerText);
+        const txt = joinText(el);
         const matches = txt.match(TIME_TOKEN_GLOBAL_RE) || [];
         return matches.length === 1 && /^\d{1,2}:\d{2}\s*(AM|PM)/i.test(txt);
       });
     }
 
     const singleTimeBlocks = blocks.filter((el) => {
-      const txt = cleanSpace(el.innerText);
+      const txt = joinText(el);
       const matches = txt.match(TIME_TOKEN_GLOBAL_RE) || [];
       return matches.length === 1;
     });
@@ -464,7 +559,7 @@
     );
     for (const el of candidates) {
       if (el.closest(SESSION_ROW_SELECTOR)) continue;
-      const txt = cleanSpace(el.innerText);
+      const txt = joinText(el, 45);
       if (!txt || txt.length > 40 || TIME_TOKEN_RE.test(txt)) continue;
       const m = txt.match(CORE_FORMAT_TOKEN_RE);
       if (m) return m[1].toUpperCase().replace(/\s+/g, " ");
@@ -483,20 +578,20 @@
     }
 
     // Look for a format header inside the same theatre row directly preceding this block
-    const formatHeaders = Array.from(
-      row.querySelectorAll('[class*="format" i], [class*="dimension" i], [class*="screenType" i], h4, h5, span, div, p')
-    ).filter((el) => {
-      if (el.contains(block) || TIME_TOKEN_RE.test(el.innerText || "")) return false;
-      const txt = cleanSpace(el.innerText);
-      return txt.length > 0 && txt.length <= 32 && CORE_FORMAT_TOKEN_RE.test(txt);
-    });
+    const formatHeaders = [];
+    for (const el of row.querySelectorAll('[class*="format" i], [class*="dimension" i], [class*="screenType" i], h4, h5, span, div, p')) {
+      if (el.contains(block)) continue;
+      const txt = joinText(el, 40);
+      if (!txt || txt.length > 32 || TIME_TOKEN_RE.test(txt) || !CORE_FORMAT_TOKEN_RE.test(txt)) continue;
+      formatHeaders.push({ el, txt });
+    }
 
     if (formatHeaders.length > 0) {
       let best = null;
       for (const hdr of formatHeaders) {
-        const rel = hdr.compareDocumentPosition(block);
+        const rel = hdr.el.compareDocumentPosition(block);
         if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
-          best = cleanSpace(hdr.innerText);
+          best = hdr.txt;
         }
       }
       if (best) return best;
@@ -520,9 +615,10 @@
     return out.join(" ");
   }
 
-  function resolveFormatText(block, row, timeMatch, activeFormatPill) {
+  function resolveFormatText(block, row, timeMatch, activeFormatPill, precomputedText = null) {
+    const baseText = precomputedText !== null ? precomputedText : joinText(block);
     const rawWithoutTime = dedupeFormatTokens(
-      cleanSpace(block.innerText).replace(timeMatch[0], "").replace(STATUS_NOISE_RE, "")
+      baseText.replace(timeMatch[0], "").replace(STATUS_NOISE_RE, "")
     );
     if (CORE_FORMAT_TOKEN_RE.test(rawWithoutTime)) {
       return rawWithoutTime;
@@ -575,12 +671,12 @@
         if (seenBlocks.has(block)) continue;
         seenBlocks.add(block);
 
-        const rawText = cleanSpace(block.innerText);
+        const rawText = joinText(block);
         const timeMatch = rawText.match(TIME_TOKEN_RE);
         if (!timeMatch) continue;
 
         const timeText = timeMatch[1].toUpperCase();
-        const formatText = resolveFormatText(block, row, timeMatch, activeFormatPill);
+        const formatText = resolveFormatText(block, row, timeMatch, activeFormatPill, rawText);
         const anchor = block.tagName.toLowerCase() === "a" ? block : block.querySelector("a[href]");
 
         pendingWrites.push({ el: block, idx: String(showIdx) });
@@ -607,10 +703,10 @@
   function detectScreenBounds() {
     const screenKeywords = /screen\s*(this\s*way|here)?/i;
     const screenCandidates = Array.from(document.querySelectorAll("div, span, p, text, svg, header, footer")).filter((el) => {
-      if (!isVisible(el)) return false;
-      const txt = cleanSpace(el.innerText || el.textContent);
+      const txt = joinText(el, 50);
       if (!txt || txt.length > 45) return false;
-      return screenKeywords.test(txt) || /all\s*eyes\s*this\s*way/i.test(txt);
+      if (!(screenKeywords.test(txt) || /all\s*eyes\s*this\s*way/i.test(txt))) return false;
+      return isVisible(el);
     });
     if (screenCandidates.length === 0) return null;
 
@@ -636,7 +732,7 @@
 
     mapRoot.querySelectorAll("h1, h2, h3, h4, h5, p, span, div").forEach((el) => {
       if (el.children.length > 3) return;
-      const txt = cleanSpace(el.innerText || el.textContent);
+      const txt = joinText(el, 85);
       if (!txt || txt.length > 75 || !tierHeaderRegex.test(txt)) return;
       if (/^(available|selected|booked|sold|occupied)$/i.test(txt)) return;
       if (el.closest('[class*="seatDiv" i], [class*="legend" i], [class*="headerWrap" i]')) return;
@@ -737,7 +833,7 @@
       "";
 
     const labelChild = el.querySelector("label");
-    const textLabel = cleanSpace((labelChild ? labelChild.innerText : el.innerText) || el.textContent);
+    const textLabel = joinText(labelChild || el);
     const classStr = typeof el.className === "string" ? el.className : (el.getAttribute("class") || "");
     const disabledAttr =
       el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true" || el.getAttribute("data-disabled") === "true";
@@ -776,7 +872,7 @@
     if (!rowLabel) {
       const li = el.closest("li");
       const rowNameEl = li ? li.querySelector('[class*="seatName" i], [class*="row-name" i], [class*="rowLabel" i]') : null;
-      if (rowNameEl) rowLabel = cleanSpace(rowNameEl.innerText).toUpperCase();
+      if (rowNameEl) rowLabel = joinText(rowNameEl).toUpperCase();
     }
     if (!rowLabel) {
       const m = (textLabel || dataSeat).match(/^([A-Za-z]{1,2})[-:]?\d{1,3}$/);
@@ -852,12 +948,12 @@
       document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="popup" i], [class*="drawer" i]')
     );
     for (const dlg of dialogs) {
-      if (isVisible(dlg) && promptRegex.test(dlg.innerText || "")) {
+      if (promptRegex.test(joinText(dlg)) && isVisible(dlg)) {
         return dlg;
       }
     }
     if (
-      promptRegex.test(document.body?.innerText || "") &&
+      promptRegex.test(joinText(document.body)) &&
       !document.querySelector(SEAT_NODE_SELECTOR)
     ) {
       return document.body;
@@ -871,7 +967,7 @@
 
     const targetNum = String(seatCount);
     const numBtn = Array.from(scope.querySelectorAll('button, [role="button"], li, span')).find(
-      (el) => isVisible(el) && cleanSpace(el.innerText) === targetNum
+      (el) => joinText(el) === targetNum && isVisible(el)
     );
     if (numBtn) {
       numBtn.click();
@@ -879,16 +975,16 @@
         if (!findSeatCountModal() || document.querySelector(SEAT_NODE_SELECTOR)) return true;
         return Array.from(scope.querySelectorAll('button, [role="button"]')).find(
           (el) =>
-            isVisible(el) &&
-            /^(select seats|proceed|continue|confirm)$/i.test(cleanSpace(el.innerText)) &&
+            /^(select seats|proceed|continue|confirm)$/i.test(joinText(el)) &&
             !el.hasAttribute("disabled") &&
-            el.getAttribute("aria-disabled") !== "true"
+            el.getAttribute("aria-disabled") !== "true" &&
+            isVisible(el)
         );
       }, 500, 50);
     }
 
     const proceedBtn = Array.from(scope.querySelectorAll('button, [role="button"]')).find(
-      (el) => isVisible(el) && /^(select seats|proceed|continue|confirm)$/i.test(cleanSpace(el.innerText))
+      (el) => /^(select seats|proceed|continue|confirm)$/i.test(joinText(el)) && isVisible(el)
     );
     if (proceedBtn) {
       proceedBtn.click();
@@ -950,14 +1046,12 @@
     const proceedBtn = await waitFor(() => {
       const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
       return btns.find((b) => {
+        const txt = joinText(b);
+        if (!txt) return false;
+        if (!/\b(proceed|book|continue)\b/i.test(txt) || /pay|upi|card|wallet|netbanking/i.test(txt)) return false;
         if (!isVisible(b)) return false;
         const style = window.getComputedStyle(b);
-        if (style.pointerEvents === "none" || b.hasAttribute("disabled") || b.getAttribute("aria-disabled") === "true") {
-          return false;
-        }
-        const txt = cleanSpace(b.innerText);
-        if (!txt) return false;
-        return /\b(proceed|book|continue)\b/i.test(txt) && !/pay|upi|card|wallet|netbanking/i.test(txt);
+        return style.pointerEvents !== "none" && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true";
       });
     }, 5000, 50);
 
@@ -973,7 +1067,7 @@
         if (captcha) return { captcha };
 
         const url = window.location.href || "";
-        const text = (document.body?.innerText || "").toLowerCase();
+        const text = joinText(document.body).toLowerCase();
         if (/log\s*in\s*or\s*sign\s*up|send otp via/i.test(text)) {
           return { loginRequired: true };
         }
@@ -988,10 +1082,11 @@
         const hasHoldTimer = onSeatLayout && holdHygiene.parseHoldCountdownSeconds(text) !== null;
         const hasCheckoutUi = CHECKOUT_UI_RE.test(text) && (!onSeatLayout || hasHoldTimer);
         const acceptOrSkip = Array.from(document.querySelectorAll("button")).find((b) => {
-          if (clickedInterstitials.has(b) || !isVisible(b)) return false;
-          const t = cleanSpace(b.innerText).toLowerCase();
+          if (clickedInterstitials.has(b)) return false;
+          const t = joinText(b).toLowerCase();
           if (/pay|upi|card|wallet|netbanking|confirm payment|place order/.test(t)) return false;
-          return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
+          if (!/^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t)) return false;
+          return isVisible(b);
         });
 
         if ((isCheckoutUrl || hasCheckoutUi) && !acceptOrSkip) {
@@ -1107,7 +1202,7 @@
     const pillCandidates = Array.from(
       document.querySelectorAll('button, [role="tab"], [role="button"], li, span')
     ).filter((el) => {
-      const txt = cleanSpace(el.innerText);
+      const txt = joinText(el, 45);
       if (!txt || txt.length > 35 || TIME_TOKEN_RE.test(txt)) return false;
       if (!CORE_FORMAT_TOKEN_RE.test(txt)) return false;
       const cls = typeof el.className === "string" ? el.className : "";
@@ -1124,7 +1219,7 @@
     const targetPill = pillCandidates[0];
     const getSessionsSignature = () =>
       Array.from(document.querySelectorAll(SESSION_ROW_SELECTOR))
-        .map((r) => r.innerText || "")
+        .map((r) => joinText(r))
         .join("|");
     const prevSignature = getSessionsSignature();
 
@@ -1227,7 +1322,7 @@
       return { status: "NOT_OPEN_YET", detail: "Movie not listed on District yet" };
     }
 
-    const h1Text = cleanSpace(document.querySelector("h1")?.innerText || document.title || "");
+    const h1Text = joinText(document.querySelector("h1")) || cleanSpace(document.title || "");
     let dates = extractDates();
     if (dates.length === 0) {
       if (softRefresh) {
@@ -1248,7 +1343,7 @@
       if (tabEl) {
         const getSessionSig = () =>
           Array.from(document.querySelectorAll(`${SESSION_ROW_SELECTOR}, [data-time-selection]`))
-            .map((el) => el.innerText || "")
+            .map((el) => joinText(el))
             .join("|");
         const prevSig = getSessionSig();
         tabEl.click();
@@ -1340,8 +1435,9 @@
     const patternData = buildPatternObservation(h1Text, dates, matchedDate.text, candidates);
 
     const bestShow = ranked[0].candidate;
+    const movieName = h1Text || matcher.parseCommaList(config.movieNames)[0] || "Ticket";
     const showMeta = {
-      movie: h1Text || matcher.parseCommaList(config.movieNames)[0] || "Ticket",
+      movie: movieName,
       theatre: bestShow.theatre_name,
       dateLabel: matchedDate.text,
       showtime: bestShow.time_text,
@@ -1353,34 +1449,77 @@
       return { status: "NOT_OPEN_YET", detail: "Matched showtime element vanished before click", patternData };
     }
 
+    const resolveSafeShowHref = (rawCandidateHref) => {
+      const trimmed = String(rawCandidateHref || "").trim();
+      const lower = trimmed.toLowerCase();
+      if (
+        !trimmed ||
+        lower.startsWith("#") ||
+        lower.startsWith("javascript:") ||
+        lower.startsWith("data:") ||
+        lower.startsWith("vbscript:")
+      ) {
+        return null;
+      }
+      const resolved = safeResolveUrl(trimmed);
+      if (!resolved) return null;
+      if (theatresMod && typeof theatresMod.isDistrictUrl === "function" && !theatresMod.isDistrictUrl(resolved)) {
+        return null;
+      }
+      return resolved;
+    };
+
+    const buildFallbackCandidates = (primaryUrl = "") => {
+      const maxFallbacks = Math.max(0, MAX_FALLBACK_SHOWTIME_CANDIDATES - 1);
+      const seenUrls = new Set();
+      if (primaryUrl) seenUrls.add(primaryUrl);
+      const out = [];
+      for (let i = 1; i < ranked.length && out.length < maxFallbacks; i++) {
+        const cand = ranked[i].candidate;
+        let rawCandHref = cand.href || "";
+        if (!rawCandHref) {
+          const candEl = document.querySelector(`[data-ext-show-idx="${cand.dom_index}"]`);
+          const candAnchor = candEl ? (candEl.tagName.toLowerCase() === "a" ? candEl : candEl.querySelector("a[href]")) : null;
+          rawCandHref = candAnchor ? candAnchor.getAttribute("href") : "";
+        }
+        const safeUrl = resolveSafeShowHref(rawCandHref);
+        if (!safeUrl || seenUrls.has(safeUrl)) continue;
+        seenUrls.add(safeUrl);
+        out.push({
+          url: safeUrl,
+          showMeta: {
+            movie: movieName,
+            theatre: cand.theatre_name,
+            dateLabel: matchedDate.text,
+            showtime: cand.time_text,
+            format: cand.format_text || config.showFormat
+          }
+        });
+      }
+      return out;
+    };
+
     const anchor = showEl.tagName.toLowerCase() === "a" ? showEl : showEl.querySelector("a[href]");
     const rawHref = anchor ? anchor.getAttribute("href") : "";
-    const rawHrefLower = String(rawHref || "").trim().toLowerCase();
-    if (
-      rawHref &&
-      !rawHrefLower.startsWith("#") &&
-      !rawHrefLower.startsWith("javascript:") &&
-      !rawHrefLower.startsWith("data:") &&
-      !rawHrefLower.startsWith("vbscript:")
-    ) {
-      const targetUrl = safeResolveUrl(rawHref);
-      if (targetUrl) {
-        return {
-          status: "SEAT_MAP_NAVIGATING",
-          url: targetUrl,
-          showMeta,
-          patternData
-        };
-      }
+    const targetUrl = resolveSafeShowHref(rawHref);
+    const fallbackCandidates = buildFallbackCandidates(targetUrl || "");
+    if (targetUrl) {
+      return {
+        status: "SEAT_MAP_NAVIGATING",
+        url: targetUrl,
+        showMeta,
+        fallbackCandidates,
+        patternData
+      };
     }
 
+    const preClickUrl = window.location.href;
     try {
-      await browser.runtime.sendMessage({ type: "SHOWTIME_CLICKED", showMeta });
+      await browser.runtime.sendMessage({ type: "SHOWTIME_CLICKED", showMeta, preClickUrl });
     } catch (err) {
       console.warn("[DistrictWatcher] Failed to notify background of SHOWTIME_CLICKED:", err);
     }
 
-    const preClickUrl = window.location.href;
     showEl.scrollIntoView({ behavior: "instant", block: "center" });
     showEl.click();
 
@@ -1397,6 +1536,9 @@
     const seatOutcome = await completeSeatSelectionAndCheckout(config, showMeta);
     if (seatOutcome && typeof seatOutcome === "object") {
       seatOutcome.patternData = patternData;
+      if (seatOutcome.status === "NO_ACCEPTABLE_SEATS" && fallbackCandidates.length > 0) {
+        seatOutcome.fallbackCandidates = fallbackCandidates;
+      }
     }
     return seatOutcome;
   }
@@ -1465,6 +1607,7 @@
 
   return {
     waitFor,
+    joinText,
     detectCaptchaOrBlock,
     detectTransientPageError,
     extractCheckoutHoldSeconds,

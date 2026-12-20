@@ -26,9 +26,9 @@
 - **PQC Agility:** `PROVIDERS` registry includes `"ML-DSA-65"` and `"ML-KEM-768+AES-256-GCM"` stubs for future drop-in replacement.
 
 ## Pairing & At-Rest Storage
-- **ntfy.sh Headers:** Generic only (`Title: "Encrypted Ticket Alert"` / `"Encrypted Remote Command"`, `Tags: "lock"`, no `Click` header); all metadata/URLs live inside `ct`.
-- **Android Keystore (`KeystoreHelper.kt`):** Hardware-backed `AES-256-GCM` (`KeyGenParameterSpec`) wraps `auth_key` in `SharedPreferences`; `FLAG_SECURE` active on pairing dialogs.
+- **ntfy Headers:** Generic only (`Title: "Encrypted Ticket Alert"` / `"Encrypted Remote Command"`, `Tags: "lock"`, no `Click` header); all metadata/URLs live inside `ct`. Custom `ntfy_server` instances enforce strict `https://` (default `https://ntfy.sh`) and send optional `ntfy_token` only via `Authorization: Bearer <token>` (never in URLs or plaintext logs).
+- **Android Keystore (`KeystoreHelper.kt`):** Hardware-backed `AES-256-GCM` (`KeyGenParameterSpec`) wraps `auth_key` (and `ntfy_token` when paired) in `SharedPreferences`; `FLAG_SECURE` active on pairing dialogs.
 - **Out-of-Band Transfer:**
-  - `firefox-extension/lib/qrcode.js`: Pure-JS local QR (`{"v":2,"topic":"...","key":"dtk_..."}`), auto-wipes canvas & memory in 30s.
-  - `pair_phone.py`: USB ADB provisioning via `AdbPairingReceiver` (debug-only) / `run-as` `shared_prefs` merge.
+  - `firefox-extension/lib/qrcode.js`: Pure-JS local QR (`{"v":2,"topic":"...","key":"dtk_...","server":"https://...","ntfy_token":"..."}` — `server` and `ntfy_token` omitted when default/unset), auto-wipes canvas & memory in 30s.
+  - `pair_phone.py`: USB ADB provisioning via `AdbPairingReceiver` (debug-only) / `run-as` `shared_prefs` merge (propagates `topic`, `key`, custom `ntfy_server`, and optional `ntfy_token` for cross-platform Bearer auth parity).
 - **UI Invariant:** Display only fingerprint `••••<last4> (SHA-256: <8-hex>)` post-pairing.

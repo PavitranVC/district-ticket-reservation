@@ -1080,4 +1080,415 @@ describe("background remote control SSE, pattern recording & Pattern Watch", () 
 
     controller.shutdown();
   });
+
+  it("retries up to 3 total showtimes on NO_ACCEPTABLE_SEATS, stops on SEAT_LOCKED, and skips untrusted fallbacks", async () => {
+    const cfg = {
+      ntfyTopic: "fallback-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    const visitedUrls = [];
+    const responses = [
+      { status: "NO_ACCEPTABLE_SEATS", detail: "Show 1 full" },
+      { status: "SEAT_LOCKED", movie: "Dune", theatre: "PVR Palazzo", showtime: "1:15 PM", seats: ["H10"], seatLabel: "H10", checkoutUrl: "https://www.district.in/checkout/fb1" },
+      { status: "NO_ACCEPTABLE_SEATS", detail: "Should never run" }
+    ];
+    let respIdx = 0;
+    env.fakeBrowser.tabs.update = async (id, patch) => {
+      if (patch && patch.url) {
+        visitedUrls.push(patch.url);
+        env.emitTabUpdated(id, { status: "loading", url: patch.url }, { id, url: patch.url, status: "loading" });
+        env.emitTabUpdated(id, { status: "complete", url: patch.url }, { id, url: patch.url, status: "complete" });
+      }
+      return { id, url: patch.url };
+    };
+    env.fakeBrowser.tabs.sendMessage = async (tabId, payload) => {
+      env.tabMessages.push({ tabId, payload });
+      if (payload && payload.type === "RUN_SEAT_STEP") {
+        return responses[respIdx++];
+      }
+      return { ok: true, played: true };
+    };
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    const lockOutcome = await controller.handleContentResult(
+      {
+        status: "SEAT_MAP_NAVIGATING",
+        url: "https://www.district.in/seat-layout/1",
+        showMeta: { showtime: "1:05 PM" },
+        fallbackCandidates: [
+          { url: "https://evil.example/seat-layout/bad", showMeta: { showtime: "1:10 PM" } },
+          { url: "https://www.district.in/seat-layout/2", showMeta: { showtime: "1:15 PM" } },
+          { url: "https://www.district.in/seat-layout/3", showMeta: { showtime: "1:25 PM" } }
+        ]
+      },
+      cfg,
+      7,
+      0,
+      "chennai",
+      0
+    );
+    assert.equal(lockOutcome.done, true);
+    assert.equal(controller.runtimeState.status, "HOLD_MONITORING");
+    assert.deepEqual(visitedUrls, [
+      "https://www.district.in/seat-layout/1",
+      "https://www.district.in/seat-layout/2"
+    ]);
+
+    // Also test inline NO_ACCEPTABLE_SEATS falling through all remaining valid candidates (max 2 fallbacks)
+    visitedUrls.length = 0;
+    responses.splice(
+      0,
+      responses.length,
+      { status: "NO_ACCEPTABLE_SEATS", detail: "fb1 full" },
+      { status: "NO_ACCEPTABLE_SEATS", detail: "fb2 full" },
+      { status: "NO_ACCEPTABLE_SEATS", detail: "fb3 should be capped" }
+    );
+    respIdx = 0;
+    const exhausted = await controller.handleContentResult(
+      {
+        status: "NO_ACCEPTABLE_SEATS",
+        detail: "inline primary full",
+        fallbackCandidates: [
+          { url: "https://www.district.in/seat-layout/fb-1", showMeta: { showtime: "1:15 PM" } },
+          { url: "https://www.district.in/seat-layout/fb-2", showMeta: { showtime: "1:25 PM" } },
+          { url: "https://www.district.in/seat-layout/fb-3", showMeta: { showtime: "1:35 PM" } }
+        ]
+      },
+      cfg,
+      7,
+      0,
+      "chennai",
+      0
+    );
+    assert.equal(exhausted.done, false);
+    assert.deepEqual(visitedUrls, [
+      "https://www.district.in/seat-layout/fb-1",
+      "https://www.district.in/seat-layout/fb-2"
+    ]);
+
+    controller.shutdown();
+  });
+
+  it("cancels activeLoadCancel immediately in stopWatcher() and shutdown(), and requires transition on stepErr", async () => {
+    const cfg = {
+      ntfyTopic: "cancel-topic",
+      ntfyServer: "https://ntfy.sh",
+      remoteControlEnabled: false,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    env.setAutoEmitTabEvents(false);
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: env.fakeFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout
+    });
+
+    await controller.init();
+    const pendingNav = controller.handleContentResult(
+      { status: "NAVIGATE", url: "https://www.district.in/movies/dune-MV207332?fromdate=2026-12-27" },
+      cfg,
+      7,
+      0,
+      "chennai",
+      0
+    );
+    await new Promise((r) => globalThis.setTimeout(r, 10));
+    assert.equal(env.tabUpdatedListeners.size, 1);
+    assert.equal(env.tabRemovedListeners.size, 1);
+    assert.equal(env.scheduledTimers.size, 1);
+
+    await controller.stopWatcher("Stopped", "Cancel pending load");
+    const stopNavRes = await pendingNav;
+    assert.equal(stopNavRes.done, true);
+    assert.equal(env.tabUpdatedListeners.size, 0);
+    assert.equal(env.tabRemovedListeners.size, 0);
+    assert.equal(env.scheduledTimers.size, 0);
+
+    // shutdown() also cancels pending tab-load waiters
+    const pendingNav2 = controller.handleContentResult(
+      { status: "NAVIGATE", url: "https://www.district.in/movies/dune-MV207332?fromdate=2026-12-28" },
+      cfg,
+      7,
+      1,
+      "chennai",
+      0
+    );
+    await new Promise((r) => globalThis.setTimeout(r, 10));
+    assert.equal(env.tabUpdatedListeners.size, 1);
+    controller.shutdown();
+    const shutdownNavRes = await pendingNav2;
+    assert.equal(shutdownNavRes.done, true);
+    assert.equal(env.tabUpdatedListeners.size, 0);
+    assert.equal(env.scheduledTimers.size, 0);
+
+    // stepErr with pendingShowMeta must NOT send RUN_SEAT_STEP on stale same-URL complete event
+    const stepEnv = createMockEnvironment({ watcherConfig: cfg });
+    stepEnv.setAutoEmitTabEvents(false);
+    let stepCtrl;
+    const seatMessages = [];
+    stepEnv.fakeBrowser.tabs.sendMessage = async (tabId, payload) => {
+      if (payload && payload.type === "RUN_POLL_STEP") {
+        await stepCtrl.handleRuntimeMessage({
+          type: "SHOWTIME_CLICKED",
+          showMeta: { showtime: "1:05 PM" },
+          preClickUrl: "https://www.district.in/movies/dune-MV207332"
+        });
+        throw new Error("Message manager disconnected");
+      }
+      if (payload && payload.type === "RUN_SEAT_STEP") {
+        seatMessages.push(payload);
+        return { status: "NOT_OPEN_YET", detail: "Seat map checked" };
+      }
+      return { ok: true };
+    };
+    stepCtrl = createWatcherController({
+      browser: stepEnv.fakeBrowser,
+      EventSource: stepEnv.FakeEventSource,
+      fetch: stepEnv.fakeFetch,
+      setTimeout: stepEnv.fakeSetTimeout,
+      clearTimeout: stepEnv.fakeClearTimeout
+    });
+    await stepCtrl.init();
+    await stepCtrl.startWatcher(cfg);
+    await new Promise((r) => globalThis.setTimeout(r, 10));
+    // First complete the initial movie page load
+    stepEnv.emitTabUpdated(7, { status: "loading" }, { id: 7 });
+    stepEnv.emitTabUpdated(
+      7,
+      { status: "complete", url: "https://www.district.in/movies/dune-MV207332" },
+      { id: 7, url: "https://www.district.in/movies/dune-MV207332" }
+    );
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+    // Now stuck waiting on transition after stepErr + pendingShowMeta
+    assert.equal(stepEnv.tabUpdatedListeners.size, 1);
+    assert.equal(seatMessages.length, 0);
+
+    // Stale complete event with same preClickUrl MUST be ignored
+    stepEnv.emitTabUpdated(
+      7,
+      { status: "complete", url: "https://www.district.in/movies/dune-MV207332" },
+      { id: 7, url: "https://www.district.in/movies/dune-MV207332" }
+    );
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+    assert.equal(seatMessages.length, 0);
+
+    // URL change + complete resolves and triggers RUN_SEAT_STEP
+    stepEnv.emitTabUpdated(
+      7,
+      { url: "https://www.district.in/seat-layout/999" },
+      { id: 7, url: "https://www.district.in/seat-layout/999" }
+    );
+    stepEnv.emitTabUpdated(
+      7,
+      { status: "complete", url: "https://www.district.in/seat-layout/999" },
+      { id: 7, url: "https://www.district.in/seat-layout/999" }
+    );
+    await new Promise((r) => globalThis.setTimeout(r, 20));
+    assert.equal(seatMessages.length, 1);
+    stepCtrl.shutdown();
+  });
+
+  it("uses authenticated fetch() SSE streaming with Bearer auth when ntfyToken is set, parses split chunks, redacts token errors, and aborts on shutdown", async () => {
+    const fixedNow = 1797300000000;
+    const token = "tk_superSecretNtfyToken_99";
+    const cfg = {
+      ntfyTopic: "priv-topic",
+      ntfyServer: "https://ntfy.private.example",
+      ntfyToken: token,
+      remoteControlEnabled: true,
+      authKey: TEST_MASTER_KEY
+    };
+    const env = createMockEnvironment({ watcherConfig: cfg });
+    const encoder = new TextEncoder();
+    const sseRequests = [];
+    const publishRequests = [];
+    let activeAbortSignal = null;
+    let streamController = null;
+    let failNextSseWith401 = false;
+
+    const customFetch = async (url, opts) => {
+      if (opts && opts.method === "POST") {
+        publishRequests.push({ url, opts });
+        if (url.includes("fail-auth")) {
+          throw new Error(`Failed Authorization: Bearer ${token} token=${token}`);
+        }
+        return { ok: true, status: 200 };
+      }
+      sseRequests.push({ url, opts });
+      activeAbortSignal = opts && opts.signal;
+      if (failNextSseWith401) {
+        return { ok: false, status: 401 };
+      }
+      const stream = {
+        getReader() {
+          const queue = [];
+          let waiter = null;
+          let closed = false;
+          streamController = {
+            pushText(chunk) {
+              const bytes = encoder.encode(chunk);
+              if (waiter) {
+                const resolve = waiter;
+                waiter = null;
+                resolve({ value: bytes, done: false });
+              } else {
+                queue.push(bytes);
+              }
+            },
+            close() {
+              closed = true;
+              if (waiter) {
+                const resolve = waiter;
+                waiter = null;
+                resolve({ value: undefined, done: true });
+              }
+            }
+          };
+          return {
+            read() {
+              if (queue.length > 0) {
+                return Promise.resolve({ value: queue.shift(), done: false });
+              }
+              if (closed) {
+                return Promise.resolve({ value: undefined, done: true });
+              }
+              return new Promise((resolve) => {
+                waiter = resolve;
+                if (activeAbortSignal) {
+                  activeAbortSignal.addEventListener("abort", () => {
+                    const err = new Error("Aborted");
+                    err.name = "AbortError";
+                    resolve({ value: undefined, done: true });
+                  }, { once: true });
+                }
+              });
+            },
+            cancel() {
+              closed = true;
+              return Promise.resolve();
+            },
+            releaseLock() {}
+          };
+        }
+      };
+      return { ok: true, status: 200, body: stream };
+    };
+
+    const controller = createWatcherController({
+      browser: env.fakeBrowser,
+      EventSource: env.FakeEventSource,
+      fetch: customFetch,
+      setTimeout: env.fakeSetTimeout,
+      clearTimeout: env.fakeClearTimeout,
+      now: () => fixedNow
+    });
+
+    await controller.init();
+    await new Promise((r) => globalThis.setTimeout(r, 15));
+
+    // EventSource must NOT be used when ntfyToken is configured
+    assert.equal(env.eventSources.length, 0);
+    assert.equal(sseRequests.length, 1);
+    assert.equal(sseRequests[0].url, "https://ntfy.private.example/priv-topic-cmd/sse?since=30s");
+    assert.equal(sseRequests[0].url.includes(token), false);
+    assert.equal(sseRequests[0].opts.headers.Accept, "text/event-stream");
+    assert.equal(sseRequests[0].opts.headers.Authorization, `Bearer ${token}`);
+    assert.ok(activeAbortSignal);
+    assert.equal(controller.remoteState.status, "LISTENING");
+
+    controller.runtimeState.status = "WATCHING";
+    const stopEnvelope = await cryptoAuth.signEnvelope(
+      { cmd: "STOP", source: "android" },
+      TEST_MASTER_KEY,
+      { nowMs: fixedNow, topic: "priv-topic-cmd", channel: "remote-cmd" }
+    );
+    const sseMsgJson = JSON.stringify({ id: "evt-99", event: "message", message: stopEnvelope });
+
+    // Split CRLF across chunk boundaries + keepalive + named open event
+    streamController.pushText(": keepalive\r\nevent: open\r\ndata: {\"event\":\"open\"}\r");
+    streamController.pushText("\n\r\nid: evt-99\r\ndata: " + sseMsgJson.slice(0, 40));
+    streamController.pushText(sseMsgJson.slice(40) + "\r\n\r");
+    streamController.pushText("\n");
+    await new Promise((r) => globalThis.setTimeout(r, 20));
+    await controller.flushPendingAlerts();
+
+    assert.equal(controller.runtimeState.status, "IDLE");
+    assert.equal(controller.remoteState.lastCommand, "STOP");
+
+    // sendNtfy sends Authorization: Bearer <token> and never embeds token in URL
+    const testAlarmRes = await controller.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: cfg
+    });
+    assert.equal(testAlarmRes.ok, true);
+    assert.equal(publishRequests.length, 1);
+    assert.equal(publishRequests[0].url, "https://ntfy.private.example/priv-topic");
+    assert.equal(publishRequests[0].url.includes(token), false);
+    assert.equal(publishRequests[0].opts.headers.Authorization, `Bearer ${token}`);
+
+    // Redaction when sendNtfy fails with a Bearer/token error message
+    const plainErrRes = await controller.handleRuntimeMessage({
+      type: "TEST_ALARM",
+      config: Object.assign({}, cfg, { authKey: "", remotePin: "", ntfyTopic: "fail-auth" })
+    });
+    assert.equal(plainErrRes.ok, false);
+    assert.equal(plainErrRes.error.includes(token), false);
+    assert.match(plainErrRes.error, /Authorization: Bearer <REDACTED>/);
+
+    // HTTP 401 on reconnect triggers RECONNECTING and passes ?since=evt-99 without token in URL
+    failNextSseWith401 = true;
+    streamController.close();
+    await new Promise((r) => globalThis.setTimeout(r, 20));
+    assert.equal(controller.remoteState.status, "RECONNECTING");
+    const reconnectTimer = Array.from(env.scheduledTimers.values())[0];
+    env.scheduledTimers.clear();
+    reconnectTimer.fn();
+    await new Promise((r) => globalThis.setTimeout(r, 20));
+    assert.equal(sseRequests.length, 2);
+    assert.equal(sseRequests[1].url, "https://ntfy.private.example/priv-topic-cmd/sse?since=evt-99");
+    assert.equal(sseRequests[1].url.includes(token), false);
+    assert.equal(controller.remoteState.status, "RECONNECTING");
+    assert.equal(String(controller.remoteState.lastError || "").includes(token), false);
+
+    // Next reconnect succeeds, switching to blank ntfyToken aborts fetch SSE & falls back to EventSource
+    failNextSseWith401 = false;
+    const reconnectTimer2 = Array.from(env.scheduledTimers.values())[0];
+    env.scheduledTimers.clear();
+    reconnectTimer2.fn();
+    await new Promise((r) => globalThis.setTimeout(r, 20));
+    assert.equal(sseRequests.length, 3);
+    const liveSignal = activeAbortSignal;
+    assert.equal(liveSignal.aborted, false);
+    await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: Object.assign({}, cfg, { ntfyToken: "" })
+    });
+    assert.equal(liveSignal.aborted, true);
+    assert.equal(env.eventSources.length, 1);
+
+    // Fresh fetch SSE stream is also aborted immediately on shutdown()
+    await controller.handleRuntimeMessage({
+      type: "CONFIG_UPDATED",
+      config: cfg
+    });
+    assert.equal(sseRequests.length, 4);
+    const shutdownSignal = activeAbortSignal;
+    assert.equal(shutdownSignal.aborted, false);
+    controller.shutdown();
+    assert.equal(shutdownSignal.aborted, true);
+  });
 });

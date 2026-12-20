@@ -14,6 +14,8 @@ object AlarmPreferences {
     private const val KEY_LAST_EVENT = "last_event_summary"
     internal const val KEY_AUTH_KEY = "auth_key"
     internal const val KEY_REMOTE_PIN = "remote_pin"
+    internal const val KEY_NTFY_SERVER = "ntfy_server"
+    internal const val KEY_NTFY_TOKEN = "ntfy_token"
     private const val KEY_LAST_ALERT_ID = "last_alert_id"
     private const val KEY_RECENT_ALERT_IDS = "recent_alert_ids"
     private const val KEY_TOPIC_LOCKED = "topic_locked"
@@ -59,6 +61,34 @@ object AlarmPreferences {
         val cleaned = sanitizeTopic(topic)
         prefs(context).edit().putString(KEY_TOPIC, cleaned).apply()
         return cleaned
+    }
+
+    fun getNtfyServer(context: Context): String = getNtfyServer(prefs(context))
+
+    internal fun getNtfyServer(sp: SharedPreferences): String {
+        val raw = (sp.getString(KEY_NTFY_SERVER, DEFAULT_SERVER) ?: DEFAULT_SERVER).trim().trimEnd('/')
+        return if (CryptoAuth.isStrictHttpsUrl(raw)) raw else DEFAULT_SERVER
+    }
+
+    fun setNtfyServer(context: Context, server: String): String = setNtfyServer(prefs(context), server)
+
+    internal fun setNtfyServer(sp: SharedPreferences, server: String): String {
+        val trimmed = server.trim().trimEnd('/')
+        val resolved = if (trimmed.isNotEmpty() && CryptoAuth.isStrictHttpsUrl(trimmed)) {
+            trimmed
+        } else {
+            DEFAULT_SERVER
+        }
+        sp.edit().putString(KEY_NTFY_SERVER, resolved).commit()
+        return resolved
+    }
+
+    fun clearNtfyServer(context: Context) {
+        clearNtfyServer(prefs(context))
+    }
+
+    internal fun clearNtfyServer(sp: SharedPreferences) {
+        sp.edit().remove(KEY_NTFY_SERVER).commit()
     }
 
     fun isListenerEnabled(context: Context): Boolean =
@@ -162,6 +192,97 @@ object AlarmPreferences {
         return plain
     }
 
+    private fun wrapSecret(
+        cleaned: String,
+        wrapper: SecretKeyWrapper,
+        allowPlaintextFallback: Boolean,
+        label: String
+    ): String = try {
+        wrapper.encrypt(cleaned)
+    } catch (e: GeneralSecurityException) {
+        if (!allowPlaintextFallback) {
+            throw IllegalStateException("Keystore failed to wrap $label; refusing plaintext storage.", e)
+        }
+        cleaned
+    } catch (e: RuntimeException) {
+        if (!allowPlaintextFallback) {
+            throw IllegalStateException("Keystore failed to wrap $label; refusing plaintext storage.", e)
+        }
+        cleaned
+    }
+
+    fun hasStoredNtfyToken(context: Context): Boolean = hasStoredNtfyToken(prefs(context))
+
+    internal fun hasStoredNtfyToken(sp: SharedPreferences): Boolean =
+        (sp.getString(KEY_NTFY_TOKEN, "") ?: "").trim().isNotEmpty()
+
+    fun getNtfyToken(context: Context): String =
+        getNtfyToken(prefs(context), KeystoreHelper.getWrapper())
+
+    internal fun getNtfyToken(
+        sp: SharedPreferences,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper()
+    ): String {
+        val stored = (sp.getString(KEY_NTFY_TOKEN, "") ?: "").trim()
+        if (stored.isEmpty()) return ""
+
+        if (wrapper.isWrapped(stored)) {
+            return try {
+                NtfyHttpHelper.normalizeBearerToken(wrapper.decrypt(stored))
+            } catch (_: GeneralSecurityException) {
+                ""
+            } catch (_: IllegalArgumentException) {
+                ""
+            } catch (_: RuntimeException) {
+                ""
+            }
+        }
+
+        val clean = try {
+            NtfyHttpHelper.normalizeBearerToken(stored)
+        } catch (_: IllegalArgumentException) {
+            return ""
+        }
+        if (clean.isNotEmpty()) {
+            try {
+                val wrapped = wrapper.encrypt(clean)
+                sp.edit().putString(KEY_NTFY_TOKEN, wrapped).commit()
+            } catch (_: GeneralSecurityException) {
+                // Keep plaintext fallback readable if Keystore is unavailable on this runtime.
+            } catch (_: RuntimeException) {
+                // Fallback for environments without AndroidKeyStore (e.g., plain JVM tests).
+            }
+        }
+        return clean
+    }
+
+    fun setNtfyToken(context: Context, token: String): String =
+        setNtfyToken(prefs(context), token, KeystoreHelper.getWrapper(), allowPlaintextFallback = false)
+
+    internal fun setNtfyToken(
+        sp: SharedPreferences,
+        token: String,
+        wrapper: SecretKeyWrapper = KeystoreHelper.getWrapper(),
+        allowPlaintextFallback: Boolean = !isAndroidRuntime()
+    ): String {
+        val cleaned = NtfyHttpHelper.normalizeBearerToken(token)
+        if (cleaned.isEmpty()) {
+            clearNtfyToken(sp)
+            return ""
+        }
+        val toStore = wrapSecret(cleaned, wrapper, allowPlaintextFallback, "ntfy token")
+        sp.edit().putString(KEY_NTFY_TOKEN, toStore).commit()
+        return cleaned
+    }
+
+    fun clearNtfyToken(context: Context) {
+        clearNtfyToken(prefs(context))
+    }
+
+    internal fun clearNtfyToken(sp: SharedPreferences) {
+        sp.edit().remove(KEY_NTFY_TOKEN).commit()
+    }
+
     fun setAuthKey(context: Context, key: String): String =
         setAuthKey(prefs(context), key, KeystoreHelper.getWrapper(), allowPlaintextFallback = false)
 
@@ -176,19 +297,7 @@ object AlarmPreferences {
             clearAuthKey(sp)
             return ""
         }
-        val toStore = try {
-            wrapper.encrypt(cleaned)
-        } catch (e: GeneralSecurityException) {
-            if (!allowPlaintextFallback) {
-                throw IllegalStateException("Keystore failed to wrap auth key; refusing plaintext storage.", e)
-            }
-            cleaned
-        } catch (e: RuntimeException) {
-            if (!allowPlaintextFallback) {
-                throw IllegalStateException("Keystore failed to wrap auth key; refusing plaintext storage.", e)
-            }
-            cleaned
-        }
+        val toStore = wrapSecret(cleaned, wrapper, allowPlaintextFallback, "auth key")
         sp.edit()
             .putString(KEY_AUTH_KEY, toStore)
             .remove(KEY_REMOTE_PIN)

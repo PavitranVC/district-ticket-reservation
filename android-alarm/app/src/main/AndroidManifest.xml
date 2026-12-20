@@ -104,6 +104,11 @@
             android:name=".ListenerRestartReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <receiver
+            android:name=".AlarmDismissReceiver"
+            android:enabled="true"
+            android:exported="false" />
     </application>
 
 </manifest>
