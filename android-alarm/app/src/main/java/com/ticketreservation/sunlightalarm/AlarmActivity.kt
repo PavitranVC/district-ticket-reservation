@@ -82,7 +82,7 @@ class AlarmActivity : AppCompatActivity(), SunlightAlarmCoordinator.AlarmActivit
 
     override fun onResume() {
         super.onResume()
-        if (boundAlertId <= 0L || !SunlightAlarmCoordinator.isAlertActive(boundAlertId)) {
+        if (SunlightAlarmCoordinator.shouldFinishOnResume(this, boundAlertId)) {
             if (!isFinishing && !isDestroyed) {
                 finishAndRemoveTask()
             }

@@ -395,4 +395,59 @@ class SunlightAlarmCoordinatorTest {
         assertNotNull(validSession)
         assertEquals(active.alertId, validSession!!.alertId)
     }
+
+    @Test
+    fun shouldFinishOnResume_guardsActivityDuringKeyguardDismissAndAllowsZombieFinish() {
+        val backend = FakeAlarmPlatformBackend().apply {
+            keyguardLocked = true
+        }
+        val core = SunlightAlarmCoordinator.AlarmSessionCore(backend)
+        val activity = FakeAlarmActivityHandle()
+        val unrelatedActivity = FakeAlarmActivityHandle()
+
+        val session = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "2 seats locked",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+        core.registerActivity(activity)
+
+        // While awaiting keyguard dismiss, onResume() must NOT kill the activity holding the dismiss request.
+        core.openDistrictAndStop(
+            appContext = null,
+            checkoutUrl = session.checkoutUrl,
+            activity = activity
+        )
+        assertTrue(core.isAwaitingKeyguardDismiss(activity))
+        assertFalse(core.shouldFinishOnResume(activity, session.alertId))
+        // Unrelated/zombie activity must still finish on resume.
+        assertTrue(core.shouldFinishOnResume(unrelatedActivity, session.alertId))
+
+        // Once keyguard dismiss succeeds, guard clears and shouldFinishOnResume returns true.
+        backend.completeKeyguardSuccess()
+        assertFalse(core.isAwaitingKeyguardDismiss(activity))
+        assertTrue(core.shouldFinishOnResume(activity, session.alertId))
+
+        // Also verify cancellation clears the guard cleanly.
+        val secondActivity = FakeAlarmActivityHandle()
+        val second = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "Retry hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+        core.registerActivity(secondActivity)
+        core.openDistrictAndStop(
+            appContext = null,
+            checkoutUrl = second.checkoutUrl,
+            activity = secondActivity
+        )
+        assertFalse(core.shouldFinishOnResume(secondActivity, second.alertId))
+        backend.completeKeyguardCancelled()
+        assertFalse(core.isAwaitingKeyguardDismiss(secondActivity))
+        assertTrue(core.shouldFinishOnResume(secondActivity, second.alertId))
+    }
 }

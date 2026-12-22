@@ -77,7 +77,18 @@ object SunlightAlarmCoordinator {
         @Volatile
         private var activeActivity: AlarmActivityHandle? = null
 
+        @Volatile
+        private var keyguardDismissActivity: AlarmActivityHandle? = null
+
         fun currentState(): ActiveAlarmState? = activeState
+
+        fun isAwaitingKeyguardDismiss(activity: AlarmActivityHandle): Boolean =
+            synchronized(lock) { keyguardDismissActivity === activity }
+
+        fun shouldFinishOnResume(activity: AlarmActivityHandle, boundAlertId: Long): Boolean {
+            if (isAwaitingKeyguardDismiss(activity)) return false
+            return boundAlertId <= 0L || !isAlertActive(boundAlertId)
+        }
 
         fun isAlertDismissed(alertId: Long): Boolean {
             if (alertId <= 0L) return false
@@ -169,6 +180,9 @@ object SunlightAlarmCoordinator {
                 if (activeActivity === activity) {
                     activeActivity = null
                 }
+                if (keyguardDismissActivity === activity) {
+                    keyguardDismissActivity = null
+                }
                 isFinishing && !isChangingConfigurations && activeState?.alertId == boundAlertId
             }
             if (shouldStop) {
@@ -189,6 +203,9 @@ object SunlightAlarmCoordinator {
                 activeState = null
                 activityToFinish = activeActivity
                 activeActivity = null
+                if (finishRegisteredActivity) {
+                    keyguardDismissActivity = null
+                }
                 backend.cancelVibration()
                 backend.releaseWakeLock()
             }
@@ -210,18 +227,36 @@ object SunlightAlarmCoordinator {
             val targetUrl = sanitizeCheckoutUrl(checkoutUrl)
             if (activity != null && backend.isKeyguardLocked(activity)) {
                 stopAlarm(appContext, finishRegisteredActivity = false)
+                synchronized(lock) {
+                    keyguardDismissActivity = activity
+                }
                 backend.requestDismissKeyguard(
                     activity = activity,
                     onSucceeded = {
+                        synchronized(lock) {
+                            if (keyguardDismissActivity === activity) {
+                                keyguardDismissActivity = null
+                            }
+                        }
                         // Launch from the visible Activity BEFORE finishing it so Android 14/15 BAL permits it.
                         backend.launchDistrict(appContext, targetUrl, activity)
                         backend.finishActivity(activity)
                     },
                     onError = {
+                        synchronized(lock) {
+                            if (keyguardDismissActivity === activity) {
+                                keyguardDismissActivity = null
+                            }
+                        }
                         backend.launchDistrict(appContext, targetUrl, activity)
                         backend.finishActivity(activity)
                     },
                     onCancelled = {
+                        synchronized(lock) {
+                            if (keyguardDismissActivity === activity) {
+                                keyguardDismissActivity = null
+                            }
+                        }
                         backend.finishActivity(activity)
                     }
                 )
@@ -356,6 +391,9 @@ object SunlightAlarmCoordinator {
     fun isAlertActive(alertId: Long): Boolean = core.isAlertActive(alertId)
 
     fun isActivityShowing(alertId: Long = 0L): Boolean = core.isActivityShowing(alertId)
+
+    fun shouldFinishOnResume(activity: AlarmActivity, boundAlertId: Long): Boolean =
+        core.shouldFinishOnResume(activity, boundAlertId)
 
     fun beginAlarmSession(
         context: Context,
