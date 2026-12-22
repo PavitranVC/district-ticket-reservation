@@ -235,11 +235,21 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.testAlarmButton).setOnClickListener {
             val sanitizedTopic = saveTopicInputToPrefs()
+            val title = "TEST: SEAT LOCKED - Dune: Part Three (E7)"
+            val message = "Theatre: PVR Palazzo - The Nexus Vijaya Mall\nShowtime: 1:05 PM (IMAX 2D)\nTopic: $sanitizedTopic\n\nTap 'Open District' or 'Dismiss' to stop heavy silent vibration."
+            val session = SunlightAlarmCoordinator.beginAlarmSession(
+                context = this,
+                title = title,
+                message = message,
+                checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+                wakeScreen = true
+            )
             val testIntent = AlarmActivity.createIntent(
                 context = this,
-                title = "TEST: SEAT LOCKED - Dune: Part Three (E7)",
-                message = "Theatre: PVR Palazzo - The Nexus Vijaya Mall\nShowtime: 1:05 PM (IMAX 2D)\nTopic: $sanitizedTopic\n\nTap 'Open District' or 'Dismiss' to stop heavy silent vibration.",
-                checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL
+                title = session.title,
+                message = session.message,
+                checkoutUrl = session.checkoutUrl,
+                alertId = session.alertId
             )
             launchSettingsOrActivity(testIntent, "Unable to launch test alarm screen")
         }

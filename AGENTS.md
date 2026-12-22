@@ -1,6 +1,6 @@
 # AGENTS.md — Machine-First Project Index
 
-Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.10.3` (working tree)
+Repo: `c:\Projects\Ticket-Reservation` | Remote: `PavitranVC/district-ticket-reservation` | Head: `v2.10.4` (working tree)
 Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E2E crypto, no CAPTCHA bypass.**
 
 ## 1. Component Map (Read Only Target Module)

@@ -335,7 +335,6 @@ object SunlightAlarmDispatcher {
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         val appContext = context.applicationContext
-        val snapshotToPersist: Map<String, Long>
         synchronized(stateLock) {
             ensureSeededLocked(appContext)
             val active = SunlightAlarmCoordinator.currentState()
@@ -357,9 +356,8 @@ object SunlightAlarmDispatcher {
             if (!shouldFire) {
                 return false
             }
-            snapshotToPersist = LinkedHashMap(seenBridgeEventKeys)
+            AlarmPreferences.setBridgeEventKeys(appContext, LinkedHashMap(seenBridgeEventKeys))
         }
-        AlarmPreferences.setBridgeEventKeys(appContext, snapshotToPersist)
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(appContext, "Last bridge alert ($ts via ${match.sourceLabel}): ${match.title}")
