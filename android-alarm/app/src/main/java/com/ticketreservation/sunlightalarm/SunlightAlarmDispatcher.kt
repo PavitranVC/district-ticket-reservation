@@ -28,8 +28,9 @@ object SunlightAlarmDispatcher {
 
     private const val TAG = "SunlightAlarmDispatcher"
     private const val FSI_FALLBACK_DELAY_MS = 450L
-    private const val BRIDGE_DEDUP_WINDOW_MS = 30_000L
-    private const val MAX_BRIDGE_CACHE_SIZE = 64
+    const val BRIDGE_DEDUP_WINDOW_MS = BridgeDedupPolicy.EVENT_KEY_DEDUP_WINDOW_MS
+    const val BRIDGE_SIGNATURE_DEDUP_WINDOW_MS = BridgeDedupPolicy.SIGNATURE_DEDUP_WINDOW_MS
+    private const val MAX_BRIDGE_CACHE_SIZE = BridgeDedupPolicy.MAX_CACHE_SIZE
 
     private val stateLock = Any()
     private val seenIds = LinkedHashSet<String>()
@@ -94,6 +95,15 @@ object SunlightAlarmDispatcher {
         }
         trimSeenIdsLocked()
         nonceReplayCache.seed(AlarmPreferences.getSeenNonces(appContext))
+        val persistedBridgeKeys = AlarmPreferences.getBridgeEventKeys(appContext)
+        seenBridgeEventKeys.clear()
+        seenBridgeEventKeys.putAll(persistedBridgeKeys)
+        BridgeDedupPolicy.pruneAndTrim(
+            seenBridgeEventKeys,
+            nowMs = System.currentTimeMillis(),
+            windowMs = BRIDGE_DEDUP_WINDOW_MS,
+            maxSize = MAX_BRIDGE_CACHE_SIZE
+        )
         seededFromPrefs = true
     }
 
@@ -321,35 +331,35 @@ object SunlightAlarmDispatcher {
         context: Context,
         match: NotificationBridgeMatch,
         eventKey: String,
+        effectiveMsgTimeMs: Long = 0L,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         val appContext = context.applicationContext
+        val snapshotToPersist: Map<String, Long>
         synchronized(stateLock) {
-            pruneExpiredLocked(seenBridgeEventKeys, nowMs)
-            pruneExpiredLocked(seenBridgeSignatures, nowMs)
-
-            if (eventKey.isNotBlank() && seenBridgeEventKeys.containsKey(eventKey)) {
-                return false
-            }
-            if (seenBridgeSignatures.containsKey(match.dedupSignature)) {
-                return false
-            }
-
+            ensureSeededLocked(appContext)
             val active = SunlightAlarmCoordinator.currentState()
-            if (active != null &&
-                (nowMs - active.startedAtMs) in 0L..BRIDGE_DEDUP_WINDOW_MS &&
-                active.title.contains(match.matchedMarker, ignoreCase = true)
-            ) {
+            val shouldFire = BridgeDedupPolicy.shouldTrigger(
+                seenEventKeys = seenBridgeEventKeys,
+                seenSignatures = seenBridgeSignatures,
+                eventKey = eventKey,
+                dedupSignature = match.dedupSignature,
+                matchedMarker = match.matchedMarker,
+                effectiveMsgTimeMs = effectiveMsgTimeMs,
+                nowMs = nowMs,
+                activeTitle = active?.title,
+                activeStartedAtMs = active?.startedAtMs ?: 0L,
+                eventKeyWindowMs = BRIDGE_DEDUP_WINDOW_MS,
+                signatureWindowMs = BRIDGE_SIGNATURE_DEDUP_WINDOW_MS,
+                maxNotificationAgeMs = BridgeDedupPolicy.MAX_NOTIFICATION_AGE_MS,
+                maxCacheSize = MAX_BRIDGE_CACHE_SIZE
+            )
+            if (!shouldFire) {
                 return false
             }
-
-            if (eventKey.isNotBlank()) {
-                seenBridgeEventKeys[eventKey] = nowMs
-                trimBridgeMapLocked(seenBridgeEventKeys)
-            }
-            seenBridgeSignatures[match.dedupSignature] = nowMs
-            trimBridgeMapLocked(seenBridgeSignatures)
+            snapshotToPersist = LinkedHashMap(seenBridgeEventKeys)
         }
+        AlarmPreferences.setBridgeEventKeys(appContext, snapshotToPersist)
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(appContext, "Last bridge alert ($ts via ${match.sourceLabel}): ${match.title}")
@@ -375,23 +385,6 @@ object SunlightAlarmDispatcher {
             )
         )
         return true
-    }
-
-    private fun pruneExpiredLocked(map: LinkedHashMap<String, Long>, nowMs: Long) {
-        val it = map.entries.iterator()
-        while (it.hasNext()) {
-            val entry = it.next()
-            if (nowMs - entry.value > BRIDGE_DEDUP_WINDOW_MS) {
-                it.remove()
-            }
-        }
-    }
-
-    private fun trimBridgeMapLocked(map: LinkedHashMap<String, Long>) {
-        while (map.size > MAX_BRIDGE_CACHE_SIZE) {
-            val firstKey = map.keys.firstOrNull() ?: break
-            map.remove(firstKey)
-        }
     }
 
     fun triggerSilentSunlightAlarm(context: Context, payload: NtfyAlarmPayload) {

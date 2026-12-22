@@ -337,4 +337,62 @@ class SunlightAlarmCoordinatorTest {
         assertEquals("com.ticketreservation.sunlightalarm.DISMISS_ALARM", AlarmDismissReceiver.ACTION_DISMISS_ALARM)
         assertEquals("extra_alert_id", AlarmDismissReceiver.EXTRA_ALERT_ID)
     }
+
+    @Test
+    fun ensureSessionForActivity_returnsNullWithoutVibration_whenNoActiveSessionOrInvalidAlertId() {
+        val backend = FakeAlarmPlatformBackend()
+        val core = SunlightAlarmCoordinator.AlarmSessionCore(backend)
+
+        // activeState == null with positive incomingAlertId (e.g. after process restart)
+        val zombieSession = core.ensureSessionForActivity(
+            appContext = null,
+            incomingAlertId = 99L,
+            title = "TEST: SEAT LOCKED",
+            message = "Stale FullScreenIntent",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL
+        )
+        assertNull(zombieSession)
+        assertNull(core.currentState())
+        assertTrue(backend.startedVibrationAlertIds.isEmpty())
+
+        // incomingAlertId <= 0L even when an active session exists
+        val active = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "Real hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+        val invalidIdSession = core.ensureSessionForActivity(
+            appContext = null,
+            incomingAlertId = 0L,
+            title = "Stale",
+            message = "No alert id",
+            checkoutUrl = null
+        )
+        assertNull(invalidIdSession)
+        assertEquals(listOf(active.alertId), backend.startedVibrationAlertIds)
+
+        // Mismatched incomingAlertId returns null without vibrating
+        val mismatchedSession = core.ensureSessionForActivity(
+            appContext = null,
+            incomingAlertId = active.alertId + 5L,
+            title = "Wrong alert",
+            message = "Mismatch",
+            checkoutUrl = null
+        )
+        assertNull(mismatchedSession)
+        assertEquals(listOf(active.alertId), backend.startedVibrationAlertIds)
+
+        // Matching active alertId succeeds cleanly
+        val validSession = core.ensureSessionForActivity(
+            appContext = null,
+            incomingAlertId = active.alertId,
+            title = active.title,
+            message = active.message,
+            checkoutUrl = active.checkoutUrl
+        )
+        assertNotNull(validSession)
+        assertEquals(active.alertId, validSession!!.alertId)
+    }
 }

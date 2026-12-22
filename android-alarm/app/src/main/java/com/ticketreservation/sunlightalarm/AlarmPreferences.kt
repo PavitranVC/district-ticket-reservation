@@ -23,6 +23,7 @@ object AlarmPreferences {
     internal const val KEY_STRICT_V2_ONLY = "strict_v2_only"
     internal const val KEY_SCREEN_PRIVACY = "screen_privacy"
     private const val KEY_SEEN_NONCES = "seen_nonces"
+    internal const val KEY_BRIDGE_EVENT_KEYS = "bridge_event_keys"
     private const val KEY_LAST_KEEPALIVE_EPOCH_MS = "last_keepalive_epoch_ms"
     internal const val KEY_RELAY_SYNC_WINDOW = "relay_sync_window"
     private const val MAX_PERSISTED_NONCES = 200
@@ -470,6 +471,24 @@ object AlarmPreferences {
             maxSize = MAX_PERSISTED_NONCES
         )
         sp.edit().putString(KEY_SEEN_NONCES, updated).apply()
+    }
+
+    @Synchronized
+    fun getBridgeEventKeys(context: Context): LinkedHashMap<String, Long> =
+        getBridgeEventKeys(prefs(context))
+
+    internal fun getBridgeEventKeys(sp: SharedPreferences): LinkedHashMap<String, Long> =
+        BridgeDedupPolicy.parsePersistedEntries(sp.getString(KEY_BRIDGE_EVENT_KEYS, ""))
+
+    @Synchronized
+    fun setBridgeEventKeys(context: Context, entries: Map<String, Long>) {
+        setBridgeEventKeys(prefs(context), entries)
+    }
+
+    internal fun setBridgeEventKeys(sp: SharedPreferences, entries: Map<String, Long>) {
+        sp.edit()
+            .putString(KEY_BRIDGE_EVENT_KEYS, BridgeDedupPolicy.serializeEntries(entries))
+            .commit()
     }
 
     @Synchronized

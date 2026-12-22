@@ -450,4 +450,27 @@ class KeystoreHelperAndPreferencesTest {
         assertEquals("https://other.example.org", AlarmPreferences.getNtfyServer(sp))
         assertEquals("tk_atomic_keep", AlarmPreferences.getNtfyToken(sp, wrapper))
     }
+
+    @Test
+    fun alarmPreferences_persistsBridgeEventKeysAcrossRestart_withLruBound64() {
+        val sp = InMemorySharedPreferences()
+        val entries = LinkedHashMap<String, Long>()
+        val baseTs = 1_760_000_000_000L
+        for (i in 1..70) {
+            entries["key-$i|sig-$i"] = baseTs + (i * 1000L)
+        }
+        BridgeDedupPolicy.pruneAndTrim(
+            entries,
+            nowMs = baseTs + 80_000L,
+            windowMs = BridgeDedupPolicy.EVENT_KEY_DEDUP_WINDOW_MS,
+            maxSize = BridgeDedupPolicy.MAX_CACHE_SIZE
+        )
+        AlarmPreferences.setBridgeEventKeys(sp, entries)
+
+        val restored = AlarmPreferences.getBridgeEventKeys(sp)
+        assertEquals(64, restored.size)
+        assertFalse("Oldest entries must be evicted past 64", restored.containsKey("key-1|sig-1"))
+        assertTrue("Newest entry must survive persistence", restored.containsKey("key-70|sig-70"))
+        assertEquals(baseTs + 70_000L, restored["key-70|sig-70"])
+    }
 }

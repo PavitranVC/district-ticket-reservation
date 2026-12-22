@@ -3,6 +3,7 @@ package com.ticketreservation.sunlightalarm
 import android.app.Activity
 import android.app.KeyguardManager
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -139,22 +140,16 @@ object SunlightAlarmCoordinator {
             checkoutUrl: String?
         ): ActiveAlarmState? {
             val existing = synchronized(lock) {
-                if (incomingAlertId > 0L && dismissedAlertIds.contains(incomingAlertId)) {
+                if (incomingAlertId <= 0L || dismissedAlertIds.contains(incomingAlertId)) {
                     return null
                 }
                 activeState
             }
-            if (incomingAlertId > 0L && existing != null && existing.alertId == incomingAlertId) {
+            if (existing != null && existing.alertId == incomingAlertId) {
                 backend.startVibration(appContext, existing.alertId)
                 return existing
             }
-            return beginAlarmSession(
-                appContext = appContext,
-                title = title,
-                message = message,
-                checkoutUrl = checkoutUrl,
-                wakeScreen = false
-            )
+            return null
         }
 
         fun registerActivity(activity: AlarmActivityHandle) {
@@ -560,6 +555,18 @@ object SunlightAlarmCoordinator {
             nm.cancel(NtfyListenerService.NOTIFICATION_ID_ALARM)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to cancel alarm notification", e)
+        }
+        try {
+            val alarmIntent = Intent(appContext, AlarmActivity::class.java)
+            val existingPendingIntent = PendingIntent.getActivity(
+                appContext,
+                NtfyListenerService.NOTIFICATION_ID_ALARM,
+                alarmIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            )
+            existingPendingIntent?.cancel()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to cancel alarm PendingIntent", e)
         }
     }
 

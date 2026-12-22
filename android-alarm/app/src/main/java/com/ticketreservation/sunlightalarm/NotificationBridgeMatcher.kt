@@ -1,5 +1,7 @@
 package com.ticketreservation.sunlightalarm
 
+import org.json.JSONObject
+
 /**
  * Pure-Kotlin matcher for FCM-backed notifications from Telegram, Pushover, Discord, and ntfy.
  *
@@ -186,5 +188,151 @@ object NotificationBridgeMatcher {
             checkoutUrl = checkoutUrl,
             dedupSignature = dedupSignature
         )
+    }
+}
+
+/**
+ * Pure-Kotlin staleness guard and persistent bounded-LRU deduplication policy
+ * for FCM-backed notification bridge triggers.
+ */
+object BridgeDedupPolicy {
+    const val MAX_NOTIFICATION_AGE_MS = 5L * 60L * 1000L
+    const val EVENT_KEY_DEDUP_WINDOW_MS = 12L * 60L * 60L * 1000L
+    const val SIGNATURE_DEDUP_WINDOW_MS = 5L * 60L * 1000L
+    const val MAX_CACHE_SIZE = 64
+
+    fun resolveEffectiveMessageTimeMs(
+        latestMessageTimestampMs: Long,
+        notificationWhenMs: Long,
+        postTimeMs: Long
+    ): Long = when {
+        latestMessageTimestampMs > 0L -> latestMessageTimestampMs
+        notificationWhenMs > 0L -> notificationWhenMs
+        else -> postTimeMs
+    }
+
+    fun isStaleNotification(
+        effectiveMsgTimeMs: Long,
+        nowMs: Long,
+        maxAgeMs: Long = MAX_NOTIFICATION_AGE_MS
+    ): Boolean = effectiveMsgTimeMs > 0L && (nowMs - effectiveMsgTimeMs) > maxAgeMs
+
+    fun buildStableEventKey(sbnKey: String, dedupSignature: String): String =
+        "$sbnKey|$dedupSignature"
+
+    fun parsePersistedEntries(rawJson: String?): LinkedHashMap<String, Long> {
+        val result = LinkedHashMap<String, Long>()
+        val trimmed = rawJson?.trim().orEmpty()
+        if (!trimmed.startsWith("{")) return result
+        try {
+            val obj = JSONObject(trimmed)
+            val entries = mutableListOf<Pair<String, Long>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()?.trim().orEmpty()
+                if (key.isNotEmpty()) {
+                    val ts = obj.optLong(key, 0L)
+                    if (ts > 0L) {
+                        entries.add(key to ts)
+                    }
+                }
+            }
+            entries.sortBy { it.second }
+            for ((k, v) in entries) {
+                result[k] = v
+            }
+        } catch (_: Exception) {
+            // Ignore malformed persisted bridge dedup state
+        }
+        return result
+    }
+
+    fun serializeEntries(map: Map<String, Long>): String {
+        val obj = JSONObject()
+        for ((key, ts) in map) {
+            if (key.isNotBlank() && ts > 0L) {
+                obj.put(key, ts)
+            }
+        }
+        return obj.toString()
+    }
+
+    fun pruneAndTrim(
+        map: LinkedHashMap<String, Long>,
+        nowMs: Long,
+        windowMs: Long,
+        maxSize: Int = MAX_CACHE_SIZE
+    ) {
+        val it = map.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMs - entry.value > windowMs) {
+                it.remove()
+            }
+        }
+        while (map.size > maxSize) {
+            val firstKey = map.keys.firstOrNull() ?: break
+            map.remove(firstKey)
+        }
+    }
+
+    /**
+     * Evaluates staleness, 12-hour stable-key dedup, 5-minute cross-key signature dedup,
+     * and active-alarm overlap. Updates [seenEventKeys] and [seenSignatures] in place.
+     *
+     * @return true if the alarm should fire; false if dropped/deduplicated.
+     */
+    fun shouldTrigger(
+        seenEventKeys: LinkedHashMap<String, Long>,
+        seenSignatures: LinkedHashMap<String, Long>,
+        eventKey: String,
+        dedupSignature: String,
+        matchedMarker: String,
+        effectiveMsgTimeMs: Long,
+        nowMs: Long,
+        activeTitle: String? = null,
+        activeStartedAtMs: Long = 0L,
+        eventKeyWindowMs: Long = EVENT_KEY_DEDUP_WINDOW_MS,
+        signatureWindowMs: Long = SIGNATURE_DEDUP_WINDOW_MS,
+        maxNotificationAgeMs: Long = MAX_NOTIFICATION_AGE_MS,
+        maxCacheSize: Int = MAX_CACHE_SIZE
+    ): Boolean {
+        pruneAndTrim(seenEventKeys, nowMs, eventKeyWindowMs, maxCacheSize)
+        pruneAndTrim(seenSignatures, nowMs, signatureWindowMs, maxCacheSize)
+
+        if (isStaleNotification(effectiveMsgTimeMs, nowMs, maxNotificationAgeMs)) {
+            return false
+        }
+
+        if (eventKey.isNotBlank() && seenEventKeys.containsKey(eventKey)) {
+            val originalTs = seenEventKeys.remove(eventKey)
+            if (originalTs != null) {
+                seenEventKeys[eventKey] = originalTs
+            }
+            return false
+        }
+
+        if (dedupSignature.isNotBlank() && seenSignatures.containsKey(dedupSignature)) {
+            return false
+        }
+
+        if (activeTitle != null &&
+            (nowMs - activeStartedAtMs) in 0L..signatureWindowMs &&
+            activeTitle.contains(matchedMarker, ignoreCase = true)
+        ) {
+            return false
+        }
+
+        if (eventKey.isNotBlank()) {
+            seenEventKeys.remove(eventKey)
+            seenEventKeys[eventKey] = nowMs
+            pruneAndTrim(seenEventKeys, nowMs, eventKeyWindowMs, maxCacheSize)
+        }
+        if (dedupSignature.isNotBlank()) {
+            seenSignatures.remove(dedupSignature)
+            seenSignatures[dedupSignature] = nowMs
+            pruneAndTrim(seenSignatures, nowMs, signatureWindowMs, maxCacheSize)
+        }
+        return true
     }
 }

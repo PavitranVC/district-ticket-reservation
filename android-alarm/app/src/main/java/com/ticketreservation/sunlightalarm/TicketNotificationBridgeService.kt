@@ -25,6 +25,7 @@ class TicketNotificationBridgeService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "TicketNotifBridge"
+        const val BRIDGE_MAX_NOTIFICATION_AGE_MS = BridgeDedupPolicy.MAX_NOTIFICATION_AGE_MS
         private val listenerConnected = AtomicBoolean(false)
 
         fun isListenerConnected(): Boolean = listenerConnected.get()
@@ -125,6 +126,17 @@ class TicketNotificationBridgeService : NotificationListenerService() {
             messagingStyle?.conversationTitle?.toString()?.trim().orEmpty()
         }
         val tickerText = notification.tickerText?.toString()?.trim().orEmpty()
+        val effectiveMsgTimeMs = BridgeDedupPolicy.resolveEffectiveMessageTimeMs(
+            latestMessageTimestampMs = latestMessage?.timestamp ?: 0L,
+            notificationWhenMs = notification.`when`,
+            postTimeMs = sbn.postTime
+        )
+        val nowMs = System.currentTimeMillis()
+        if (BridgeDedupPolicy.isStaleNotification(effectiveMsgTimeMs, nowMs, BRIDGE_MAX_NOTIFICATION_AGE_MS)) {
+            val ageSec = (nowMs - effectiveMsgTimeMs) / 1000L
+            Log.i(TAG, "Ignoring stale notification refresh from $pkg (age=${ageSec}s, key=${sbn.key})")
+            return
+        }
 
         // If official ntfy app displays an encrypted v2 JSON envelope, decrypt & verify it directly
         if (pkg == "io.heckel.ntfy") {
@@ -173,11 +185,13 @@ class TicketNotificationBridgeService : NotificationListenerService() {
         )
 
         val match = NotificationBridgeMatcher.match(input) ?: return
-        val eventKey = "${sbn.key}|${sbn.postTime}|${match.dedupSignature}"
+        val stableKey = BridgeDedupPolicy.buildStableEventKey(sbn.key, match.dedupSignature)
         val triggered = SunlightAlarmDispatcher.triggerBridgeAlarm(
             context = this,
             match = match,
-            eventKey = eventKey
+            eventKey = stableKey,
+            effectiveMsgTimeMs = effectiveMsgTimeMs,
+            nowMs = nowMs
         )
         if (triggered) {
             Log.i(TAG, "Triggered Sunlight Alarm via ${match.sourceLabel} FCM bridge (marker=${match.matchedMarker})")
