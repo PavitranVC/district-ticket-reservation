@@ -129,7 +129,28 @@ Use [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) 
 
 ---
 
-## 7. Running Automated Tests
+## 7. Multi-Movie Seat Tracker (`start_movie_tracker.bat` / `track_movies.py`)
+
+Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie_tracker.bat) (thin wrapper forwarding args to [track_movies.py](file:///c:/Projects/Ticket-Reservation/track_movies.py)) to manage multiple District movies safely with shared hourly page-load limits (`36` seat reads/hr, `60` total page loads/hr), separate per-release SQLite databases under `logs/multi/`, and a static offline viewer at `logs/multi/report/index.html`.
+
+```powershell
+# Open the interactive launcher menu (Start, Add movie, Edit, Pause/Resume, Archive, Mode, Viewer)
+.\start_movie_tracker.bat
+
+# Bypass the menu and run supervised scanning directly
+.\start_movie_tracker.bat --run
+
+# Read-only import of an existing single-movie DB (e.g. Dune history) into a new run DB
+.\.venv\Scripts\python.exe -m src.run_catalog import --source logs\seat_timeline.db --link "https://www.district.in/movies/..." --title "Dune: Part Three"
+```
+
+- **Isolation**: Uses a separate Firefox profile (`./ff_profile_multi`) and stores watchlist/settings/catalog/reports in `logs/multi/`.
+- **Shared Lock**: Acquires the exact same exclusive lock file (`logs/seat_tracker.lock`) as `start_seat_tracker.bat`, so both trackers never run simultaneously.
+- **Safety**: Strictly read-only — never selects seats, clicks Proceed, or bypasses CAPTCHAs. Closing the window only interrupts scanning (runs stay in Live and resume with a gap recorded); archiving requires explicit confirmation.
+
+---
+
+## 8. Running Automated Tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
