@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from src.config import PROJECT_ROOT, sanitize_ntfy_topic
@@ -22,7 +23,7 @@ from src.crypto_auth import (
     key_fingerprint,
     normalize_auth_key,
 )
-from src.local_vault import resolve_vault_path, save_vault_credentials
+from src.local_vault import load_vault_credentials, resolve_vault_path, save_vault_credentials
 
 
 ANDROID_PACKAGE = "com.ticketreservation.sunlightalarm"
@@ -219,8 +220,26 @@ def update_config_files(
     return updated
 
 
-def resolve_initial_topic(explicit_topic: str | None, random_topic: bool, config_paths: list[Path]) -> str:
-    """Resolve the ntfy topic from CLI flags or existing config files."""
+def _servers_match(server_a: str | None, server_b: str | None) -> bool:
+    if not server_a or not server_b:
+        return False
+    pa = urlsplit(server_a.strip().rstrip("/"))
+    pb = urlsplit(server_b.strip().rstrip("/"))
+    return (
+        pa.scheme.lower() == pb.scheme.lower()
+        and pa.netloc.lower() == pb.netloc.lower()
+        and pa.path.rstrip("/") == pb.path.rstrip("/")
+    )
+
+
+def resolve_initial_topic(
+    explicit_topic: str | None,
+    random_topic: bool,
+    config_paths: list[Path],
+    *,
+    vault_topic: str | None = None,
+) -> str:
+    """Resolve the ntfy topic from CLI flags, existing vault, or fallback config files."""
     if random_topic:
         return generate_random_topic(24)
     if explicit_topic:
@@ -228,6 +247,10 @@ def resolve_initial_topic(explicit_topic: str | None, random_topic: bool, config
         if not cleaned:
             raise ValueError("Provided --topic is empty after sanitization.")
         return cleaned
+    if vault_topic:
+        cleaned = sanitize_ntfy_topic(vault_topic)
+        if cleaned:
+            return cleaned
     for path in config_paths:
         if path.exists():
             try:
@@ -357,9 +380,9 @@ def provision_android_via_adb(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pair_phone.py",
-        description="Generate a 256-bit E2E key, update Python bot configs, print Firefox import JSON, and pair Android over USB ADB.",
+        description="Generate a 256-bit E2E key, save credentials to the encrypted local vault, print Firefox import JSON, and pair Android over USB ADB.",
     )
-    parser.add_argument("--topic", default=None, help="Explicit ntfy.sh topic name (overrides config topic).")
+    parser.add_argument("--topic", default=None, help="Explicit ntfy.sh topic name (overrides vault/config topic).")
     parser.add_argument(
         "--random-topic",
         action="store_true",
@@ -384,12 +407,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--configs",
         nargs="*",
         default=list(DEFAULT_CONFIG_FILES),
-        help="Config JSON files to update (default: config.prod.json config.demo.json).",
+        help="Config JSON files read only for fallback initial topic when no vault exists (not modified; default: config.prod.json config.demo.json).",
     )
     parser.add_argument(
         "--no-write-configs",
         action="store_true",
-        help="Do not modify config.prod.json / config.demo.json.",
+        help="Deprecated no-op (config files are never modified; credentials are saved to the encrypted local vault).",
     )
     parser.add_argument("--serial", "-s", default=None, help="Specific ADB device serial to target.")
     parser.add_argument("--no-adb", action="store_true", help="Skip USB ADB provisioning.")
@@ -419,13 +442,53 @@ def main(argv: list[str] | None = None) -> int:
         auth_key = generate_auth_key()
 
     try:
-        server = _validate_server_arg(args.server)
-        ntfy_token = _validate_ntfy_token_arg(args.ntfy_token)
+        arg_server = _validate_server_arg(args.server)
+        arg_ntfy_token = _validate_ntfy_token_arg(args.ntfy_token)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    topic = resolve_initial_topic(args.topic, args.random_topic, config_paths)
+    vault_path = resolve_vault_path()
+    existing_vault: dict[str, object] | None = None
+    if vault_path.exists():
+        try:
+            existing_vault = load_vault_credentials(vault_path)
+        except Exception as exc:  # noqa: BLE001
+            if not args.topic and not args.random_topic:
+                print(
+                    f"ERROR: Existing encrypted vault ({vault_path}) could not be read ({type(exc).__name__}). "
+                    "Pass --topic or --random-topic to replace it.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"WARNING: Existing encrypted vault ({vault_path}) could not be read ({type(exc).__name__}); "
+                "overwriting because --topic/--random-topic was provided.",
+                file=sys.stderr,
+            )
+
+    vault_topic = str(existing_vault["topic"]) if (existing_vault and existing_vault.get("topic")) else None
+    vault_server = str(existing_vault["server"]) if (existing_vault and existing_vault.get("server")) else None
+    vault_token = str(existing_vault["ntfy_token"]) if (existing_vault and existing_vault.get("ntfy_token")) else None
+
+    if arg_server is None:
+        server = vault_server
+        ntfy_token = arg_ntfy_token if arg_ntfy_token is not None else vault_token
+    else:
+        server = arg_server
+        if arg_ntfy_token is not None:
+            ntfy_token = arg_ntfy_token
+        elif _servers_match(arg_server, vault_server):
+            ntfy_token = vault_token
+        else:
+            ntfy_token = None
+
+    topic = resolve_initial_topic(
+        args.topic,
+        args.random_topic,
+        config_paths,
+        vault_topic=vault_topic,
+    )
     fp = key_fingerprint(auth_key)
 
     try:

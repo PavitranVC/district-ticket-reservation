@@ -1431,105 +1431,116 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
         return False, "No safe non-payment Proceed/Book/Continue button found (payment buttons are never clicked)."
 
     proceed_loc = page.locator('[data-bot-proceed="1"]').first
-    await proceed_loc.click()
+    try:
+        await proceed_loc.click()
 
-    deadline = time.monotonic() + 12.0
-    while time.monotonic() < deadline:
-        await _handle_captcha_if_present(page, cfg)
-        state: dict[str, Any] = await page.evaluate(
-            """() => {
-                const url = window.location.href || '';
-                const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').toLowerCase();
-                const hasLoginModal = /log\\s*in\\s*or\\s*sign\\s*up|send otp via/i.test(text);
-                const errMatch = text.match(/(cannot leave a single|single\\s*(?:vacant\\s*)?seat|seats?\\s*(?:are\\s*)?no longer available|already\\s*booked)/i);
-                const isCheckoutUrl = /(?:^|\\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\\/|$|\\?)/i.test(url) && !/\\/(?:seat-layout|movies)\\//i.test(url);
-                const onSeatLayout = /\\/seat-layout\\//i.test(url);
-                const hasHoldTimer = (() => {
-                    const kwRe = /\\b(time|timer|mins?|minutes?|secs?|seconds?|hold|expire[sd]?|expiring|left|complete|remaining|countdown)\\b/i;
-                    const mmssRe = /(?<![\\d:])(\\d{1,2}):([0-5]\\d)(?![\\d:])/g;
-                    const suffixRe = /^\\s*(?:am|pm|hrs?|hours?)\\b/i;
-                    let m;
-                    while ((m = mmssRe.exec(text)) !== null) {
-                        const fullEnd = m.index + m[0].length;
-                        if (suffixRe.test(text.slice(fullEnd, fullEnd + 12))) continue;
-                        const totalSecs = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
-                        if (totalSecs < 60 || totalSecs > 1200) continue;
-                        const winStart = Math.max(0, m.index - 80);
-                        const winEnd = Math.min(text.length, fullEnd + 80);
-                        if (kwRe.test(text.slice(winStart, winEnd))) return true;
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            await _handle_captcha_if_present(page, cfg)
+            state: dict[str, Any] = await page.evaluate(
+                """() => {
+                    const url = window.location.href || '';
+                    const text = (document.body?.innerText || '').replace(/\\s+/g, ' ').toLowerCase();
+                    const hasLoginModal = /log\\s*in\\s*or\\s*sign\\s*up|send otp via/i.test(text);
+                    const errMatch = text.match(/(cannot leave a single|single\\s*(?:vacant\\s*)?seat|seats?\\s*(?:are\\s*)?no longer available|already\\s*booked)/i);
+                    const isCheckoutUrl = /(?:^|\\/)(?:checkout|payments?|order-summary|booking-summary|review-booking)(?:\\/|$|\\?)/i.test(url) && !/\\/(?:seat-layout|movies)\\//i.test(url);
+                    const onSeatLayout = /\\/seat-layout\\//i.test(url);
+                    const hasHoldTimer = (() => {
+                        const kwRe = /\\b(time|timer|mins?|minutes?|secs?|seconds?|hold|expire[sd]?|expiring|left|complete|remaining|countdown)\\b/i;
+                        const mmssRe = /(?<![\\d:])(\\d{1,2}):([0-5]\\d)(?![\\d:])/g;
+                        const suffixRe = /^\\s*(?:am|pm|hrs?|hours?)\\b/i;
+                        let m;
+                        while ((m = mmssRe.exec(text)) !== null) {
+                            const fullEnd = m.index + m[0].length;
+                            if (suffixRe.test(text.slice(fullEnd, fullEnd + 12))) continue;
+                            const totalSecs = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+                            if (totalSecs < 60 || totalSecs > 1200) continue;
+                            const winStart = Math.max(0, m.index - 80);
+                            const winEnd = Math.min(text.length, fullEnd + 80);
+                            if (kwRe.test(text.slice(winStart, winEnd))) return true;
+                        }
+                        return false;
+                    })();
+                    const hasCheckoutUi = /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete)/i.test(text) && (!onSeatLayout || hasHoldTimer);
+                    const payRejectRe = /pay|upi|card|wallet|netbanking|confirm\\s+payment|place\\s+order|₹/i;
+                    const acceptOrSkip = Array.from(document.querySelectorAll('button')).find(b => {
+                        if (b.getAttribute('data-bot-clicked') === '1') return false;
+                        const r = b.getBoundingClientRect();
+                        if (r.width <= 4 || r.height <= 4) return false;
+                        const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        if (payRejectRe.test(t)) return false;
+                        return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
+                    });
+                    if (acceptOrSkip) {
+                        acceptOrSkip.setAttribute('data-bot-safe-next', '1');
                     }
-                    return false;
-                })();
-                const hasCheckoutUi = /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete)/i.test(text) && (!onSeatLayout || hasHoldTimer);
-                const payRejectRe = /pay|upi|card|wallet|netbanking|confirm\\s+payment|place\\s+order|₹/i;
-                const acceptOrSkip = Array.from(document.querySelectorAll('button')).find(b => {
-                    if (b.getAttribute('data-bot-clicked') === '1') return false;
-                    const r = b.getBoundingClientRect();
-                    if (r.width <= 4 || r.height <= 4) return false;
-                    const t = (b.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                    if (payRejectRe.test(t)) return false;
-                    return /^(accept|i agree|agree|skip|no thanks|skip & continue)$/.test(t);
-                });
-                if (acceptOrSkip) {
-                    acceptOrSkip.setAttribute('data-bot-safe-next', '1');
-                }
-                return {
-                    url,
-                    hasLoginModal,
-                    inlineError: errMatch ? errMatch[0] : null,
-                    isCheckout: isCheckoutUrl || hasCheckoutUi,
-                    hasSafeNext: Boolean(acceptOrSkip),
-                    safeNextText: acceptOrSkip ? (acceptOrSkip.innerText || '').trim() : ''
-                };
-            }"""
-        )
-        if state["hasLoginModal"]:
-            return False, "District requested OTP login at Proceed (run --login to refresh ./ff_profile)."
-        if state["inlineError"] and not state["isCheckout"]:
-            return False, f"Seat selection rejected by District: {state['inlineError']}"
-        if state["isCheckout"] and not state["hasSafeNext"]:
-            return True, "Seat locked at checkout/payment screen."
-        if state["hasSafeNext"]:
-            btn_text = state["safeNextText"]
-            if not re.search(r"pay|upi|card|wallet|netbanking|confirm\s+payment|place\s+order|₹", btn_text, re.IGNORECASE):
-                logger.info("Advancing past intermediate modal button: %r", btn_text)
-                btn = page.locator('[data-bot-safe-next="1"]').first
-                await btn.evaluate("el => { el.setAttribute('data-bot-clicked', '1'); el.removeAttribute('data-bot-safe-next'); }")
-                await btn.click()
-                if hasattr(page, "wait_for_function"):
-                    await _wait_for_dom_event(
-                        page,
-                        """const url = window.location.href || '';
-                        const text = (document.body?.innerText || '').toLowerCase();
-                        return url !== arg.url ||
-                            /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up)/i.test(text);""",
-                        arg={"url": state["url"]},
-                        timeout_ms=250,
-                        poll_ms=50,
-                    )
-                else:
-                    await asyncio.sleep(0.05)
-                continue
-        if state["isCheckout"]:
-            return True, "Seat locked at checkout/payment screen."
-        if hasattr(page, "wait_for_function"):
-            await _wait_for_dom_event(
-                page,
-                """const url = window.location.href || '';
-                const text = (document.body?.innerText || '').toLowerCase();
-                return url !== arg.url ||
-                    /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up|cannot leave a single|no longer available)/i.test(text);""",
-                arg={"url": state["url"]},
-                timeout_ms=250,
-                poll_ms=50,
+                    return {
+                        url,
+                        hasLoginModal,
+                        inlineError: errMatch ? errMatch[0] : null,
+                        isCheckout: isCheckoutUrl || hasCheckoutUi,
+                        hasSafeNext: Boolean(acceptOrSkip),
+                        safeNextText: acceptOrSkip ? (acceptOrSkip.innerText || '').trim() : ''
+                    };
+                }"""
             )
-        else:
-            await asyncio.sleep(0.05)
+            if state["hasLoginModal"]:
+                return False, "District requested OTP login at Proceed (run --login to refresh ./ff_profile)."
+            if state["inlineError"] and not state["isCheckout"]:
+                return False, f"Seat selection rejected by District: {state['inlineError']}"
+            if state["isCheckout"] and not state["hasSafeNext"]:
+                return True, "Seat locked at checkout/payment screen."
+            if state["hasSafeNext"]:
+                btn_text = state["safeNextText"]
+                if not re.search(r"pay|upi|card|wallet|netbanking|confirm\s+payment|place\s+order|₹", btn_text, re.IGNORECASE):
+                    logger.info("Advancing past intermediate modal button: %r", btn_text)
+                    btn = page.locator('[data-bot-safe-next="1"]').first
+                    await btn.evaluate("el => { el.setAttribute('data-bot-clicked', '1'); el.removeAttribute('data-bot-safe-next'); }")
+                    await btn.click()
+                    if hasattr(page, "wait_for_function"):
+                        await _wait_for_dom_event(
+                            page,
+                            """const url = window.location.href || '';
+                            const text = (document.body?.innerText || '').toLowerCase();
+                            return url !== arg.url ||
+                                /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up)/i.test(text);""",
+                            arg={"url": state["url"]},
+                            timeout_ms=250,
+                            poll_ms=50,
+                        )
+                    else:
+                        await asyncio.sleep(0.05)
+                    continue
+            if state["isCheckout"]:
+                return True, "Seat locked at checkout/payment screen."
+            if hasattr(page, "wait_for_function"):
+                await _wait_for_dom_event(
+                    page,
+                    """const url = window.location.href || '';
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    return url !== arg.url ||
+                        /(?:order\\s+summary|payment\\s+options|complete\\s+(?:your\\s+)?booking|pay\\s*₹|proceed\\s+to\\s+pay|time\\s+left\\s+to\\s+complete|log\\s*in\\s*or\\s*sign\\s*up|cannot leave a single|no longer available)/i.test(text);""",
+                    arg={"url": state["url"]},
+                    timeout_ms=250,
+                    poll_ms=50,
+                )
+            else:
+                await asyncio.sleep(0.05)
+    except Exception as exc:
+        if is_browser_closed_error(exc, page=page, context=getattr(page, "context", None)):
+            raise _SeatMayBeHeldCrashError(
+                f"Browser crashed after Proceed click; seat may be held: {exc}"
+            ) from exc
+        raise
 
     return False, f"Timed out waiting for checkout confirmation (current url={page.url})."
 
 
 MAX_BROWSER_RELAUNCH_ATTEMPTS = 3
+
+
+class _SeatMayBeHeldCrashError(RuntimeError):
+    """Raised when the browser closes or crashes after Proceed has been clicked."""
 
 
 def is_browser_closed_error(exc: BaseException, *, page: Any = None, context: Any = None) -> bool:
@@ -1555,6 +1566,9 @@ def is_browser_closed_error(exc: BaseException, *, page: Any = None, context: An
             "browser closed",
             "connection closed while reading from the driver",
             "playwright connection closed",
+            "page crashed",
+            "target crashed",
+            "browser crashed",
         )
     )
 
@@ -1579,6 +1593,8 @@ async def run_booking_loop(
             max_attempts = 1 if once else cfg.polling.max_attempts
             consecutive_errors = 0
             relaunch_failures = 0
+            consecutive_browser_crashes = 0
+            crash_alert_sent_in_episode = False
             seat_held = False
             last_poll_movie_non_match = False
             last_was_soft_refresh = False
@@ -1827,6 +1843,9 @@ async def run_booking_loop(
 
                                 if locked:
                                     consecutive_errors = 0
+                                    relaunch_failures = 0
+                                    consecutive_browser_crashes = 0
+                                    crash_alert_sent_in_episode = False
                                     last_poll_movie_non_match = False
                                     last_was_soft_refresh = False
 
@@ -2046,6 +2065,9 @@ async def run_booking_loop(
                             )
 
                     consecutive_errors = 0
+                    relaunch_failures = 0
+                    consecutive_browser_crashes = 0
+                    crash_alert_sent_in_episode = False
                     last_poll_movie_non_match = is_movie_detail_url(page.url or "")
                     last_was_soft_refresh = use_soft_refresh
 
@@ -2054,6 +2076,21 @@ async def run_booking_loop(
                 except Exception as exc:  # noqa: BLE001
                     if isinstance(exc, RuntimeError) and "CAPTCHA / verification detected" in str(exc):
                         raise
+                    if isinstance(exc, _SeatMayBeHeldCrashError):
+                        await _dispatch_notifications(
+                            cfg,
+                            build_status_payload(
+                                cfg.notifications,
+                                title=f"URGENT: Seat may be held, check District now ({cfg.mode.upper()})",
+                                message=f"Browser crashed after clicking Proceed; seat may be held, check District now!\nError: {exc}",
+                                priority="urgent",
+                                tags="rotating_light,warning,ticket",
+                            ),
+                        )
+                        return BookingLockResult(
+                            success=False,
+                            reason=f"Seat may be held, check District now: {exc}",
+                        )
                     if is_browser_closed_error(exc, page=page, context=context):
                         if seat_held:
                             await _dispatch_notifications(
@@ -2070,16 +2107,31 @@ async def run_booking_loop(
                                 success=False,
                                 reason=f"Browser crashed while seat was held: {exc}",
                             )
-                        await _dispatch_notifications(
-                            cfg,
-                            build_status_payload(
-                                cfg.notifications,
-                                title=f"Browser crashed ({cfg.mode.upper()})",
-                                message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
-                                priority="high",
-                                tags="warning,arrows_counterclockwise",
-                            ),
+                        consecutive_browser_crashes += 1
+                        logger.warning(
+                            "Browser closed unexpectedly (%d/%d): %s",
+                            consecutive_browser_crashes,
+                            MAX_BROWSER_RELAUNCH_ATTEMPTS,
+                            exc,
                         )
+                        if not crash_alert_sent_in_episode:
+                            await _dispatch_notifications(
+                                cfg,
+                                build_status_payload(
+                                    cfg.notifications,
+                                    title=f"Browser crashed ({cfg.mode.upper()})",
+                                    message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
+                                    priority="high",
+                                    tags="warning,arrows_counterclockwise",
+                                ),
+                            )
+                            crash_alert_sent_in_episode = True
+                        if consecutive_browser_crashes >= MAX_BROWSER_RELAUNCH_ATTEMPTS:
+                            logger.error(
+                                "Browser crashed %d times in a row without a successful poll; exiting.",
+                                consecutive_browser_crashes,
+                            )
+                            raise SystemExit(1)
                         relaunch_ok = False
                         while relaunch_failures < MAX_BROWSER_RELAUNCH_ATTEMPTS:
                             relaunch_failures += 1
@@ -2098,7 +2150,6 @@ async def run_booking_loop(
                             try:
                                 context = await _launch_firefox_context(p, cfg)
                                 page = await _get_primary_page(context, cfg)
-                                relaunch_failures = 0
                                 relaunch_ok = True
                                 break
                             except Exception as relaunch_exc:  # noqa: BLE001

@@ -1603,6 +1603,8 @@ async def run_pattern_tracker(
 
             attempt = 0
             relaunch_failures = 0
+            consecutive_browser_crashes = 0
+            crash_alert_sent_in_episode = False
             while True:
                 attempt += 1
                 try:
@@ -1648,6 +1650,9 @@ async def run_pattern_tracker(
                     latest_snapshot = snapshot
                     polls_completed += 1
                     consecutive_failures = 0
+                    relaunch_failures = 0
+                    consecutive_browser_crashes = 0
+                    crash_alert_sent_in_episode = False
 
                     logger.info(
                         "[PATTERN] Recorded snapshot #%d: dates=%d | theatres=%d | imax=%d/%d | palazzo=%d/%d | tier=%s | new_events=%d",
@@ -1737,18 +1742,26 @@ async def run_pattern_tracker(
                     continue
                 except Exception as exc:  # noqa: BLE001
                     if is_browser_closed_error(exc, page=page, context=context):
-                        logger.warning("[PATTERN] Browser closed unexpectedly (%s); alerting and relaunching.", exc)
-                        await send_all_notifications(
-                            cfg.notifications,
-                            build_status_payload(
-                                cfg.notifications,
-                                title="Browser crashed (pattern-tracker)",
-                                message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
-                                priority="high",
-                                tags="warning,arrows_counterclockwise",
-                            ),
-                            ntfy_sender=send_ntfy,
+                        consecutive_browser_crashes += 1
+                        logger.warning(
+                            "[PATTERN] Browser closed unexpectedly (%d/%d): %s",
+                            consecutive_browser_crashes,
+                            MAX_BROWSER_RELAUNCH_ATTEMPTS,
+                            exc,
                         )
+                        if not crash_alert_sent_in_episode:
+                            await send_all_notifications(
+                                cfg.notifications,
+                                build_status_payload(
+                                    cfg.notifications,
+                                    title="Browser crashed (pattern-tracker)",
+                                    message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
+                                    priority="high",
+                                    tags="warning,arrows_counterclockwise",
+                                ),
+                                ntfy_sender=send_ntfy,
+                            )
+                            crash_alert_sent_in_episode = True
                         if once:
                             return PatternTrackerResult(
                                 success=False,
@@ -1761,6 +1774,12 @@ async def run_pattern_tracker(
                                 recommendations=recommendations,
                                 summary_path=str(summary_md_path),
                             )
+                        if consecutive_browser_crashes >= MAX_BROWSER_RELAUNCH_ATTEMPTS:
+                            logger.error(
+                                "[PATTERN] Browser crashed %d times in a row without a successful poll; exiting.",
+                                consecutive_browser_crashes,
+                            )
+                            raise SystemExit(1)
                         relaunch_ok = False
                         while relaunch_failures < MAX_BROWSER_RELAUNCH_ATTEMPTS:
                             relaunch_failures += 1
@@ -1779,7 +1798,6 @@ async def run_pattern_tracker(
                             try:
                                 context = await _launch_firefox_context(p, cfg)
                                 page = await _get_primary_page(context, cfg)
-                                relaunch_failures = 0
                                 relaunch_ok = True
                                 break
                             except Exception as relaunch_exc:  # noqa: BLE001
