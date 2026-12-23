@@ -942,3 +942,140 @@ def test_crash_loop_exits_after_three_crashes_with_single_alert_and_30m_cooldown
         assert r_after.status == "CRASH"
         assert r_after.alerts_sent == 1
         assert len(crash_alerts) == 2
+
+
+def test_multi_sweep_uses_cached_show_meta_seat_url_when_discovered_url_empty(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    link = "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    cached_url = "https://www.district.in/movies/seat-layout/abc123?fromdate=2026-12-27"
+    show_key = "dune|pvr-palazzo|2026-12-27|13:25|IMAX 2D"
+    theatre = "PVR Palazzo, The Nexus Vijaya Mall, Chennai"
+    used_direct_urls: list[str] = []
+    click_calls = 0
+
+    with RunCatalog(tmp_path / "catalog.db", runs_dir=tmp_path / "runs") as catalog:
+        run = catalog.create_run(
+            title="Dune: Part Three",
+            link=link,
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=clock(),
+        )
+        entry = build_watchlist_entry(
+            link=link,
+            run_id=run.run_id,
+            title="Dune: Part Three",
+            chosen_theatres=(theatre,),
+            formats=("IMAX 2D",),
+            dates=("2026-12-27",),
+            weekdays=(),
+            time_range={"start": "13:00", "end": "14:00"},
+            wanted_rows=("E",),
+            seat_number_range={"min": 1, "max": 20},
+            seats_together=1,
+            alert_style="silent",
+        )
+        with catalog.open_run_store(run.run_id) as store:
+            store.record_snapshot(
+                show_key=show_key,
+                theatre_name=theatre,
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-27",
+                show_time="01:25 PM",
+                seat_url=cached_url,
+                raw_seats=[{"seat_id": "E10", "row_label": "E", "seat_number": 10, "status": "open"}],
+                captured_at_ms=clock() - 2 * 3600_000,
+            )
+
+        async def movie_loader(_entry, _ts):
+            return "Dune: Part Three", [
+                {
+                    "show_key": show_key,
+                    "theatre_name": theatre,
+                    "movie_name": "Dune: Part Three",
+                    "format_label": "IMAX 2D",
+                    "show_date": "2026-12-27",
+                    "show_time": "01:25 PM",
+                    "seat_url": "",  # empty on discovered link
+                }
+            ]
+
+        async def direct_reader(_entry, _show, seat_url, _ts):
+            used_direct_urls.append(seat_url)
+            return [{"seat_id": "E10", "row_label": "E", "seat_number": 10, "status": "open"}], "top"
+
+        async def click_reader(_entry, _show, _ts):
+            nonlocal click_calls
+            click_calls += 1
+            return [], "top", ""
+
+        runner = MultiSweepRunner(
+            catalog,
+            [entry],
+            _make_cfg(),
+            mode="Balanced",
+            movie_loader=movie_loader,
+            seat_reader=direct_reader,
+            click_reader=click_reader,
+            clock_ms=clock,
+        )
+        res = asyncio.run(runner.step(clock()))
+        assert res.status == "OK"
+        assert used_direct_urls == [cached_url]
+        assert click_calls == 0
+
+
+def test_multi_sweep_keeps_heartbeat_fresh_while_waiting_between_movie_refreshes(
+    tmp_path: Path,
+) -> None:
+    clock = FakeClock()
+    link = "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    with RunCatalog(tmp_path / "catalog.db", runs_dir=tmp_path / "runs") as catalog:
+        run = catalog.create_run(
+            title="Dune: Part Three",
+            link=link,
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=clock(),
+        )
+        entry = build_watchlist_entry(
+            link=link,
+            run_id=run.run_id,
+            title="Dune: Part Three",
+            chosen_theatres=("PVR Palazzo",),
+            formats=("IMAX 2D",),
+            dates=("2026-12-27",),
+            weekdays=(),
+            time_range={"start": "13:00", "end": "14:00"},
+            wanted_rows=("E",),
+            seat_number_range={"min": 1, "max": 20},
+            seats_together=1,
+            alert_style="silent",
+        )
+
+        async def empty_movie_loader(_entry, _ts):
+            return "Dune: Part Three", []
+
+        async def unused_reader(_entry, _show, _seat_url, _ts):
+            return [], "top"
+
+        runner = MultiSweepRunner(
+            catalog,
+            [entry],
+            _make_cfg(),
+            mode="Balanced",
+            movie_loader=empty_movie_loader,
+            seat_reader=unused_reader,
+            clock_ms=clock,
+        )
+        asyncio.run(runner.step(clock()))
+        hb1 = catalog.get_run(run.run_id).last_heartbeat_ms
+
+        # Advance 5 minutes (less than 20m movie refresh interval, still alive).
+        clock.advance_ms(5 * 60_000)
+        res2 = asyncio.run(runner.step(clock()))
+        assert res2.movie_pages_loaded == 0
+        hb2 = catalog.get_run(run.run_id).last_heartbeat_ms
+        assert hb2 is not None and hb1 is not None and hb2 > hb1
+        assert catalog.get_run(run.run_id).health == "SCANNING"

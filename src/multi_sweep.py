@@ -61,6 +61,7 @@ from src.run_catalog import (
     DEFAULT_HEARTBEAT_TIMEOUT_MS,
     HALF_SPEED_DURATION_MS,
     HEALTH_INTERRUPTED,
+    HEALTH_SCANNING,
     USER_CHOICE_ACTIVE,
     GlobalBlockState,
     RunCatalog,
@@ -998,6 +999,12 @@ class MultiSweepRunner:
             candidate_url = _clean_space(show.get("seat_url"))
             if candidate_url and not is_district_https_url(candidate_url):
                 candidate_url = ""
+            if not candidate_url:
+                with self.catalog.open_run_store(run.run_id) as store:
+                    meta = store.get_show_meta(sk)
+                    cached_url = _clean_space(meta.get("seat_url")) if meta else ""
+                    if cached_url and is_district_https_url(cached_url):
+                        candidate_url = cached_url
 
             tried_direct = False
             if candidate_url:
@@ -1163,6 +1170,11 @@ class MultiSweepRunner:
                         relays_sent += 1
 
             self.catalog.record_heartbeat(run.run_id, now_ms=ts_ms)
+
+        # Keep heartbeat fresh for alive SCANNING runs waiting between scheduled refreshes.
+        for run, _entry in active_pairs:
+            if run.health == HEALTH_SCANNING:
+                self.catalog.record_heartbeat(run.run_id, now_ms=ts_ms)
 
         # Reset crash counter ONLY after a full successful sweep with actual work completed.
         if not had_partial_failure and (movie_loads_done > 0 or seat_reads_done > 0):
