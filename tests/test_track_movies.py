@@ -722,3 +722,60 @@ def test_bat_launcher_exists_is_thin_and_readme_updated() -> None:
     assert "ff_profile_multi" in readme_text
     assert "seat_tracker.lock" in readme_text
     assert "run_catalog import" in readme_text
+
+
+def test_add_movie_backfills_watchlist_for_imported_existing_run(tmp_path: Path) -> None:
+    paths = tm.TrackerPaths.under(tmp_path)
+    link = "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        imported = catalog.create_run(
+            title="Dune: Part Three",
+            link=link,
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_NOW_MS,
+        )
+        imported_run_id = imported.run_id
+
+    # Imported run exists in catalog.db, but watchlist.json does not exist yet.
+    assert not paths.watchlist_path.exists()
+    loads = 0
+
+    def fake_loader(_parsed, _ts):
+        nonlocal loads
+        loads += 1
+        return tm.MoviePageInfo(
+            title="Dune: Part Three",
+            theatres=("PVR Palazzo", "SPI Sathyam"),
+            formats=("IMAX 2D",),
+        )
+
+    launcher, io, _ = _make_launcher(
+        tmp_path,
+        [
+            "2",  # Add movie
+            link,
+            "1",  # theatre: PVR Palazzo
+            "1",  # format: IMAX 2D
+            "",   # days default
+            "",   # time default
+            "",   # rows default
+            "",   # seat range default
+            "",   # seats together default
+            "",   # alert style default
+            "0",  # Exit
+        ],
+        page_loader=fake_loader,
+    )
+    assert launcher.run_menu() == tm.EXIT_OK
+    assert loads == 1
+    assert f"Added watchlist entry for existing run {imported_run_id}" in io.output
+
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        live = catalog.list_live_runs()
+        assert len(live) == 1
+        assert live[0].run_id == imported_run_id
+
+    entries = load_watchlist(paths.watchlist_path)
+    assert len(entries) == 1
+    assert entries[0].run_id == imported_run_id
+    assert entries[0].chosen_theatres == ("PVR Palazzo",)

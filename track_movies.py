@@ -1280,6 +1280,33 @@ class MultiMovieLauncher:
                     f"Existing {run.user_choice} run selected (no duplicate created): "
                     f"{run.title} [{run.run_id}] ({run.health})."
                 )
+                existing_entries = load_watchlist(self.paths.watchlist_path)
+                if any(e.run_id == run.run_id for e in existing_entries):
+                    return run
+                self.print_fn(
+                    "This run is not in watchlist.json yet. "
+                    "Loading its movie page once to configure tracking filters..."
+                )
+                page_info = self._load_counted_movie_page(catalog, parsed)
+                if page_info is None:
+                    return run
+                prefs = self._prompt_movie_preferences(page_info=page_info)
+                entry = build_watchlist_entry(
+                    link=parsed.canonical_url,
+                    run_id=run.run_id,
+                    title=run.title or page_info.title,
+                    chosen_theatres=prefs["chosen_theatres"],
+                    formats=prefs["formats"],
+                    dates=prefs["dates"],
+                    weekdays=prefs["weekdays"],
+                    time_range=prefs["time_range"],
+                    wanted_rows=prefs["wanted_rows"],
+                    seat_number_range=prefs["seat_number_range"],
+                    seats_together=prefs["seats_together"],
+                    alert_style=prefs["alert_style"],
+                )
+                self._upsert_watchlist_entry(entry)
+                self.print_fn(f"Added watchlist entry for existing run {run.run_id}.")
                 return run
 
             if decision.action == "prompt_archived" and decision.archived_runs:
