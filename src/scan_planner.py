@@ -294,11 +294,12 @@ def _build_suggestions(
             break
         saved_total = (60.0 / t_max) * _seat_multiplier()
         suggested_shows.add(show.show_key)
+        when_label = " ".join(p for p in (show.date_label, show.show_time_label) if p)
         suggestions.append(
             DropSuggestion(
                 kind="show",
                 identifier=show.show_key,
-                label=f"{show.title} @ {show.theatre_name}" + (f" ({show.show_time_label})" if show.show_time_label else ""),
+                label=f"{show.title} @ {show.theatre_name}" + (f" ({when_label})" if when_label else ""),
                 reason=(
                     f"Exceeds {mode.name} limit of {mode.max_shows} show(s) "
                     f"({len(active_items)} active)."
@@ -322,11 +323,12 @@ def _build_suggestions(
             saved_total = rate * _seat_multiplier()
             remaining_reads -= rate
             suggested_shows.add(show.show_key)
+            when_label = " ".join(p for p in (show.date_label, show.show_time_label) if p)
             suggestions.append(
                 DropSuggestion(
                     kind="show",
                     identifier=show.show_key,
-                    label=f"{show.title} @ {show.theatre_name}" + (f" ({show.show_time_label})" if show.show_time_label else ""),
+                    label=f"{show.title} @ {show.theatre_name}" + (f" ({when_label})" if when_label else ""),
                     reason=(
                         f"Reduces {tier} seat-read demand ({rate:.1f}/hr) "
                         f"to restore comfortable headroom."

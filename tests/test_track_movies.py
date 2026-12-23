@@ -779,3 +779,81 @@ def test_add_movie_backfills_watchlist_for_imported_existing_run(tmp_path: Path)
     assert len(entries) == 1
     assert entries[0].run_id == imported_run_id
     assert entries[0].chosen_theatres == ("PVR Palazzo",)
+
+
+def test_edit_accepts_numbers_and_plan_filters_by_watchlist_entry(tmp_path: Path) -> None:
+    from src.seat_timeline import SeatTimelineStore
+
+    paths = tm.TrackerPaths.under(tmp_path)
+    link = "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        run = catalog.create_run(
+            title="Dune: Part Three",
+            link=link,
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_NOW_MS,
+        )
+        run_id = run.run_id
+        db_path = run.db_path
+
+    # Seed two theatres in the run DB (both upcoming).
+    with SeatTimelineStore(db_path) as store:
+        for idx, (theatre, show_time) in enumerate(
+            [
+                ("PVR Palazzo", "01:05 PM"),
+                ("INOX Phoenix", "04:40 PM"),
+            ]
+        ):
+            store.record_snapshot(
+                show_key=f"show-{idx}",
+                theatre_name=theatre,
+                movie_name="Dune: Part Three",
+                format_label="IMAX 2D",
+                show_date="2026-12-27",
+                show_time=show_time,
+                raw_seats=[{"seat_id": "E10", "row_label": "E", "seat_number": 10, "status": "open"}],
+                captured_at_ms=BASE_NOW_MS,
+            )
+
+    entry = build_watchlist_entry(
+        link=link,
+        run_id=run_id,
+        title="Dune: Part Three",
+        chosen_theatres=("PVR Palazzo", "INOX Phoenix"),
+        formats=("IMAX 2D",),
+        weekdays=("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+        time_range={"start": "09:00", "end": "23:59"},
+        wanted_rows=("E",),
+        seat_number_range={"min": 1, "max": 20},
+        seats_together=1,
+        alert_style="ring",
+    )
+    tm.save_watchlist([entry], paths.watchlist_path)
+
+    launcher, _io, _ = _make_launcher(
+        tmp_path,
+        [
+            "3",  # Edit
+            "1",  # Movie 1
+            "1",  # Choose theatre #1 -> PVR Palazzo (NOT literal "1"!)
+            "",   # Keep format
+            "",   # Keep days
+            "",   # Keep time range
+            "",   # Keep rows
+            "",   # Keep seat range
+            "",   # Keep seats together
+            "",   # Keep alert style
+            "0",  # Exit
+        ],
+    )
+    assert launcher.run_menu() == tm.EXIT_OK
+
+    updated = load_watchlist(paths.watchlist_path)
+    assert updated[0].chosen_theatres == ("PVR Palazzo",)
+
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        planned = tm.collect_planned_shows_from_db(
+            catalog.list_live_runs(), updated, BASE_NOW_MS
+        )
+    assert len(planned) == 1
+    assert planned[0].theatre_name == "PVR Palazzo"

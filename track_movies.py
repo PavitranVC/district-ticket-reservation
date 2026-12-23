@@ -38,6 +38,7 @@ from src.multi_sweep import (
     MultiSweepRunner,
     collect_entry_show_links,
 )
+from src.multi_sweep import matches_watchlist_entry
 from src.multi_viewer import DEFAULT_REPORT_DIR, MultiViewer
 from src.pattern_tracker import (
     IST,
@@ -594,6 +595,14 @@ def collect_planned_shows_from_db(
             show_time = str(row["show_time"] or "")
             if is_show_past(show_date, show_time, now_ms):
                 continue
+            show_dict = {
+                "theatre_name": str(row["theatre_name"] or ""),
+                "format_label": str(row["format_label"] or ""),
+                "show_date": show_date,
+                "show_time": show_time,
+            }
+            if not matches_watchlist_entry(show_dict, entry):
+                continue
             start_ms = _parse_show_start_ms(show_date, show_time)
             if start_ms is None:
                 continue
@@ -603,13 +612,13 @@ def collect_planned_shows_from_db(
                     show_key=sk,
                     run_id=run.run_id,
                     title=str(row["movie_name"] or entry.title),
-                    theatre_name=str(row["theatre_name"] or ""),
+                    theatre_name=show_dict["theatre_name"],
                     start_ms=start_ms,
                     first_seen_ms=int(row["first_seen_ms"]) if row["first_seen_ms"] is not None else None,
                     is_must_have=(entry.must_have_show == sk),
                     date_label=show_date,
                     show_time_label=show_time,
-                    format_label=str(row["format_label"] or ""),
+                    format_label=show_dict["format_label"],
                 )
             )
     return planned
@@ -1046,16 +1055,25 @@ class MultiMovieLauncher:
                 lambda s: _parse_number_selection(s, page_info.theatres),
             )
         elif existing is not None:
+            self.print_fn("Current theatres:")
+            for idx, name in enumerate(existing.chosen_theatres, start=1):
+                self.print_fn(f"  {idx}. {name}")
             default_t = ", ".join(existing.chosen_theatres)
+
+            def _parse_edit_theatres(s: str) -> list[str]:
+                raw = s.strip()
+                if not raw:
+                    return list(existing.chosen_theatres)
+                tokens = [t.strip() for t in raw.split(",") if t.strip()]
+                if all(t.isdigit() for t in tokens):
+                    return _parse_number_selection(raw, list(existing.chosen_theatres))
+                return tokens
+
             chosen_theatres = _prompt_with_retry(
                 self.input_fn,
                 self.print_fn,
-                f"Theatres (comma-separated, Enter keeps [{default_t}]): ",
-                lambda s: (
-                    [t.strip() for t in s.split(",") if t.strip()]
-                    if s.strip()
-                    else list(existing.chosen_theatres)
-                ),
+                f"Theatres (number(s) or comma-separated names, Enter keeps [{default_t}]): ",
+                _parse_edit_theatres,
             )
         else:
             chosen_theatres = _prompt_with_retry(
@@ -1080,16 +1098,25 @@ class MultiMovieLauncher:
                 lambda s: _parse_number_selection(s, page_info.formats),
             )
         elif existing is not None:
+            self.print_fn("Current formats:")
+            for idx, fmt in enumerate(existing.formats, start=1):
+                self.print_fn(f"  {idx}. {fmt}")
             default_f = ", ".join(existing.formats)
+
+            def _parse_edit_formats(s: str) -> list[str]:
+                raw = s.strip()
+                if not raw:
+                    return list(existing.formats)
+                tokens = [f.strip() for f in raw.split(",") if f.strip()]
+                if all(f.isdigit() for f in tokens):
+                    return _parse_number_selection(raw, list(existing.formats))
+                return tokens
+
             formats = _prompt_with_retry(
                 self.input_fn,
                 self.print_fn,
-                f"Formats (comma-separated, Enter keeps [{default_f}]): ",
-                lambda s: (
-                    [f.strip() for f in s.split(",") if f.strip()]
-                    if s.strip()
-                    else list(existing.formats)
-                ),
+                f"Formats (number(s) or comma-separated names, Enter keeps [{default_f}]): ",
+                _parse_edit_formats,
             )
         else:
             formats = _prompt_with_retry(
