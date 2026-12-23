@@ -2529,6 +2529,23 @@ def format_seat_timeline_summary(store: SeatTimelineStore) -> str:
     return "\n".join(lines)
 
 
+REPORT_CSP_CONTENT = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; base-uri 'none'; form-action 'none'"
+)
+
+
+def get_report_css() -> str:
+    """Return the CSS stylesheet body used by the single-file offline HTML player."""
+    start_tag = "<style>"
+    end_tag = "</style>"
+    s_idx = _HTML_TEMPLATE.find(start_tag)
+    e_idx = _HTML_TEMPLATE.find(end_tag, s_idx + len(start_tag)) if s_idx != -1 else -1
+    if s_idx == -1 or e_idx == -1:
+        return ""
+    return _HTML_TEMPLATE[s_idx + len(start_tag) : e_idx]
+
+
 _HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
