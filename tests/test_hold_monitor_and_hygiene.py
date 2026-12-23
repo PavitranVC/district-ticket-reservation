@@ -648,9 +648,10 @@ class TestBookingLoopIntegrationMocks:
         monkeypatch.setattr("src.district_bot._launch_firefox_context", fake_launch)
         monkeypatch.setattr("src.district_bot.send_ntfy", fake_send)
 
-        with pytest.raises(RuntimeError, match="HTTP 429"):
-            asyncio.run(run_booking_loop(cfg, once=True))
-        assert any("CAPTCHA" in t for t in alerts)
+        transient_res = asyncio.run(run_booking_loop(cfg, once=True))
+        assert transient_res.success is False
+        assert "HTTP 429" in transient_res.reason
+        assert not any("CAPTCHA" in t for t in alerts)
 
         # OTP login failure sends LOGIN REQUIRED (not CAPTCHA); seat-taken retries next cycle when not once
         class ProceedFailPage(BlockPage):

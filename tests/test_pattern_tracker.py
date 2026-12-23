@@ -511,7 +511,7 @@ class TestMarkdownAndCliIntegration:
             target_date="2026-12-27",
             movie_url="https://www.district.in/movies/dune",
         )
-        assert payload.headers["Priority"] == "default"
+        assert payload.headers["Priority"] == "high"
         assert "SEAT LOCKED" not in payload.headers["Title"]
         assert "Palazzo IMAX 2D Opened" in payload.headers["Title"]
         assert "01:05 PM" in payload.body
@@ -698,7 +698,7 @@ class TestMarkdownAndCliIntegration:
         assert result.polls_completed == 1
         assert result.events_detected == 2  # NEW_DATE + PALAZZO_IMAX_OPENED for 21 Mon
         assert len(ntfy_sent) == 1
-        assert ntfy_sent[0].headers["Priority"] == "default"
+        assert ntfy_sent[0].headers["Priority"] == "high"
         assert (logs_dir / "release_pattern.jsonl").exists()
         assert (logs_dir / "release_events.jsonl").exists()
         assert (logs_dir / "release_pattern_summary.md").exists()
