@@ -23,7 +23,6 @@ class AlarmDismissReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_DISMISS_ALARM) return
-        val alertId = intent.getLongExtra(EXTRA_ALERT_ID, 0L)
-        SunlightAlarmCoordinator.stopAlarm(context.applicationContext, alertId)
+        SunlightAlarmCoordinator.stopAlarm(context.applicationContext, 0L)
     }
 }

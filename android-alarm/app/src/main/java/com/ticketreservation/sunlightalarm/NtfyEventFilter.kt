@@ -42,7 +42,7 @@ object NtfyEventFilter {
         return out
     }
 
-    private fun parsePriority(rawPriority: Any?, fallback: Int): Int {
+    internal fun parsePriority(rawPriority: Any?, fallback: Int): Int {
         return when (rawPriority) {
             is Number -> rawPriority.toInt().coerceIn(1, 5)
             is String -> {
@@ -85,7 +85,8 @@ object NtfyEventFilter {
         requireContextBinding: Boolean? = null,
         hasStoredAuthKey: Boolean = false,
         onVerifiedNonce: ((String) -> Unit)? = null,
-        onTimelineUpdate: ((String, JSONObject) -> Unit)? = null
+        onTimelineUpdate: ((String, JSONObject) -> Unit)? = null,
+        onEncryptedWhenUnpaired: (() -> Unit)? = null
     ): NtfyAlarmPayload? {
         val trimmed = jsonLine.trim()
         if (!trimmed.startsWith("{")) return null
@@ -192,6 +193,7 @@ object NtfyEventFilter {
         } else {
             val isEnvelope = innerJsonObj != null && isSignedEnvelopeShape(innerJsonObj)
             if (isEnvelope && !innerJsonObj!!.has("payload")) {
+                onEncryptedWhenUnpaired?.invoke()
                 // v2 encrypted envelope cannot be displayed without verifying & decrypting
                 return null
             }
@@ -246,7 +248,7 @@ object NtfyEventFilter {
         }.lowercase()
 
         val keywordMatch = TRIGGER_KEYWORDS.any { kw -> combinedText.contains(kw) }
-        if (priority < 4 && !keywordMatch) {
+        if (!authenticated && priority < 4 && !keywordMatch) {
             return null
         }
 

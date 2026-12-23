@@ -11,6 +11,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
 
 class SunlightAlarmController(
     private val context: Context,
@@ -46,6 +47,21 @@ class SunlightAlarmController(
         stopBotBtn.setOnClickListener { stopBotAndDismiss() }
     }
 
+    companion object {
+        internal fun badgeForTitle(title: String): String {
+            val upper = title.trim().uppercase(Locale.US)
+            return when {
+                upper.startsWith("TEST:") -> "TEST SUNLIGHT ALARM"
+                upper.contains("BOOKING CONFIRMED") -> "BOOKING CONFIRMED"
+                upper.contains("HOLD EXPIRED") -> "HOLD EXPIRED"
+                upper.contains("CAPTCHA") -> "ACTION NEEDED: CAPTCHA"
+                upper.contains("LOGIN") || upper.contains("LOG IN") || upper.contains("SIGN IN") -> "ACTION NEEDED: LOGIN"
+                upper.contains("SEAT LOCKED") -> "SEAT LOCKED — PAY NOW!"
+                else -> "TICKET ALERT"
+            }
+        }
+    }
+
     fun start(
         alertId: Long,
         title: String,
@@ -57,12 +73,7 @@ class SunlightAlarmController(
         this.checkoutUrl = checkoutUrl?.takeIf { it.isNotBlank() }
         this.startedAtMs = startedAtMs
 
-        val upper = title.uppercase()
-        badgeView.text = when {
-            upper.contains("CAPTCHA") -> "ACTION NEEDED: CAPTCHA"
-            upper.contains("TEST") -> "TEST SUNLIGHT ALARM"
-            else -> "SEAT LOCKED — PAY NOW!"
-        }
+        badgeView.text = badgeForTitle(title)
         titleView.text = title.ifBlank { "SEAT LOCKED!" }
         messageView.text = message.ifBlank {
             "District ticket alert triggered. Open District to complete payment!"
@@ -105,7 +116,7 @@ class SunlightAlarmController(
 
     private fun dismiss() {
         stopUi()
-        SunlightAlarmCoordinator.stopAlarm(context, alertId)
+        SunlightAlarmCoordinator.stopAlarm(context, 0L)
         onFinish()
     }
 

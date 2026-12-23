@@ -122,6 +122,7 @@ object SunlightAlarmDispatcher {
     ): NtfyAlarmPayload? {
         val appContext = context.applicationContext
         var timelineUpdate: JSONObject? = null
+        var encryptedWhenUnpaired = false
         val payload = synchronized(stateLock) {
             ensureSeededLocked(appContext)
             val hasStoredAuthKey = AlarmPreferences.hasStoredAuthKey(appContext)
@@ -150,7 +151,8 @@ object SunlightAlarmDispatcher {
                         }
                         timelineUpdate = obj
                     }
-                }
+                },
+                onEncryptedWhenUnpaired = { encryptedWhenUnpaired = true }
             )
             if (parsed == null) {
                 return@synchronized null
@@ -167,6 +169,15 @@ object SunlightAlarmDispatcher {
             parsed
         }
 
+        if (encryptedWhenUnpaired) {
+            AlarmPreferences.setStatus(appContext, "UNPAIRED", "Encrypted alert received - pair this phone")
+            AlarmPreferences.setLastEvent(appContext, "Encrypted alert received - pair this phone")
+            appContext.sendBroadcast(
+                Intent(NtfyListenerService.ACTION_STATUS_CHANGED).setPackage(appContext.packageName)
+            )
+            return null
+        }
+
         val capturedTimeline = timelineUpdate
         if (capturedTimeline != null) {
             handleTimelineUpdate(appContext, capturedTimeline, sourceLabel)
@@ -178,7 +189,11 @@ object SunlightAlarmDispatcher {
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(appContext, "Last alert ($ts via $sourceLabel): ${payload.title}")
-        triggerSilentSunlightAlarm(appContext, payload)
+        if (shouldRingAlarm(payload)) {
+            triggerSilentSunlightAlarm(appContext, payload)
+        } else {
+            postSilentInfoNotification(appContext, payload)
+        }
         return payload
     }
 
@@ -224,6 +239,7 @@ object SunlightAlarmDispatcher {
             val message = payloadObj.optString("message", "").trim()
                 .ifBlank { payloadObj.optString("body", "").trim() }
                 .ifBlank { title }
+            val priority = NtfyEventFilter.parsePriority(payloadObj.opt("priority"), 3)
             val clickUrl = payloadObj.optString("click", "").trim()
                 .ifBlank { payloadObj.optString("clickUrl", "").trim() }
                 .ifBlank { checkoutUrlRegex.find(message)?.value?.trimEnd('.', ',', ';', ':', '!', '?').orEmpty() }
@@ -233,7 +249,7 @@ object SunlightAlarmDispatcher {
                 id = "",
                 title = title,
                 message = message,
-                priority = 5,
+                priority = priority,
                 tags = listOf("ntfy-fcm"),
                 clickUrl = clickUrl,
                 authenticated = true
@@ -251,7 +267,11 @@ object SunlightAlarmDispatcher {
 
         val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
         AlarmPreferences.setLastEvent(appContext, "Last alert ($ts via $sourceLabel): ${payload.title}")
-        triggerSilentSunlightAlarm(appContext, payload)
+        if (shouldRingAlarm(payload)) {
+            triggerSilentSunlightAlarm(appContext, payload)
+        } else {
+            postSilentInfoNotification(appContext, payload)
+        }
         return payload
     }
 
@@ -440,6 +460,7 @@ object SunlightAlarmDispatcher {
             .setSound(null)
             .setAutoCancel(true)
             .setContentIntent(fullScreenPendingIntent)
+            .setDeleteIntent(dismissPendingIntent)
             .addAction(
                 NotificationCompat.Action.Builder(
                     0,
@@ -521,6 +542,30 @@ object SunlightAlarmDispatcher {
             pendingFallbackRunnables[session.alertId] = fallbackRunnable
         }
         mainHandler.postDelayed(fallbackRunnable, FSI_FALLBACK_DELAY_MS)
+    }
+
+    internal fun shouldRingAlarm(payload: NtfyAlarmPayload): Boolean =
+        if (payload.authenticated) payload.priority >= 4 else true
+
+    private fun postSilentInfoNotification(appContext: Context, payload: NtfyAlarmPayload) {
+        ensureNotificationChannels(appContext)
+        val notification = NotificationCompat.Builder(appContext, NtfyListenerService.SEAT_TRENDS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_sun_alarm)
+            .setContentTitle(payload.title)
+            .setContentText(payload.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(payload.message))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setSilent(true)
+            .setSound(null)
+            .setAutoCancel(true)
+            .build()
+        try {
+            val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NtfyListenerService.NOTIFICATION_ID_TRENDS + 1, notification)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to post silent low-priority verified alert notification", e)
+        }
     }
 
     internal fun shouldUseOverlayFallback(canOverlay: Boolean, isKeyguardLocked: Boolean): Boolean =

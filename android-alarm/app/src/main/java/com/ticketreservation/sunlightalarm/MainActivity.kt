@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var notificationBridgeStatusText: TextView
     private lateinit var notificationBridgeBtn: Button
     private lateinit var remoteTopicHint: TextView
+    private lateinit var stopAlarmButton: Button
     private lateinit var pairedKeyStatusText: TextView
     private lateinit var scanQrBtn: Button
     private lateinit var pasteKeyBtn: Button
@@ -157,6 +158,11 @@ class MainActivity : AppCompatActivity() {
         notificationBridgeStatusText = findViewById(R.id.notificationBridgeStatusText)
         notificationBridgeBtn = findViewById(R.id.notificationBridgeBtn)
         remoteTopicHint = findViewById(R.id.remoteTopicHint)
+        stopAlarmButton = findViewById(R.id.stopAlarmButton)
+        stopAlarmButton.setOnClickListener {
+            SunlightAlarmCoordinator.stopAlarm(this, 0L)
+            refreshUi()
+        }
         pairedKeyStatusText = findViewById(R.id.pairedKeyStatusText)
         scanQrBtn = findViewById(R.id.scanQrBtn)
         pasteKeyBtn = findViewById(R.id.pasteKeyBtn)
@@ -244,6 +250,7 @@ class MainActivity : AppCompatActivity() {
                 checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
                 wakeScreen = true
             )
+            refreshUi()
             val testIntent = AlarmActivity.createIntent(
                 context = this,
                 title = session.title,
@@ -427,6 +434,9 @@ class MainActivity : AppCompatActivity() {
         if (!currentlyLocked) {
             saveTopicInputToPrefs()
             AlarmPreferences.setTopicLocked(this, true)
+            if (AlarmPreferences.isListenerEnabled(this)) {
+                NtfyListenerService.startService(this, disableOnFailure = false)
+            }
             refreshUi()
             Toast.makeText(this, "Topic locked", Toast.LENGTH_SHORT).show()
         } else {
@@ -507,6 +517,9 @@ class MainActivity : AppCompatActivity() {
                 AlarmPreferences.clearAuthKey(this)
                 AlarmPreferences.clearNtfyToken(this)
                 AlarmPreferences.clearNtfyServer(this)
+                if (AlarmPreferences.isListenerEnabled(this)) {
+                    NtfyListenerService.startService(this, disableOnFailure = false)
+                }
                 refreshUi()
                 Toast.makeText(this, "Paired key cleared", Toast.LENGTH_SHORT).show()
             }
@@ -751,6 +764,11 @@ class MainActivity : AppCompatActivity() {
         lastEventText.text = AlarmPreferences.getLastEvent(this)
         updateHealthDiagnostics()
         remoteTopicHint.text = "Command topic: ${AlarmPreferences.getCommandTopic(this)}"
+        stopAlarmButton.visibility = if (SunlightAlarmCoordinator.currentState() != null) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

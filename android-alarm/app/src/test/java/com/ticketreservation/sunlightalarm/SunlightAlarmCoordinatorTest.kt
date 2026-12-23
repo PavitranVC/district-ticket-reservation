@@ -450,4 +450,48 @@ class SunlightAlarmCoordinatorTest {
         assertFalse(core.isAwaitingKeyguardDismiss(secondActivity))
         assertTrue(core.shouldFinishOnResume(secondActivity, second.alertId))
     }
+
+    @Test
+    fun alert2ReplacingAlert1_explicitStopZeroStopsAlert2_andOldScreenDestroyDoesNot() {
+        val backend = FakeAlarmPlatformBackend()
+        val core = SunlightAlarmCoordinator.AlarmSessionCore(backend)
+        val act1 = FakeAlarmActivityHandle()
+
+        val first = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "First hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+        core.registerActivity(act1)
+
+        val second = core.beginAlarmSession(
+            appContext = null,
+            title = "SEAT LOCKED!",
+            message = "Second hold",
+            checkoutUrl = DistrictDeepLinkHelper.TEST_DUNE_3_URL,
+            wakeScreen = true
+        )
+
+        // Old screen (alert 1) destroying must NOT stop newer alert 2
+        core.unregisterActivity(
+            activity = act1,
+            boundAlertId = first.alertId,
+            isFinishing = true,
+            isChangingConfigurations = false,
+            appContext = null
+        )
+        assertTrue(core.isAlertActive(second.alertId))
+        assertEquals(0, backend.vibrationCancelCount)
+
+        // Explicit dismiss / swipe / Stop alarm passes expectedAlertId = 0L and stops whatever is active
+        core.stopAlarm(appContext = null, expectedAlertId = 0L)
+        assertNull(core.currentState())
+        assertTrue(core.isAlertDismissed(second.alertId))
+        assertEquals(1, backend.vibrationCancelCount)
+        assertEquals(1, backend.wakeLockReleaseCount)
+        assertEquals(1, backend.notificationCancelCount)
+        assertEquals(1, backend.overlayDismissCount)
+    }
 }

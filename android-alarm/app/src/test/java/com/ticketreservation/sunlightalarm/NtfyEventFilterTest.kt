@@ -355,4 +355,67 @@ class NtfyEventFilterTest {
         )
         assertEquals(1, polledUnpaired.size)
     }
+
+    @Test
+    fun verifiedPriority3DuneAlertIsReturnedButDoesNotRingAndUnpairedEncryptedInvokesCallback() {
+        val now = 1_797_300_000_000L
+        val authKey = "dtk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val inner = org.json.JSONObject()
+            .put("type", "STATUS")
+            .put("title", "Dune: Part Three status update")
+            .put("message", "Dune seats still filling")
+            .put("priority", 3)
+
+        val encryptedMsg = CryptoAuth.signEnvelope(
+            inner,
+            secret = authKey,
+            nowMs = now,
+            topic = "district-palazzo-dune3-chennai-alert",
+            channel = "ntfy-alert"
+        )
+        val sseFrame = org.json.JSONObject()
+            .put("id", "p3-dune")
+            .put("event", "message")
+            .put("topic", "district-palazzo-dune3-chennai-alert")
+            .put("priority", 3)
+            .put("title", "Encrypted Ticket Alert")
+            .put("message", encryptedMsg)
+            .toString()
+
+        val parsed = NtfyEventFilter.parseAndFilter(
+            jsonLine = sseFrame,
+            remotePin = authKey,
+            requireSignedAlerts = true,
+            replayCache = NonceReplayCache(),
+            nowMs = now + 1_000L
+        )
+        assertNotNull(parsed)
+        assertEquals(true, parsed!!.authenticated)
+        assertEquals(3, parsed.priority)
+        assertEquals(false, SunlightAlarmDispatcher.shouldRingAlarm(parsed))
+
+        // Unpaired encrypted alert must return null and invoke onEncryptedWhenUnpaired
+        var callbackFired = false
+        val unpaired = NtfyEventFilter.parseAndFilter(
+            jsonLine = sseFrame,
+            remotePin = "",
+            requireSignedAlerts = false,
+            replayCache = NonceReplayCache(),
+            nowMs = now + 1_000L,
+            onEncryptedWhenUnpaired = { callbackFired = true }
+        )
+        assertNull(unpaired)
+        assertEquals(true, callbackFired)
+    }
+
+    @Test
+    fun badgeForTitleShowsPayNowOnlyForRealSeatLocked() {
+        assertEquals("SEAT LOCKED — PAY NOW!", SunlightAlarmController.badgeForTitle("SEAT LOCKED: Dune (E7)"))
+        assertEquals("TEST SUNLIGHT ALARM", SunlightAlarmController.badgeForTitle("TEST: SEAT LOCKED - Dune (E7)"))
+        assertEquals("BOOKING CONFIRMED", SunlightAlarmController.badgeForTitle("Booking Confirmed: Dune"))
+        assertEquals("HOLD EXPIRED", SunlightAlarmController.badgeForTitle("Hold Expired - try again"))
+        assertEquals("ACTION NEEDED: LOGIN", SunlightAlarmController.badgeForTitle("Login required on District"))
+        assertEquals("ACTION NEEDED: CAPTCHA", SunlightAlarmController.badgeForTitle("CAPTCHA needed"))
+        assertEquals("TICKET ALERT", SunlightAlarmController.badgeForTitle("Random info message"))
+    }
 }
