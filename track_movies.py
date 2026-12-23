@@ -1043,6 +1043,8 @@ class MultiMovieLauncher:
         *,
         page_info: MoviePageInfo | None = None,
         existing: WatchlistEntry | None = None,
+        known_theatres: Sequence[str] = (),
+        known_formats: Sequence[str] = (),
     ) -> dict[str, Any]:
         if page_info is not None and page_info.theatres:
             self.print_fn("Discovered theatres:")
@@ -1055,8 +1057,15 @@ class MultiMovieLauncher:
                 lambda s: _parse_number_selection(s, page_info.theatres),
             )
         elif existing is not None:
-            self.print_fn("Current theatres:")
-            for idx, name in enumerate(existing.chosen_theatres, start=1):
+            theatre_choices: list[str] = []
+            for name in (*known_theatres, *existing.chosen_theatres):
+                clean = name.strip()
+                if clean and clean not in theatre_choices and not clean.isdigit():
+                    theatre_choices.append(clean)
+            if not theatre_choices:
+                theatre_choices = list(existing.chosen_theatres)
+            self.print_fn("Available theatres:")
+            for idx, name in enumerate(theatre_choices, start=1):
                 self.print_fn(f"  {idx}. {name}")
             default_t = ", ".join(existing.chosen_theatres)
 
@@ -1064,15 +1073,17 @@ class MultiMovieLauncher:
                 raw = s.strip()
                 if not raw:
                     return list(existing.chosen_theatres)
+                if raw in theatre_choices:
+                    return [raw]
                 tokens = [t.strip() for t in raw.split(",") if t.strip()]
                 if all(t.isdigit() for t in tokens):
-                    return _parse_number_selection(raw, list(existing.chosen_theatres))
+                    return _parse_number_selection(raw, theatre_choices)
                 return tokens
 
             chosen_theatres = _prompt_with_retry(
                 self.input_fn,
                 self.print_fn,
-                f"Theatres (number(s) or comma-separated names, Enter keeps [{default_t}]): ",
+                f"Select theatre number(s) or exact name (Enter keeps [{default_t}]): ",
                 _parse_edit_theatres,
             )
         else:
@@ -1098,8 +1109,13 @@ class MultiMovieLauncher:
                 lambda s: _parse_number_selection(s, page_info.formats),
             )
         elif existing is not None:
-            self.print_fn("Current formats:")
-            for idx, fmt in enumerate(existing.formats, start=1):
+            format_choices: list[str] = []
+            for fmt in (*known_formats, *existing.formats):
+                clean = fmt.strip()
+                if clean and clean not in format_choices:
+                    format_choices.append(clean)
+            self.print_fn("Available formats:")
+            for idx, fmt in enumerate(format_choices, start=1):
                 self.print_fn(f"  {idx}. {fmt}")
             default_f = ", ".join(existing.formats)
 
@@ -1107,15 +1123,17 @@ class MultiMovieLauncher:
                 raw = s.strip()
                 if not raw:
                     return list(existing.formats)
+                if raw in format_choices:
+                    return [raw]
                 tokens = [f.strip() for f in raw.split(",") if f.strip()]
                 if all(f.isdigit() for f in tokens):
-                    return _parse_number_selection(raw, list(existing.formats))
+                    return _parse_number_selection(raw, format_choices)
                 return tokens
 
             formats = _prompt_with_retry(
                 self.input_fn,
                 self.print_fn,
-                f"Formats (number(s) or comma-separated names, Enter keeps [{default_f}]): ",
+                f"Select format number(s) or comma-separated names (Enter keeps [{default_f}]): ",
                 _parse_edit_formats,
             )
         else:
@@ -1371,6 +1389,35 @@ class MultiMovieLauncher:
 
             return self._create_new_release_from_link(catalog, parsed)
 
+    def _load_known_options_from_run_db(self, run_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Read distinct theatre and format labels already recorded in a run's SQLite DB."""
+        try:
+            with self._open_catalog() as catalog:
+                run = catalog.get_run(run_id)
+        except Exception:  # noqa: BLE001
+            return (), ()
+        if run is None or not run.db_path.is_file():
+            return (), ()
+        try:
+            with SeatTimelineStore(run.db_path) as store:
+                theatres = tuple(
+                    str(r[0])
+                    for r in store._conn.execute(  # noqa: SLF001
+                        "SELECT DISTINCT theatre_name FROM show_meta "
+                        "WHERE theatre_name != '' ORDER BY theatre_name"
+                    ).fetchall()
+                )
+                formats = tuple(
+                    str(r[0])
+                    for r in store._conn.execute(  # noqa: SLF001
+                        "SELECT DISTINCT format_label FROM show_meta "
+                        "WHERE format_label != '' ORDER BY format_label"
+                    ).fetchall()
+                )
+            return theatres, formats
+        except Exception:  # noqa: BLE001
+            return (), ()
+
     def edit_movie_action(self) -> WatchlistEntry | None:
         """Edit filter/alert preferences of an existing watchlist entry."""
         entries = load_watchlist(self.paths.watchlist_path)
@@ -1391,7 +1438,12 @@ class MultiMovieLauncher:
             self.print_fn("Invalid selection.")
             return None
         existing = entries[int(pick) - 1]
-        prefs = self._prompt_movie_preferences(existing=existing)
+        known_theatres, known_formats = self._load_known_options_from_run_db(existing.run_id)
+        prefs = self._prompt_movie_preferences(
+            existing=existing,
+            known_theatres=known_theatres,
+            known_formats=known_formats,
+        )
         updated = build_watchlist_entry(
             link=existing.link,
             run_id=existing.run_id,

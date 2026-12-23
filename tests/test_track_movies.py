@@ -835,7 +835,7 @@ def test_edit_accepts_numbers_and_plan_filters_by_watchlist_entry(tmp_path: Path
         [
             "3",  # Edit
             "1",  # Movie 1
-            "1",  # Choose theatre #1 -> PVR Palazzo (NOT literal "1"!)
+            "2",  # Choose theatre #2 -> PVR Palazzo (sorted: 1=INOX Phoenix, 2=PVR Palazzo)
             "",   # Keep format
             "",   # Keep days
             "",   # Keep time range
@@ -857,3 +857,65 @@ def test_edit_accepts_numbers_and_plan_filters_by_watchlist_entry(tmp_path: Path
         )
     assert len(planned) == 1
     assert planned[0].theatre_name == "PVR Palazzo"
+
+
+def test_edit_lists_db_theatres_numbered_even_when_watchlist_had_digit_or_commas(
+    tmp_path: Path,
+) -> None:
+    from src.seat_timeline import SeatTimelineStore
+
+    paths = tm.TrackerPaths.under(tmp_path)
+    link = "https://www.district.in/movies/dune-part-three-movie-tickets-in-chennai-MV207332"
+    full_name = "PVR Palazzo, The Nexus Vijaya Mall, Chennai"
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        run = catalog.create_run(
+            title="Dune: Part Three",
+            link=link,
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_NOW_MS,
+        )
+        run_id = run.run_id
+        db_path = run.db_path
+
+    with SeatTimelineStore(db_path) as store:
+        store.record_snapshot(
+            show_key="show-0",
+            theatre_name=full_name,
+            movie_name="Dune: Part Three",
+            format_label="IMAX 2D",
+            show_date="2026-12-27",
+            show_time="01:05 PM",
+            raw_seats=[{"seat_id": "E10", "row_label": "E", "seat_number": 10, "status": "open"}],
+            captured_at_ms=BASE_NOW_MS,
+        )
+
+    # Simulate corrupted watchlist entry where Edit had previously stored "1".
+    bad_entry = build_watchlist_entry(
+        link=link,
+        run_id=run_id,
+        title="Dune: Part Three",
+        chosen_theatres=("1",),
+        formats=("IMAX 2D",),
+        weekdays=("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"),
+        time_range={"start": "09:00", "end": "23:59"},
+        wanted_rows=("E",),
+        seat_number_range={"min": 1, "max": 20},
+        seats_together=1,
+        alert_style="ring",
+    )
+    tm.save_watchlist([bad_entry], paths.watchlist_path)
+
+    launcher, io, _ = _make_launcher(
+        tmp_path,
+        [
+            "3",  # Edit
+            "1",  # Movie 1
+            "1",  # Pick #1 from DB theatres -> full comma-containing name!
+            "", "", "", "", "", "", "",
+            "0",  # Exit
+        ],
+    )
+    assert launcher.run_menu() == tm.EXIT_OK
+    assert f"1. {full_name}" in io.output
+    updated = load_watchlist(paths.watchlist_path)
+    assert updated[0].chosen_theatres == (full_name,)
