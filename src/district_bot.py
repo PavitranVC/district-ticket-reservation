@@ -963,6 +963,13 @@ async def _handle_captcha_if_present(page: Page, cfg: BotConfig, *, http_status:
     """
     reason = await detect_captcha_or_block(page)
     if not reason and http_status in (403, 429):
+        if cfg.browser.headless:
+            logger.warning(
+                "HTTP %s with no challenge detected on %s in headless mode; deferring to transient backoff/retry.",
+                http_status,
+                page.url,
+            )
+            return False
         reason = f"HTTP {http_status} anti-bot / rate-limit block from District"
     if not reason:
         return False

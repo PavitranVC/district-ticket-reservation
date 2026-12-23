@@ -48,15 +48,17 @@ _CALLMEBOT_PHONE_VALID_RE = re.compile(r"^\+?\d{7,18}$")
 _CALLMEBOT_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _MULTI_SPLIT_RE = re.compile(r"[,\r\n]+")
 _BOT_TOKEN_REDACT_RE = re.compile(r"/bot[^/\s?#]+/")
+_DISCORD_WEBHOOK_REDACT_RE = re.compile(r"(/api/webhooks/[^/\s?#]+/)[^/\s?#]+", re.IGNORECASE)
 _QUERY_SECRET_REDACT_RE = re.compile(r"((?:[?&]|\b)(?:apikey|token|key|secret)=)[^&\s]+", re.IGNORECASE)
 _AUTH_BEARER_REDACT_RE = re.compile(r"Authorization:\s*Bearer\s+\S+", re.IGNORECASE)
 _NTFY_TOKEN_REDACT_RE = re.compile(r"tk_[A-Za-z0-9_-]+")
 
 
 def _redact_secrets(value: Any) -> str:
-    """Redact bot tokens, bearer headers, ntfy tk_ tokens, and query-string API secrets."""
+    """Redact bot tokens, Discord webhook tokens, bearer headers, ntfy tk_ tokens, and query-string API secrets."""
     s = str(value or "")
     s = _BOT_TOKEN_REDACT_RE.sub("/bot<REDACTED>/", s)
+    s = _DISCORD_WEBHOOK_REDACT_RE.sub(r"\1<REDACTED>", s)
     s = _QUERY_SECRET_REDACT_RE.sub(r"\1<REDACTED>", s)
     s = _AUTH_BEARER_REDACT_RE.sub("Authorization: Bearer <REDACTED>", s)
     return _NTFY_TOKEN_REDACT_RE.sub("<REDACTED_TOKEN>", s)
@@ -1550,22 +1552,74 @@ async def send_ntfy(
     timeout_seconds: float = 10.0,
     *,
     client: httpx.AsyncClient | None = None,
+    max_attempts: int = 3,
 ) -> bool:
-    """Send an ntfy notification asynchronously via the shared ``httpx.AsyncClient`` pool."""
+    """Send an ntfy notification asynchronously via the shared ``httpx.AsyncClient`` pool.
+
+    Retries up to ``max_attempts`` times on network errors, 5xx, and 429 (honoring a
+    short ``Retry-After`` header), resending the identical encoded body so the client
+    can deduplicate. Non-429 4xx responses are never retried.
+    """
     if not _is_https_url(payload.url):
         logger.error("Refusing insecure non-HTTPS ntfy URL: %s", _redact_secrets(payload.url))
         return False
-    try:
-        http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
-        resp = await http_client.post(
-            payload.url,
-            headers=payload.headers,
-            content=payload.body.encode("utf-8"),
-            timeout=timeout_seconds,
-        )
-        resp.raise_for_status()
-        logger.info("ntfy alert delivered (%s) -> %s", resp.status_code, _redact_secrets(payload.url))
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.error("Failed to send ntfy notification to %s: %s", _redact_secrets(payload.url), _redact_secrets(exc))
-        return False
+
+    attempts = max(1, int(max_attempts))
+    body_bytes = payload.body.encode("utf-8")
+    http_client = client or get_shared_http_client(timeout_seconds=timeout_seconds)
+
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = await http_client.post(
+                payload.url,
+                headers=payload.headers,
+                content=body_bytes,
+                timeout=timeout_seconds,
+            )
+            status = resp.status_code
+            if status == 429 or status >= 500:
+                if attempt < attempts:
+                    delay = 0.25 * (2 ** (attempt - 1))
+                    retry_after_raw = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+                    if retry_after_raw is not None:
+                        try:
+                            delay = max(0.0, min(float(retry_after_raw.strip()), 5.0))
+                        except (TypeError, ValueError):
+                            pass
+                    logger.warning(
+                        "ntfy temporary failure (%s) attempt %d/%d -> %s; retrying in %.2fs",
+                        status,
+                        attempt,
+                        attempts,
+                        _redact_secrets(payload.url),
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                resp.raise_for_status()
+            elif 400 <= status < 500:
+                resp.raise_for_status()
+            else:
+                resp.raise_for_status()
+                logger.info("ntfy alert delivered (%s) -> %s", status, _redact_secrets(payload.url))
+                return True
+        except httpx.RequestError as exc:
+            if attempt < attempts:
+                delay = 0.25 * (2 ** (attempt - 1))
+                logger.warning(
+                    "ntfy network error attempt %d/%d -> %s (%s); retrying in %.2fs",
+                    attempt,
+                    attempts,
+                    _redact_secrets(payload.url),
+                    _redact_secrets(exc),
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            logger.error("Failed to send ntfy notification to %s: %s", _redact_secrets(payload.url), _redact_secrets(exc))
+            return False
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to send ntfy notification to %s: %s", _redact_secrets(payload.url), _redact_secrets(exc))
+            return False
+
+    return False

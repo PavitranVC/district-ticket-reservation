@@ -595,6 +595,12 @@ class SeatTimelineStore:
                     last_alert_ms INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS pending_prime_alerts (
+                    show_key      TEXT PRIMARY KEY,
+                    seat_ids_json TEXT NOT NULL,
+                    queued_at_ms  INTEGER NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS relay_state (
                     show_key      TEXT PRIMARY KEY,
                     last_relay_ms INTEGER NOT NULL
@@ -1544,6 +1550,60 @@ class SeatTimelineStore:
                 (show_key, int(now_ms)),
             )
 
+    def get_pending_prime_alert(self, show_key: str) -> list[str]:
+        row = self._conn.execute(
+            "SELECT seat_ids_json FROM pending_prime_alerts WHERE show_key = ?",
+            (show_key,),
+        ).fetchone()
+        if row is None or not row["seat_ids_json"]:
+            return []
+        try:
+            items = json.loads(str(row["seat_ids_json"]))
+        except (TypeError, ValueError):
+            return []
+        return [str(s) for s in items if str(s).strip()]
+
+    def queue_pending_prime_alert(
+        self,
+        show_key: str,
+        seat_ids: Sequence[str],
+        queued_at_ms: int,
+    ) -> None:
+        existing = self.get_pending_prime_alert(show_key)
+        merged = list(dict.fromkeys([*existing, *(str(s) for s in seat_ids if str(s).strip())]))
+        if not merged:
+            return
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO pending_prime_alerts(show_key, seat_ids_json, queued_at_ms)
+                VALUES (?, ?, ?)
+                ON CONFLICT(show_key) DO UPDATE SET
+                    seat_ids_json = excluded.seat_ids_json,
+                    queued_at_ms = excluded.queued_at_ms
+                """,
+                (show_key, json.dumps(merged, ensure_ascii=True, separators=(",", ":")), int(queued_at_ms)),
+            )
+
+    def clear_pending_prime_alert(self, show_key: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM pending_prime_alerts WHERE show_key = ?",
+                (show_key,),
+            )
+
+    def get_open_seat_ids(self, show_key: str) -> set[str]:
+        kf, seats, _rows_order, states = self.get_frame_layout_and_states(show_key)
+        if kf is None or not seats or not states:
+            return set()
+        open_ids: set[str] = set()
+        for seat, state in zip(seats, states):
+            if int(state) == STATE_OPEN:
+                sid = str(seat.get("seat_id") or seat.get("id") or "").strip()
+                if sid:
+                    open_ids.add(sid)
+        return open_ids
+
     def get_last_relay_time(self, show_key: str) -> int | None:
         row = self._conn.execute(
             "SELECT last_relay_ms FROM relay_state WHERE show_key = ?",
@@ -2251,25 +2311,52 @@ async def send_prime_reopen_alert_if_eligible(
     cooldown_ms: int = PRIME_REOPEN_COOLDOWN_MS,
     sender: Any = None,
 ) -> bool:
-    """Send a silent default-priority encrypted v2 ntfy alert when rows H/F/I reopen."""
-    payload = maybe_send_prime_reopen_alert(
-        store,
+    """Send a silent default-priority encrypted v2 ntfy alert when rows H/F/I reopen.
+
+    If sending fails or the 30-minute per-show cooldown blocks it, keep the seats
+    pending in SQLite. On later polls, pending seats are sent only if still open
+    and the show start time has not passed.
+    """
+    show_start_ms = _parse_show_start_ms(show_date, show_time)
+    if show_start_ms is not None and ingest.captured_at_ms > show_start_ms:
+        store.clear_pending_prime_alert(ingest.show_key)
+        return False
+
+    pending_seats = store.get_pending_prime_alert(ingest.show_key)
+    fresh_seats = list(dict.fromkeys(str(s) for s in ingest.prime_alert_seats if str(s).strip()))
+    if pending_seats:
+        open_ids = store.get_open_seat_ids(ingest.show_key)
+        pending_still_open = [s for s in pending_seats if s in open_ids] if open_ids else []
+    else:
+        pending_still_open = []
+
+    candidate_seats = list(dict.fromkeys([*pending_still_open, *fresh_seats]))
+    if not candidate_seats:
+        if pending_seats:
+            store.clear_pending_prime_alert(ingest.show_key)
+        return False
+
+    if not store.can_send_prime_alert(ingest.show_key, ingest.captured_at_ms, cooldown_ms=cooldown_ms):
+        store.queue_pending_prime_alert(ingest.show_key, candidate_seats, ingest.captured_at_ms)
+        return False
+
+    payload = build_prime_reopen_payload(
         cfg,
-        ingest,
         movie_name=movie_name,
         theatre_name=theatre_name,
         show_date=show_date,
         show_time=show_time,
         format_label=format_label,
+        seat_ids=candidate_seats,
         seat_url=seat_url,
-        cooldown_ms=cooldown_ms,
     )
-    if payload is None:
-        return False
     send_fn = sender or send_ntfy
     ok = bool(await send_fn(payload))
     if ok:
         store.mark_prime_alert_sent(ingest.show_key, ingest.captured_at_ms)
+        store.clear_pending_prime_alert(ingest.show_key)
+    else:
+        store.queue_pending_prime_alert(ingest.show_key, candidate_seats, ingest.captured_at_ms)
     return ok
 
 
@@ -3835,7 +3922,9 @@ async def run_palazzo_seat_sweep(
                                 len(ingest.transitions),
                                 ingest.wave_tags or "none",
                             )
-                            if seat_alerts and ingest.prime_alert_seats and matches_alert_target(
+                            if seat_alerts and (
+                                ingest.prime_alert_seats or store.get_pending_prime_alert(show["show_key"])
+                            ) and matches_alert_target(
                                 show["show_date"],
                                 show["show_time"],
                                 alert_show_date=alert_show_date,

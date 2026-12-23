@@ -1410,7 +1410,7 @@ def build_pattern_drop_payload(
         cfg,
         title=title,
         message="\n".join(body_lines),
-        priority="default",
+        priority="high",
         tags="calendar,cinema",
     )
 
