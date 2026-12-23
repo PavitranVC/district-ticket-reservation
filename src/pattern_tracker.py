@@ -19,6 +19,7 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, a
 from src.config import PROJECT_ROOT, BotConfig, NotificationConfig, TargetConfig, is_district_https_url
 from src.district_bot import (
     BACKOFF_MAX_SECONDS,
+    MAX_BROWSER_RELAUNCH_ATTEMPTS,
     _EXTRACT_DATES_JS,
     _EXTRACT_SESSIONS_JS,
     _PROBE_TRANSIENT_PAGE_JS,
@@ -30,6 +31,7 @@ from src.district_bot import (
     compute_backoff_delay_seconds,
     compute_triangular_jitter_seconds,
     detect_captcha_or_block,
+    is_browser_closed_error,
 )
 from src.matcher import (
     ShowtimeCandidate,
@@ -1600,6 +1602,7 @@ async def run_pattern_tracker(
             prev_snapshot = movie_snapshots[-1] if movie_snapshots else None
 
             attempt = 0
+            relaunch_failures = 0
             while True:
                 attempt += 1
                 try:
@@ -1733,6 +1736,57 @@ async def run_pattern_tracker(
                     await asyncio.sleep(backoff_s)
                     continue
                 except Exception as exc:  # noqa: BLE001
+                    if is_browser_closed_error(exc, page=page, context=context):
+                        logger.warning("[PATTERN] Browser closed unexpectedly (%s); alerting and relaunching.", exc)
+                        await send_all_notifications(
+                            cfg.notifications,
+                            build_status_payload(
+                                cfg.notifications,
+                                title="Browser crashed (pattern-tracker)",
+                                message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
+                                priority="high",
+                                tags="warning,arrows_counterclockwise",
+                            ),
+                            ntfy_sender=send_ntfy,
+                        )
+                        if once:
+                            return PatternTrackerResult(
+                                success=False,
+                                reason=f"Browser crashed during pattern snapshot: {exc}",
+                                polls_completed=polls_completed,
+                                events_detected=events_detected,
+                                latest_snapshot=latest_snapshot,
+                                prediction=prediction,
+                                velocity_stats=velocity_stats,
+                                recommendations=recommendations,
+                                summary_path=str(summary_md_path),
+                            )
+                        relaunch_ok = False
+                        while relaunch_failures < MAX_BROWSER_RELAUNCH_ATTEMPTS:
+                            relaunch_failures += 1
+                            backoff_s = compute_backoff_delay_seconds(5.0, relaunch_failures, cap_seconds=120.0)
+                            logger.warning(
+                                "[PATTERN] Relaunch attempt %d/%d in %.1fs...",
+                                relaunch_failures,
+                                MAX_BROWSER_RELAUNCH_ATTEMPTS,
+                                backoff_s,
+                            )
+                            await asyncio.sleep(backoff_s)
+                            try:
+                                await context.close()
+                            except Exception:
+                                pass
+                            try:
+                                context = await _launch_firefox_context(p, cfg)
+                                page = await _get_primary_page(context, cfg)
+                                relaunch_failures = 0
+                                relaunch_ok = True
+                                break
+                            except Exception as relaunch_exc:  # noqa: BLE001
+                                logger.error("[PATTERN] Relaunch attempt %d failed: %s", relaunch_failures, relaunch_exc)
+                        if not relaunch_ok:
+                            raise SystemExit(1)
+                        continue
                     consecutive_failures += 1
                     logger.warning(
                         "[PATTERN] Poll #%d transient error (consecutive=%d): %s",

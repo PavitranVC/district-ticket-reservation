@@ -1512,6 +1512,36 @@ async def _proceed_to_checkout_stop(page: Page, cfg: BotConfig) -> tuple[bool, s
     return False, f"Timed out waiting for checkout confirmation (current url={page.url})."
 
 
+MAX_BROWSER_RELAUNCH_ATTEMPTS = 3
+
+
+def is_browser_closed_error(exc: BaseException, *, page: Any = None, context: Any = None) -> bool:
+    """Return True if an exception or page/context state indicates a dead/closed browser."""
+    for obj in (page, context):
+        if obj is not None:
+            is_closed = getattr(obj, "is_closed", None)
+            if callable(is_closed):
+                try:
+                    if is_closed():
+                        return True
+                except Exception:
+                    return True
+    msg = str(exc or "").lower()
+    return any(
+        token in msg
+        for token in (
+            "target page, context or browser has been closed",
+            "target closed",
+            "browser has been closed",
+            "context has been closed",
+            "page has been closed",
+            "browser closed",
+            "connection closed while reading from the driver",
+            "playwright connection closed",
+        )
+    )
+
+
 async def run_booking_loop(
     cfg: BotConfig,
     *,
@@ -1531,6 +1561,8 @@ async def run_booking_loop(
             attempt = 0
             max_attempts = 1 if once else cfg.polling.max_attempts
             consecutive_errors = 0
+            relaunch_failures = 0
+            seat_held = False
             last_poll_movie_non_match = False
             last_was_soft_refresh = False
 
@@ -2002,6 +2034,61 @@ async def run_booking_loop(
                 except Exception as exc:  # noqa: BLE001
                     if isinstance(exc, RuntimeError) and "CAPTCHA / verification detected" in str(exc):
                         raise
+                    if is_browser_closed_error(exc, page=page, context=context):
+                        if seat_held:
+                            await _dispatch_notifications(
+                                cfg,
+                                build_status_payload(
+                                    cfg.notifications,
+                                    title=f"URGENT: Browser crashed during seat hold ({cfg.mode.upper()})",
+                                    message=f"Browser closed while a seat was being held. Check District immediately!\nError: {exc}",
+                                    priority="urgent",
+                                    tags="rotating_light,warning,ticket",
+                                ),
+                            )
+                            return BookingLockResult(
+                                success=False,
+                                reason=f"Browser crashed while seat was held: {exc}",
+                            )
+                        await _dispatch_notifications(
+                            cfg,
+                            build_status_payload(
+                                cfg.notifications,
+                                title=f"Browser crashed ({cfg.mode.upper()})",
+                                message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
+                                priority="high",
+                                tags="warning,arrows_counterclockwise",
+                            ),
+                        )
+                        relaunch_ok = False
+                        while relaunch_failures < MAX_BROWSER_RELAUNCH_ATTEMPTS:
+                            relaunch_failures += 1
+                            backoff_s = compute_backoff_delay_seconds(2.0, relaunch_failures, cap_seconds=60.0)
+                            logger.warning(
+                                "Browser closed; relaunch attempt %d/%d in %.1fs...",
+                                relaunch_failures,
+                                MAX_BROWSER_RELAUNCH_ATTEMPTS,
+                                backoff_s,
+                            )
+                            await asyncio.sleep(backoff_s)
+                            try:
+                                await context.close()
+                            except Exception:
+                                pass
+                            try:
+                                context = await _launch_firefox_context(p, cfg)
+                                page = await _get_primary_page(context, cfg)
+                                relaunch_failures = 0
+                                relaunch_ok = True
+                                break
+                            except Exception as relaunch_exc:  # noqa: BLE001
+                                logger.error("Browser relaunch attempt %d failed: %s", relaunch_failures, relaunch_exc)
+                        if not relaunch_ok:
+                            raise SystemExit(1)
+                        consecutive_errors = 0
+                        last_poll_movie_non_match = False
+                        last_was_soft_refresh = False
+                        continue
                     consecutive_errors += 1
                     last_poll_movie_non_match = False
                     last_was_soft_refresh = False

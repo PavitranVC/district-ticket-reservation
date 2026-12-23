@@ -36,6 +36,7 @@ from src.crypto_auth import canonical_json, key_fingerprint
 from src.local_vault import apply_vault_to_notifications, get_vault_mtime_ns, load_vault_if_changed
 from src.district_bot import (
     BACKOFF_MAX_SECONDS,
+    MAX_BROWSER_RELAUNCH_ATTEMPTS,
     _EXTRACT_DATES_JS,
     _EXTRACT_SESSIONS_JS,
     _discover_movie_url,
@@ -43,6 +44,7 @@ from src.district_bot import (
     _handle_optional_seat_count_prompt,
     _launch_firefox_context,
     _save_screenshot,
+    is_browser_closed_error,
     compute_backoff_delay_seconds,
     compute_triangular_jitter_seconds,
 )
@@ -567,6 +569,15 @@ class SeatTimelineStore:
                     status         TEXT NOT NULL,
                     note           TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS fetch_log (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    show_key      TEXT NOT NULL,
+                    is_target     INTEGER NOT NULL DEFAULT 0,
+                    fetched_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_fetch_log_ts
+                    ON fetch_log(fetched_at_ms, is_target);
 
                 CREATE TABLE IF NOT EXISTS show_rollups (
                     show_key        TEXT PRIMARY KEY REFERENCES show_meta(show_key),
@@ -1467,6 +1478,28 @@ class SeatTimelineStore:
             )
             return int(cur.lastrowid)
 
+    def record_fetch(
+        self,
+        show_key: str,
+        *,
+        is_target: bool = False,
+        fetched_at_ms: int | None = None,
+    ) -> None:
+        ts = _now_ms() if fetched_at_ms is None else int(fetched_at_ms)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO fetch_log(show_key, is_target, fetched_at_ms) VALUES (?, ?, ?)",
+                (str(show_key), 1 if is_target else 0, ts),
+            )
+
+    def count_recent_non_target_fetches(self, now_ms: int, window_ms: int = 3600_000) -> int:
+        cutoff = int(now_ms) - int(window_ms)
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS total FROM fetch_log WHERE is_target = 0 AND fetched_at_ms >= ?",
+            (cutoff,),
+        ).fetchone()
+        return int(row["total"]) if row else 0
+
     def count_recent_fetches(self, now_ms: int, window_ms: int = 3600_000) -> int:
         cutoff = int(now_ms) - int(window_ms)
         run_row = self._conn.execute(
@@ -1477,9 +1510,14 @@ class SeatTimelineStore:
             "SELECT COUNT(*) AS total FROM seat_keyframes WHERE captured_at_ms >= ?",
             (cutoff,),
         ).fetchone()
+        fl_row = self._conn.execute(
+            "SELECT COUNT(*) AS total FROM fetch_log WHERE fetched_at_ms >= ?",
+            (cutoff,),
+        ).fetchone()
         runs_total = int(run_row["total"]) if run_row else 0
         kf_total = int(kf_row["total"]) if kf_row else 0
-        return max(runs_total, kf_total)
+        fl_total = int(fl_row["total"]) if fl_row else 0
+        return max(runs_total, kf_total, fl_total)
 
     def can_send_prime_alert(
         self,
@@ -1676,6 +1714,8 @@ class SeatTimelineStore:
         *,
         alert_show_date: str | None = None,
         alert_show_time: str | None = None,
+        active_shows: Sequence[Mapping[str, Any]] | None = None,
+        failure_backoff_until_ms: Mapping[str, int] | None = None,
     ) -> dict[str, int | None]:
         """Return DB resume metrics: show_count, last_activity_ms, paused_ms, next_due_in_ms."""
         ref_ms = _now_ms() if now_ms is None else int(now_ms)
@@ -1690,20 +1730,29 @@ class SeatTimelineStore:
 
         has_target_filter = bool(alert_show_date or alert_show_time)
         next_due_in_ms: int | None = None
-        shows = self.list_shows()
+        if active_shows is not None:
+            shows = [dict(s) for s in active_shows]
+        else:
+            shows = self.list_shows()
         for show in shows:
-            status = str(show.get("status") or "OPEN").strip().upper()
-            if status in {"EXPIRED", "PAST"}:
+            if str(show.get("is_available") or "").strip() == "0":
+                status = "SOLD_OUT"
+            else:
+                status = str(show.get("status") or "OPEN").strip().upper()
+            if status in {"EXPIRED", "PAST", "SOLD_OUT"}:
                 continue
             show_date = str(show.get("show_date") or "")
             show_time = str(show.get("show_time") or "")
             if is_show_past(show_date, show_time, ref_ms):
                 continue
             sk = show["show_key"]
+            backoff_until = (failure_backoff_until_ms or {}).get(sk)
             last_kf_ms = self.get_latest_keyframe_time(sk)
             if last_kf_ms is None:
-                next_due_in_ms = 0
-                break
+                remaining_ms = max(0, backoff_until - ref_ms) if backoff_until is not None else 0
+                if next_due_in_ms is None or remaining_ms < next_due_in_ms:
+                    next_due_in_ms = remaining_ms
+                continue
             last_seen_raw = show.get("last_seen_ms")
             last_seen_ms = int(last_seen_raw) if last_seen_raw is not None else 0
             last_ms = max(last_kf_ms, last_seen_ms)
@@ -1718,6 +1767,8 @@ class SeatTimelineStore:
                 start_ms, ref_ms, status=status, is_target=is_target
             )
             remaining_ms = max(0, (last_ms + int(min_s * 1000)) - ref_ms)
+            if backoff_until is not None:
+                remaining_ms = max(remaining_ms, max(0, backoff_until - ref_ms))
             if next_due_in_ms is None or remaining_ms < next_due_in_ms:
                 next_due_in_ms = remaining_ms
 
@@ -3487,6 +3538,12 @@ async def run_palazzo_seat_sweep(
     total_relays = 0
     discovered_count = 0
     consecutive_failures = 0
+    relaunch_failures = 0
+    show_failures: dict[str, int] = {}
+    show_backoff_until_ms: dict[str, int] = {}
+    last_discovered_shows: list[dict[str, Any]] | None = None
+    has_target_filter = bool(alert_show_date or alert_show_time)
+    NON_TARGET_CAP_PER_HOUR = 6
 
     with SeatTimelineStore(resolved_db) as store:
         resume_now_ms = _now_ms()
@@ -3596,6 +3653,24 @@ async def run_palazzo_seat_sweep(
                     try:
                         _, discovered_shows = await _collect_palazzo_show_links(page, cfg, movie_url)
                         discovered_count = len(discovered_shows)
+                        last_discovered_shows = [dict(s) for s in discovered_shows]
+                        target_active_24h = False
+                        if has_target_filter:
+                            for s in discovered_shows:
+                                if matches_alert_target(
+                                    str(s.get("show_date") or ""),
+                                    str(s.get("show_time") or ""),
+                                    alert_show_date=alert_show_date,
+                                    alert_show_time=alert_show_time,
+                                ):
+                                    st_ms = _parse_show_start_ms(
+                                        str(s.get("show_date") or ""),
+                                        str(s.get("show_time") or ""),
+                                    )
+                                    if st_ms is not None and 0 <= (st_ms - started_ms) <= 24 * 3600_000:
+                                        target_active_24h = True
+                                        break
+                        non_target_used = store.count_recent_non_target_fetches(started_ms)
                         due_shows = filter_and_prioritize_palazzo_shows(
                             discovered_shows,
                             store,
@@ -3607,11 +3682,29 @@ async def run_palazzo_seat_sweep(
                         wake_targets = due_shows[: min(per_wake, remaining)]
 
                         for idx, show in enumerate(wake_targets):
+                            sk = show["show_key"]
+                            is_target_show = has_target_filter and matches_alert_target(
+                                str(show.get("show_date") or ""),
+                                str(show.get("show_time") or ""),
+                                alert_show_date=alert_show_date,
+                                alert_show_time=alert_show_time,
+                            )
+                            if not is_target_show and target_active_24h and non_target_used >= NON_TARGET_CAP_PER_HOUR:
+                                logger.info(
+                                    "[BUDGET] Skipping non-target show %s (%d/%d non-target checks used in rolling 1h).",
+                                    sk,
+                                    non_target_used,
+                                    NON_TARGET_CAP_PER_HOUR,
+                                )
+                                continue
+                            bo_until = show_backoff_until_ms.get(sk)
+                            if bo_until is not None and _now_ms() < bo_until:
+                                continue
                             if idx > 0:
                                 await asyncio.sleep(compute_triangular_jitter_seconds(10.0, 18.0, poll_count=attempt + idx))
                             raw_candidate = _clean_space(show.get("seat_url"))
                             if not raw_candidate or not is_district_https_url(raw_candidate):
-                                meta = store.get_show_meta(show["show_key"])
+                                meta = store.get_show_meta(sk)
                                 cached_url = _clean_space(meta.get("seat_url")) if meta else ""
                                 raw_candidate = cached_url if cached_url and is_district_https_url(cached_url) else ""
                             candidate_url = raw_candidate
@@ -3628,6 +3721,9 @@ async def run_palazzo_seat_sweep(
                                     raw_seats, screen_pos = await _read_seat_map_readonly(page, candidate_url)
                                     now_ms = _now_ms()
                                     fetch_times.append(now_ms)
+                                    store.record_fetch(sk, is_target=is_target_show, fetched_at_ms=now_ms)
+                                    if not is_target_show:
+                                        non_target_used += 1
                                     wake_fetches += 1
                                     total_fetches += 1
                                     if raw_seats:
@@ -3635,22 +3731,35 @@ async def run_palazzo_seat_sweep(
                                 except (_CaptchaBlockError, asyncio.CancelledError, KeyboardInterrupt):
                                     raise
                                 except Exception as exc:  # noqa: BLE001
+                                    if is_browser_closed_error(exc, page=page, context=context):
+                                        raise
                                     now_ms = _now_ms()
                                     fetch_times.append(now_ms)
+                                    store.record_fetch(sk, is_target=is_target_show, fetched_at_ms=now_ms)
+                                    if not is_target_show:
+                                        non_target_used += 1
                                     wake_fetches += 1
                                     total_fetches += 1
                                     logger.warning(
                                         "[SEAT] Direct seat URL read failed for %s (%s); trying click fallback.",
-                                        show["show_key"],
+                                        sk,
                                         exc,
                                     )
                                     raw_seats = []
 
                             if not raw_seats:
+                                if not is_target_show and target_active_24h and non_target_used >= NON_TARGET_CAP_PER_HOUR:
+                                    logger.info(
+                                        "[BUDGET] Skipping click fallback for non-target show %s (%d/%d used).",
+                                        sk,
+                                        non_target_used,
+                                        NON_TARGET_CAP_PER_HOUR,
+                                    )
+                                    continue
                                 if tried_direct and wake_fetches >= remaining:
                                     logger.warning(
                                         "[SEAT] Hourly fetch budget reached before click fallback for %s; skipping.",
-                                        show["show_key"],
+                                        sk,
                                     )
                                     continue
                                 try:
@@ -3659,6 +3768,9 @@ async def run_palazzo_seat_sweep(
                                     )
                                     now_ms = _now_ms()
                                     fetch_times.append(now_ms)
+                                    store.record_fetch(sk, is_target=is_target_show, fetched_at_ms=now_ms)
+                                    if not is_target_show:
+                                        non_target_used += 1
                                     wake_fetches += 1
                                     total_fetches += 1
                                     if click_resolved_url:
@@ -3666,20 +3778,37 @@ async def run_palazzo_seat_sweep(
                                 except (_CaptchaBlockError, asyncio.CancelledError, KeyboardInterrupt):
                                     raise
                                 except Exception as exc:  # noqa: BLE001
+                                    if is_browser_closed_error(exc, page=page, context=context):
+                                        raise
                                     now_ms = _now_ms()
                                     fetch_times.append(now_ms)
+                                    store.record_fetch(sk, is_target=is_target_show, fetched_at_ms=now_ms)
+                                    if not is_target_show:
+                                        non_target_used += 1
                                     wake_fetches += 1
                                     total_fetches += 1
+                                    fails = show_failures.get(sk, 0) + 1
+                                    show_failures[sk] = fails
+                                    show_backoff_until_ms[sk] = now_ms + int(
+                                        min(3600.0, 120.0 * (2 ** min(fails - 1, 5))) * 1000
+                                    )
                                     logger.warning(
-                                        "[SEAT] Read-only click fallback failed for %s (%s); skipping snapshot.",
-                                        show["show_key"],
+                                        "[SEAT] Read-only click fallback failed for %s (%s); backing off.",
+                                        sk,
                                         exc,
                                     )
                                     continue
 
                             if not raw_seats:
-                                logger.warning("[SEAT] Empty seat DOM for %s; skipping snapshot.", show["show_key"])
+                                fails = show_failures.get(sk, 0) + 1
+                                show_failures[sk] = fails
+                                show_backoff_until_ms[sk] = now_ms + int(
+                                    min(3600.0, 120.0 * (2 ** min(fails - 1, 5))) * 1000
+                                )
+                                logger.warning("[SEAT] Empty seat DOM for %s; backing off.", sk)
                                 continue
+                            show_failures.pop(sk, None)
+                            show_backoff_until_ms.pop(sk, None)
                             ingest = store.record_snapshot(
                                 show_key=show["show_key"],
                                 theatre_name=show["theatre_name"],
@@ -3820,6 +3949,58 @@ async def run_palazzo_seat_sweep(
                                 generate_timeline_html(resolved_db, resolved_report, store=store)
                             except Exception as rep_exc:  # noqa: BLE001
                                 logger.warning("[SEAT] Failed to regenerate HTML report after error: %s", rep_exc)
+                        if is_browser_closed_error(exc, page=page, context=context):
+                            logger.warning("[SEAT] Browser closed unexpectedly (%s); alerting and relaunching.", exc)
+                            await send_all_notifications(
+                                cfg.notifications,
+                                build_status_payload(
+                                    cfg.notifications,
+                                    title="Browser crashed (seat-timeline)",
+                                    message=f"Browser/page closed unexpectedly; attempting relaunch.\nError: {exc}",
+                                    priority="high",
+                                    tags="warning,arrows_counterclockwise",
+                                ),
+                                ntfy_sender=send_ntfy,
+                            )
+                            if once:
+                                return SeatSweepResult(
+                                    success=False,
+                                    reason=f"Browser crashed during seat sweep: {exc}",
+                                    shows_discovered=discovered_count,
+                                    shows_scanned=total_scanned,
+                                    fetch_count=total_fetches,
+                                    alerts_sent=total_alerts,
+                                    relays_sent=total_relays,
+                                    db_path=str(resolved_db),
+                                    report_path=resolved_report,
+                                    status="ERROR",
+                                )
+                            relaunch_ok = False
+                            while relaunch_failures < MAX_BROWSER_RELAUNCH_ATTEMPTS:
+                                relaunch_failures += 1
+                                backoff_s = compute_backoff_delay_seconds(5.0, relaunch_failures, cap_seconds=120.0)
+                                logger.warning(
+                                    "[SEAT] Relaunch attempt %d/%d in %.1fs...",
+                                    relaunch_failures,
+                                    MAX_BROWSER_RELAUNCH_ATTEMPTS,
+                                    backoff_s,
+                                )
+                                await asyncio.sleep(backoff_s)
+                                try:
+                                    await context.close()
+                                except Exception:
+                                    pass
+                                try:
+                                    context = await _launch_firefox_context(p, cfg)
+                                    page = await _get_primary_page(context, cfg)
+                                    relaunch_failures = 0
+                                    relaunch_ok = True
+                                    break
+                                except Exception as relaunch_exc:  # noqa: BLE001
+                                    logger.error("[SEAT] Relaunch attempt %d failed: %s", relaunch_failures, relaunch_exc)
+                            if not relaunch_ok:
+                                raise SystemExit(1)
+                            continue
                         consecutive_failures += 1
                         logger.warning("[SEAT] Sweep transient error: %s", exc)
                         store.record_sweep_run(
@@ -3855,6 +4036,8 @@ async def run_palazzo_seat_sweep(
                         _now_ms(),
                         alert_show_date=alert_show_date,
                         alert_show_time=alert_show_time,
+                        active_shows=last_discovered_shows,
+                        failure_backoff_until_ms=show_backoff_until_ms,
                     )
                     nd_ms = rs.get("next_due_in_ms")
                     if nd_ms is not None:
