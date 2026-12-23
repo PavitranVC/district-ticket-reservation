@@ -905,6 +905,14 @@ async def _monitor_checkout_hold(
             return "EXPIRED", "Seat hold timer deadline expired", page.url
 
         await asyncio.sleep(min(rem, compute_hold_check_interval_seconds()))
+        is_closed = getattr(page, "is_closed", None)
+        if callable(is_closed):
+            try:
+                closed = is_closed()
+            except Exception:  # noqa: BLE001
+                closed = True
+            if closed:
+                raise RuntimeError("Target page, context or browser has been closed")
         current_url = page.url or ""
         body_text = ""
 
@@ -913,6 +921,8 @@ async def _monitor_checkout_hold(
             try:
                 body_text = str(await page.evaluate("() => (document.body?.innerText || document.body?.textContent || '')"))
             except Exception as exc:  # noqa: BLE001
+                if is_browser_closed_error(exc, page=page):
+                    raise
                 logger.debug("Hold check body read skipped during transition: %s", exc)
 
         state, reason = evaluate_checkout_hold_state(
@@ -1803,6 +1813,8 @@ async def run_booking_loop(
                                     )
 
                                 locked, checkout_note = await _proceed_to_checkout_stop(page, cfg)
+                                if locked:
+                                    seat_held = True
                                 shot = await _save_screenshot(page, cfg, "checkout_locked" if locked else "checkout_issue")
                                 checkout_url = page.url
 
@@ -1890,6 +1902,7 @@ async def run_booking_loop(
                                             "seat_label": winner.seat.label,
                                         },
                                     )
+                                    seat_held = False
 
                                     if hold_state == "BOOKED":
                                         booked_shot = await _save_screenshot(page, cfg, "booking_confirmed")

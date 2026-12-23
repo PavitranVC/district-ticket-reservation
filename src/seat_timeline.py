@@ -1739,7 +1739,7 @@ class SeatTimelineStore:
                 status = "SOLD_OUT"
             else:
                 status = str(show.get("status") or "OPEN").strip().upper()
-            if status in {"EXPIRED", "PAST", "SOLD_OUT"}:
+            if status in {"EXPIRED", "PAST"} or (active_shows is not None and status == "SOLD_OUT"):
                 continue
             show_date = str(show.get("show_date") or "")
             show_time = str(show.get("show_time") or "")
