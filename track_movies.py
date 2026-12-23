@@ -1358,6 +1358,13 @@ class MultiMovieLauncher:
         self.print_fn(f"Updated settings for '{updated.title}' [{updated.run_id}].")
         return updated
 
+    def _safe_refresh_index(self, catalog: RunCatalog) -> None:
+        """Best-effort rebuild of index.html after status changes (never fails menu actions)."""
+        try:
+            self._build_viewer(catalog).build_index(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+
     def pause_action(self) -> RunRecord | None:
         """Pause an ACTIVE live run."""
         with self._open_catalog() as catalog:
@@ -1373,6 +1380,7 @@ class MultiMovieLauncher:
                 self.print_fn("Pause cancelled.")
                 return None
             paused = catalog.pause_run(active_runs[int(pick) - 1].run_id, now_ms=self.clock_ms())
+            self._safe_refresh_index(catalog)
             self.print_fn(f"Paused run: {paused.title} [{paused.run_id}].")
             return paused
 
@@ -1391,6 +1399,7 @@ class MultiMovieLauncher:
                 self.print_fn("Resume cancelled.")
                 return None
             resumed = catalog.resume_run(paused_runs[int(pick) - 1].run_id, now_ms=self.clock_ms())
+            self._safe_refresh_index(catalog)
             self.print_fn(f"Resumed run: {resumed.title} [{resumed.run_id}].")
             return resumed
 
@@ -1476,6 +1485,7 @@ class MultiMovieLauncher:
                 except RunCatalogError as exc:
                     self.print_fn(f"Could not continue run: {exc}")
                     return None
+                self._safe_refresh_index(catalog)
                 self.print_fn(f"Continued archived run: {continued.title} [{continued.run_id}].")
                 return continued
             if action in {"3", "new", "new release", "start a new release"}:

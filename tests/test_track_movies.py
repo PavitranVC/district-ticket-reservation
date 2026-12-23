@@ -207,6 +207,9 @@ def test_edit_pause_resume_via_menu(tmp_path: Path) -> None:
     assert updated[0].alert_style == "ring"
     assert f"Paused run: Interstellar [{run_id}]" in io.output
     assert f"Resumed run: Interstellar [{run_id}]" in io.output
+    index_html = (paths.report_dir / "index.html").read_text(encoding="utf-8")
+    assert '"user_choice":"ACTIVE"' in index_html
+    assert '"user_choice":"PAUSED"' not in index_html
 
 
 def test_open_viewer_rebuilds_missing_index(tmp_path: Path) -> None:
