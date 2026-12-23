@@ -22,6 +22,7 @@ from src.crypto_auth import (
     key_fingerprint,
     normalize_auth_key,
 )
+from src.local_vault import resolve_vault_path, save_vault_credentials
 
 
 ANDROID_PACKAGE = "com.ticketreservation.sunlightalarm"
@@ -427,18 +428,23 @@ def main(argv: list[str] | None = None) -> int:
     topic = resolve_initial_topic(args.topic, args.random_topic, config_paths)
     fp = key_fingerprint(auth_key)
 
-    if not args.no_write_configs:
-        cfg_kwargs: dict[str, object] = {
-            "auth_key": auth_key,
-            "topic": topic if (args.topic or args.random_topic) else None,
-        }
-        if server is not None:
-            cfg_kwargs["server"] = server
+    try:
+        vault_meta = save_vault_credentials(
+            topic=topic,
+            key=auth_key,
+            server=server,
+            ntfy_token=ntfy_token,
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_txt = str(exc)
         if ntfy_token is not None:
-            cfg_kwargs["ntfy_token"] = ntfy_token
-        updated_files = update_config_files(config_paths, **cfg_kwargs)  # type: ignore[arg-type]
-    else:
-        updated_files = []
+            err_txt = err_txt.replace(ntfy_token, "<REDACTED_TOKEN>")
+        err_txt = err_txt.replace(auth_key, "<REDACTED_KEY>")
+        print(
+            f"ERROR: Failed to save encrypted credentials to local vault ({resolve_vault_path()}): {err_txt}",
+            file=sys.stderr,
+        )
+        return 1
 
     print(f"Topic:       {topic}")
     if server is not None:
@@ -446,8 +452,7 @@ def main(argv: list[str] | None = None) -> int:
     if ntfy_token is not None:
         print("Auth Token:  configured (hidden)")
     print(f"Fingerprint: {fp['display']}")
-    if updated_files:
-        print("Configs:     " + ", ".join(str(p.name) for p in updated_files))
+    print(f"Vault:       saved ({resolve_vault_path()}, key={vault_meta['fingerprint']})")
 
     prov_kwargs: dict[str, str] = {"topic": topic, "auth_key": auth_key}
     if server is not None:

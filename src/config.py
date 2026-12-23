@@ -480,12 +480,19 @@ def load_config(
 
     resolved_mode = (mode or raw.get("mode") or "demo").strip().lower()
 
-    # Best-effort encrypted local vault load (precedence: CLI > Env > Vault > config.*.json)
+    # Encrypted local vault load (precedence: CLI > Env > Vault > config.*.json)
+    env_key = _first_nonempty_env("DISTRICT_AUTH_KEY", "AUTH_KEY", "DISTRICT_REMOTE_PIN", "REMOTE_PIN")
     try:
         vault_creds = load_vault_credentials()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Skipping unreadable local vault (%s).", type(exc).__name__)
-        vault_creds = None
+        if env_key:
+            logger.warning("Skipping unreadable local vault (%s); using key from environment.", type(exc).__name__)
+            vault_creds = None
+        else:
+            raise RuntimeError(
+                f"Encrypted local vault exists but could not be read ({type(exc).__name__}). "
+                "Fix or remove the vault file, or set DISTRICT_AUTH_KEY to override."
+            ) from exc
     if vault_creds:
         apply_vault_to_notifications(notifications, vault_creds, clear_missing_token=False)
 

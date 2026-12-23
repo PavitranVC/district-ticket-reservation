@@ -81,9 +81,12 @@ class TestPairPhoneCli:
         assert raw["notifications"]["ntfy_topic"] == "atomic-topic"
         assert "remote_pin" not in raw["notifications"]
 
-    def test_main_updates_configs_and_calls_adb_provision(
+    def test_main_saves_to_vault_leaves_configs_unchanged_and_calls_adb_provision(
         self, tmp_path: Path, monkeypatch, capsys
     ) -> None:
+        vault_file = tmp_path / "vault.dpapi"
+        monkeypatch.setenv("DISTRICT_VAULT_PATH", str(vault_file))
+
         prod_cfg = tmp_path / "config.prod.json"
         demo_cfg = tmp_path / "config.demo.json"
         base = {
@@ -95,8 +98,10 @@ class TestPairPhoneCli:
                 "remote_pin": "123456",
             },
         }
-        prod_cfg.write_text(json.dumps(base), encoding="utf-8")
-        demo_cfg.write_text(json.dumps(dict(base, mode="demo")), encoding="utf-8")
+        prod_text = json.dumps(base)
+        demo_text = json.dumps(dict(base, mode="demo"))
+        prod_cfg.write_text(prod_text, encoding="utf-8")
+        demo_cfg.write_text(demo_text, encoding="utf-8")
 
         provision_calls: list[tuple[str, str, str]] = []
         monkeypatch.setattr(pair_phone, "find_adb_executable", lambda: "adb.exe")
@@ -119,6 +124,7 @@ class TestPairPhoneCli:
             str(demo_cfg),
         ])
         assert rc == 0
+        assert vault_file.exists()
         assert len(provision_calls) == 1
         serial, topic, auth_key = provision_calls[0]
         assert serial == "PIXEL9PRO"
@@ -132,17 +138,67 @@ class TestPairPhoneCli:
         assert loaded_demo.notifications.ntfy_topic == topic
         assert loaded_demo.notifications.effective_auth_key == auth_key
 
-        raw_prod = json.loads(prod_cfg.read_text(encoding="utf-8"))
-        assert "remote_pin" not in raw_prod["notifications"]
-        assert raw_prod["notifications"]["auth_key"] == auth_key
+        # Both config files must remain completely unchanged.
+        assert prod_cfg.read_text(encoding="utf-8") == prod_text
+        assert demo_cfg.read_text(encoding="utf-8") == demo_text
 
         out = capsys.readouterr().out
         assert f"Paired Key: ••••{auth_key[-4:]}" in out
+        assert "Vault:" in out
         assert '"v":2' in out
+
+    def test_main_exits_nonzero_when_vault_write_fails(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        def fail_save(**_kw):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(pair_phone, "save_vault_credentials", fail_save)
+        test_key = "dtk_" + ("11" * 32)
+        rc = pair_phone.main(["--topic", "fail-topic", "--key", test_key, "--no-adb"])
+        assert rc != 0
+        err = capsys.readouterr().err
+        assert "Failed to save encrypted credentials to local vault" in err
+        assert test_key not in err
+
+    def test_load_config_raises_on_unreadable_vault_unless_env_key_set(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        cfg_path = tmp_path / "config.prod.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "mode": "prod",
+                    "target": {"movie_names": ["Dune: Part Three"]},
+                    "notifications": {"ntfy_server": "https://ntfy.sh", "ntfy_topic": "plain-topic"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        corrupt_vault = tmp_path / "corrupt.dpapi"
+        corrupt_vault.write_bytes(b"not-valid-dpapi-ciphertext")
+        monkeypatch.setenv("DISTRICT_VAULT_PATH", str(corrupt_vault))
+        monkeypatch.delenv("DISTRICT_AUTH_KEY", raising=False)
+        monkeypatch.delenv("AUTH_KEY", raising=False)
+        monkeypatch.delenv("DISTRICT_REMOTE_PIN", raising=False)
+        monkeypatch.delenv("REMOTE_PIN", raising=False)
+
+        try:
+            load_config(cfg_path)
+            raise AssertionError("Expected RuntimeError for unreadable vault")
+        except RuntimeError as exc:
+            assert "vault" in str(exc).lower()
+
+        env_key = "dtk_" + ("22" * 32)
+        monkeypatch.setenv("DISTRICT_AUTH_KEY", env_key)
+        loaded = load_config(cfg_path)
+        assert loaded.notifications.effective_auth_key == env_key
 
     def test_private_ntfy_server_and_token_flags_propagate_and_redact(
         self, tmp_path: Path, monkeypatch, capsys
     ) -> None:
+        vault_file = tmp_path / "priv_vault.dpapi"
+        monkeypatch.setenv("DISTRICT_VAULT_PATH", str(vault_file))
         cfg_path = tmp_path / "config.prod.json"
         cfg_path.write_text(
             json.dumps(
@@ -216,8 +272,11 @@ class TestPairPhoneCli:
         assert "ntfy_token" in b_cmd and secret_tok in b_cmd
 
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        assert raw_cfg["notifications"]["ntfy_server"] == "https://ntfy.private.example"
-        assert raw_cfg["notifications"]["ntfy_token"] == secret_tok
+        assert raw_cfg["notifications"]["ntfy_server"] == "https://ntfy.sh"
+        assert "ntfy_token" not in raw_cfg["notifications"]
+        loaded = load_config(cfg_path)
+        assert loaded.notifications.ntfy_server == "https://ntfy.private.example"
+        assert loaded.notifications.ntfy_token == secret_tok
 
         out = capsys.readouterr().out
         header_part, json_part = out.split("--- ONE-TIME FIREFOX EXTENSION IMPORT JSON", 1)
