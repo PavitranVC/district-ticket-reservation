@@ -218,6 +218,9 @@ def test_index_tabs_search_cards_and_status_reasons(tmp_path: Path) -> None:
         assert REPORT_CSP_CONTENT in content
         _assert_no_external_urls(content)
         _assert_no_inner_html_sinks(content)
+        assert "cursor:pointer" in content
+        assert "Open seat timeline" in content
+        assert 'card.addEventListener("click"' in content
         assert 'id="tab-live"' in content
         assert 'id="tab-archive"' in content
         assert 'id="search-input"' in content

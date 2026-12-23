@@ -1082,7 +1082,7 @@ _EXTRA_VIEWER_CSS = """
 .search-input{background:var(--panel2);color:var(--text);border:1px solid #334155;border-radius:8px;padding:7px 11px;font-size:13px;min-width:240px}
 .search-input:focus{outline:none;border-color:#38bdf8}
 .cards-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:12px}
-.run-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;transition:border-color .12s ease}
+.run-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;transition:border-color .12s ease;cursor:pointer}
 .run-card:hover{border-color:#38bdf8}
 .run-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
 .run-title-link{color:#f8fafc;text-decoration:none;font-size:16px;font-weight:700;line-height:1.3}
@@ -2252,17 +2252,29 @@ _INDEX_PAGE_JS = r"""
       addMeta(mg, "Database Size", String(r.db_size_label || "0 B"));
       card.appendChild(mg);
 
+      const runHref = String(r.report_href || "");
       const rels = Array.isArray(r.related_runs) ? r.related_runs : [];
-      if(rels.length > 0){
-        const rlWrap = document.createElement("div");
-        rlWrap.className = "rel-links";
-        for(const rel of rels){
-          const a = document.createElement("a");
-          a.className = "nav-link";
-          a.href = String(rel.href || "#");
-          a.textContent = "Related: " + String(rel.release_label || rel.title || rel.run_id || "");
-          rlWrap.appendChild(a);
-        }
+      const rlWrap = document.createElement("div");
+      rlWrap.className = "rel-links";
+      if(runHref){
+        const openLink = document.createElement("a");
+        openLink.className = "nav-link";
+        openLink.href = runHref;
+        openLink.textContent = "Open seat timeline \u2192";
+        rlWrap.appendChild(openLink);
+        card.addEventListener("click", (ev)=>{
+          if(ev.target && ev.target.closest && ev.target.closest("a,button")) return;
+          window.location.href = runHref;
+        });
+      }
+      for(const rel of rels){
+        const a = document.createElement("a");
+        a.className = "nav-link";
+        a.href = String(rel.href || "#");
+        a.textContent = "Related: " + String(rel.release_label || rel.title || rel.run_id || "");
+        rlWrap.appendChild(a);
+      }
+      if(rlWrap.childNodes.length > 0){
         card.appendChild(rlWrap);
       }
 
