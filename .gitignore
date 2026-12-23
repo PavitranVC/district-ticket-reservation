@@ -7,6 +7,7 @@ __pycache__/
 
 # Browser persistent session & runtime artifacts
 ff_profile/
+ff_profile_multi/
 logs/
 screenshots/
 *.log

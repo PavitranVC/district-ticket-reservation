@@ -22,6 +22,11 @@ import tempfile
 import time
 from typing import Any, Callable, Iterable, Sequence
 
+from .scan_planner import (
+    HOUR_MS,
+    MAX_SEAT_READS_PER_HOUR,
+    MAX_TOTAL_PAGE_LOADS_PER_HOUR,
+)
 from .seat_timeline import IST, PAST_GRACE_MS, SeatTimelineStore, _parse_show_start_ms
 from .watchlist import make_movie_key, parse_movie_link
 
@@ -67,6 +72,13 @@ EMPTY_SCAN_MIN_SPAN_MS = 24 * 60 * 60 * 1000
 CONTINUE_SUGGESTION_WINDOW_MS = 21 * 24 * 60 * 60 * 1000
 
 INCOMPLETE_SHOW_LABEL = "ended, incomplete data"
+
+BLOCK_BACKOFF_SEQUENCE_MS: tuple[int, ...] = (
+    30 * 60_000,   # 1st block: 30 minutes
+    2 * HOUR_MS,   # 2nd block: 2 hours
+    6 * HOUR_MS,   # 3rd+ block: 6 hours
+)
+HALF_SPEED_DURATION_MS = 24 * HOUR_MS
 
 CORE_SEAT_TABLES = (
     "seat_layouts",
@@ -216,6 +228,35 @@ class ImportResult:
             "last_show_date": self.last_show_date,
             "verified": self.verified,
         }
+
+
+@dataclass(frozen=True)
+class GlobalBlockState:
+    """Persisted global anti-bot block pause and half-speed recovery state."""
+
+    block_count: int
+    block_until_ms: int
+    half_speed_until_ms: int
+    last_block_reason: str
+    last_block_at_ms: int
+    last_block_alert_ms: int
+
+    def is_blocked(self, now_ms: int) -> bool:
+        """Return True while the global block pause is active."""
+        return self.block_until_ms > 0 and int(now_ms) < self.block_until_ms
+
+    def is_half_speed(self, now_ms: int) -> bool:
+        """Return True during the 24h half-speed window after a block pause expires."""
+        ts = int(now_ms)
+        return self.half_speed_until_ms > 0 and self.block_until_ms <= ts < self.half_speed_until_ms
+
+    def recovery_completed(self, now_ms: int) -> bool:
+        """Return True once the escalation streak's 24h half-speed window has finished."""
+        return (
+            self.block_count > 0
+            and self.half_speed_until_ms > 0
+            and int(now_ms) >= self.half_speed_until_ms
+        )
 
 
 def _now_ms() -> int:
@@ -1755,6 +1796,249 @@ class RunCatalog:
                 store.close()
             raise
         return stores
+
+    # ------------------------------------------------------------------
+    # Persistent shared page-load budget, global block state & cooldowns
+    # ------------------------------------------------------------------
+
+    def _get_meta(self, key: str, default: str = "") -> str:
+        row = self._conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (str(key),),
+        ).fetchone()
+        return str(row["value"]) if row is not None else default
+
+    def _get_meta_int(self, key: str, default: int = 0) -> int:
+        raw = self._get_meta(key, "")
+        try:
+            return int(raw) if raw != "" else default
+        except (TypeError, ValueError):
+            return default
+
+    def _set_meta_items_tx(self, items: dict[str, str]) -> None:
+        for key, value in items.items():
+            self._conn.execute(
+                """
+                INSERT INTO schema_meta (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (str(key), str(value)),
+            )
+
+    def count_recent_page_loads(
+        self,
+        now_ms: int,
+        *,
+        kind: str | None = None,
+        window_ms: int = HOUR_MS,
+    ) -> int:
+        """Count page loads recorded in the rolling ``window_ms`` ending at ``now_ms``."""
+        cutoff = int(now_ms) - int(window_ms)
+        if kind is not None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM run_page_loads WHERE loaded_at_ms >= ? AND kind = ?",
+                (cutoff, str(kind)),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM run_page_loads WHERE loaded_at_ms >= ?",
+                (cutoff,),
+            ).fetchone()
+        return int(row["c"]) if row is not None else 0
+
+    def count_recent_seat_reads(
+        self,
+        now_ms: int,
+        *,
+        window_ms: int = HOUR_MS,
+    ) -> int:
+        """Count seat-map reads recorded in the rolling ``window_ms`` ending at ``now_ms``."""
+        return self.count_recent_page_loads(now_ms, kind="seat_read", window_ms=window_ms)
+
+    def get_last_movie_page_load_ms(self, run_id: str) -> int | None:
+        """Return timestamp of the latest successful movie-page refresh for ``run_id``.
+
+        Failed, pending, and blocked loads still count toward the rolling 1h budget
+        via ``count_recent_page_loads`` / ``reserve_page_load``, but only ``outcome='ok'``
+        delays the next scheduled movie refresh interval.
+        """
+        row = self._conn.execute(
+            """
+            SELECT MAX(loaded_at_ms) AS mx
+            FROM run_page_loads
+            WHERE run_id = ? AND kind = 'movie_page' AND outcome = 'ok'
+            """,
+            (str(run_id),),
+        ).fetchone()
+        return int(row["mx"]) if (row is not None and row["mx"] is not None) else None
+
+    def reserve_page_load(
+        self,
+        run_id: str | None,
+        *,
+        kind: str,
+        now_ms: int | None = None,
+        max_seat_reads_per_hour: int = MAX_SEAT_READS_PER_HOUR,
+        max_total_loads_per_hour: int = MAX_TOTAL_PAGE_LOADS_PER_HOUR,
+        note: str = "",
+    ) -> int | None:
+        """Atomically check shared rolling 1h limits and record a page load BEFORE it happens.
+
+        Limits are clamped so callers may only tighten them (e.g. half-speed mode),
+        never exceed ``MAX_SEAT_READS_PER_HOUR = 36`` or
+        ``MAX_TOTAL_PAGE_LOADS_PER_HOUR = 60``.
+        Returns the inserted ``run_page_loads.id``, or ``None`` if a cap would be exceeded.
+        """
+        clean_kind = str(kind or "").strip().lower()
+        if clean_kind not in {"movie_page", "seat_read", "click_fallback", "failed"}:
+            raise RunCatalogError(f"Invalid page load kind {kind!r}.")
+
+        ref_now = _now_ms() if now_ms is None else int(now_ms)
+        eff_total_cap = max(0, min(int(max_total_loads_per_hour), MAX_TOTAL_PAGE_LOADS_PER_HOUR))
+        eff_seat_cap = max(0, min(int(max_seat_reads_per_hour), MAX_SEAT_READS_PER_HOUR))
+        cutoff = ref_now - HOUR_MS
+
+        # Use an explicit IMMEDIATE transaction so concurrent checks cannot overshoot caps.
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            total_row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM run_page_loads WHERE loaded_at_ms >= ?",
+                (cutoff,),
+            ).fetchone()
+            recent_total = int(total_row["c"]) if total_row is not None else 0
+            if recent_total >= eff_total_cap:
+                self._conn.execute("ROLLBACK;")
+                return None
+
+            if clean_kind == "seat_read":
+                seat_row = self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM run_page_loads WHERE loaded_at_ms >= ? AND kind = 'seat_read'",
+                    (cutoff,),
+                ).fetchone()
+                recent_seats = int(seat_row["c"]) if seat_row is not None else 0
+                if recent_seats >= eff_seat_cap:
+                    self._conn.execute("ROLLBACK;")
+                    return None
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO run_page_loads (run_id, loaded_at_ms, kind, outcome, status_code, note)
+                VALUES (?, ?, ?, 'pending', NULL, ?)
+                """,
+                (run_id, ref_now, clean_kind, str(note or "")),
+            )
+            load_id = int(cur.lastrowid)
+            self._conn.execute("COMMIT;")
+            return load_id
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
+    def update_page_load_outcome(
+        self,
+        load_id: int,
+        *,
+        outcome: str,
+        status_code: int | None = None,
+        note: str | None = None,
+    ) -> None:
+        """Record final outcome metadata for a previously reserved page load."""
+        with self._conn:
+            if note is not None:
+                self._conn.execute(
+                    """
+                    UPDATE run_page_loads
+                    SET outcome = ?, status_code = ?, note = ?
+                    WHERE id = ?
+                    """,
+                    (str(outcome or ""), status_code, str(note), int(load_id)),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE run_page_loads
+                    SET outcome = ?, status_code = ?
+                    WHERE id = ?
+                    """,
+                    (str(outcome or ""), status_code, int(load_id)),
+                )
+
+    def get_global_block_state(self) -> GlobalBlockState:
+        """Read persisted global block backoff and half-speed recovery state."""
+        return GlobalBlockState(
+            block_count=self._get_meta_int("global_block_count", 0),
+            block_until_ms=self._get_meta_int("global_block_until_ms", 0),
+            half_speed_until_ms=self._get_meta_int("global_half_speed_until_ms", 0),
+            last_block_reason=self._get_meta("global_last_block_reason", ""),
+            last_block_at_ms=self._get_meta_int("global_last_block_at_ms", 0),
+            last_block_alert_ms=self._get_meta_int("global_last_block_alert_ms", 0),
+        )
+
+    def record_global_block(
+        self,
+        reason: str,
+        *,
+        now_ms: int | None = None,
+        run_id: str | None = None,
+        alert_sent_ms: int | None = None,
+    ) -> GlobalBlockState:
+        """Escalate and persist the global block backoff (30m -> 2h -> 6h) + 24h half-speed window.
+
+        If ``run_id`` is provided, marks that run ``BLOCKED`` with ``cooldown_until_ms``
+        without ever altering ``user_choice`` or archiving.
+        """
+        ref_now = _now_ms() if now_ms is None else int(now_ms)
+        clean_reason = str(reason or "blocked").strip() or "blocked"
+        current = self.get_global_block_state()
+        new_count = current.block_count + 1
+        idx = min(new_count - 1, len(BLOCK_BACKOFF_SEQUENCE_MS) - 1)
+        backoff_ms = BLOCK_BACKOFF_SEQUENCE_MS[idx]
+        block_until_ms = ref_now + backoff_ms
+        half_speed_until_ms = block_until_ms + HALF_SPEED_DURATION_MS
+        new_alert_ms = current.last_block_alert_ms if alert_sent_ms is None else int(alert_sent_ms)
+
+        with self._conn:
+            self._set_meta_items_tx(
+                {
+                    "global_block_count": str(new_count),
+                    "global_block_until_ms": str(block_until_ms),
+                    "global_half_speed_until_ms": str(half_speed_until_ms),
+                    "global_last_block_reason": clean_reason,
+                    "global_last_block_at_ms": str(ref_now),
+                    "global_last_block_alert_ms": str(new_alert_ms),
+                }
+            )
+        if run_id is not None:
+            self.mark_blocked(
+                run_id,
+                reason=clean_reason,
+                now_ms=ref_now,
+                cooldown_until_ms=block_until_ms,
+            )
+        return self.get_global_block_state()
+
+    def reset_global_block_state(self) -> GlobalBlockState:
+        """Reset global block escalation after clean completion of the 24h half-speed window."""
+        with self._conn:
+            self._set_meta_items_tx(
+                {
+                    "global_block_count": "0",
+                    "global_block_until_ms": "0",
+                    "global_half_speed_until_ms": "0",
+                    "global_last_block_reason": "",
+                }
+            )
+        return self.get_global_block_state()
+
+    def get_crash_alert_last_ms(self) -> int:
+        """Return timestamp of the last multi-sweep crash alert persisted in ``catalog.db``."""
+        return self._get_meta_int("global_crash_alert_last_ms", 0)
+
+    def record_crash_alert_sent(self, now_ms: int) -> None:
+        """Persist timestamp of the latest multi-sweep crash alert for 30m DB cooldown."""
+        with self._conn:
+            self._set_meta_items_tx({"global_crash_alert_last_ms": str(int(now_ms))})
 
     # ------------------------------------------------------------------
     # Read-only import of an existing seat timeline DB (e.g. Dune history)
