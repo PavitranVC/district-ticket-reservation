@@ -1045,6 +1045,7 @@ class MultiMovieLauncher:
         existing: WatchlistEntry | None = None,
         known_theatres: Sequence[str] = (),
         known_formats: Sequence[str] = (),
+        known_shows: Sequence[tuple[str, str, str, str]] = (),
     ) -> dict[str, Any]:
         if page_info is not None and page_info.theatres:
             self.print_fn("Discovered theatres:")
@@ -1153,17 +1154,72 @@ class MultiMovieLauncher:
             if page_info is not None
             else ()
         )
+        # Filter known upcoming shows from DB by chosen theatres & formats.
+        theatre_set = {t.strip().lower() for t in chosen_theatres}
+        format_set = {f.strip().lower() for f in formats}
+        shows_by_date: dict[str, list[str]] = {}
+        for show_date, show_time, theatre_name, format_label in known_shows:
+            if theatre_set and theatre_name.strip().lower() not in theatre_set:
+                continue
+            if format_set and format_label.strip().lower() not in format_set:
+                continue
+            shows_by_date.setdefault(show_date, [])
+            if show_time not in shows_by_date[show_date]:
+                shows_by_date[show_date].append(show_time)
+        available_dates = sorted(shows_by_date.keys())
+        if available_dates:
+            from datetime import date as _date  # noqa: PLC0415
+
+            self.print_fn("Available upcoming dates & show timings:")
+            for idx, d_str in enumerate(available_dates, start=1):
+                try:
+                    wd = _date.fromisoformat(d_str).strftime("%a")
+                except ValueError:
+                    wd = ""
+                times_list = shows_by_date[d_str]
+                wd_lbl = f" ({wd})" if wd else ""
+                self.print_fn(
+                    f"  {idx}. {d_str}{wd_lbl} — {len(times_list)} show(s): {', '.join(times_list)}"
+                )
+
         def_dates = existing.dates if existing is not None else discovered_iso_dates
         def_weekdays = existing.weekdays if existing is not None else _DEFAULT_WEEKDAYS
         days_hint = (
             ",".join(def_dates) if def_dates else ",".join(def_weekdays)
         )
+
+        def _parse_days_with_numbers(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+            clean = raw.strip()
+            if clean and available_dates:
+                tokens = [t.strip() for t in clean.split(",") if t.strip()]
+                if all(t.isdigit() for t in tokens):
+                    picked = _parse_number_selection(clean, available_dates)
+                    return tuple(picked), ()
+            return _parse_days_input(raw, default_dates=def_dates, default_weekdays=def_weekdays)
+
+        days_prompt = (
+            f"Days/dates (date number(s), YYYY-MM-DD, or Mon..Sun; Enter keeps [{days_hint}]): "
+            if available_dates
+            else f"Days/dates (YYYY-MM-DD or Mon..Sun, comma-separated; Enter keeps [{days_hint}]): "
+        )
         dates, weekdays = _prompt_with_retry(
             self.input_fn,
             self.print_fn,
-            f"Days/dates (YYYY-MM-DD or Mon..Sun, comma-separated; Enter keeps [{days_hint}]): ",
-            lambda s: _parse_days_input(s, default_dates=def_dates, default_weekdays=def_weekdays),
+            days_prompt,
+            _parse_days_with_numbers,
         )
+
+        if available_dates:
+            selected_date_keys = list(dates) if dates else available_dates
+            matching_times: list[str] = []
+            for d_str in selected_date_keys:
+                for tm_str in shows_by_date.get(d_str, ()):
+                    if tm_str not in matching_times:
+                        matching_times.append(tm_str)
+            if matching_times:
+                self.print_fn(
+                    f"Show timings on selected date(s): {', '.join(matching_times)}"
+                )
 
         def_tr = existing.time_range if existing is not None else _DEFAULT_TIME_RANGE
         time_range = _prompt_with_retry(
@@ -1389,15 +1445,18 @@ class MultiMovieLauncher:
 
             return self._create_new_release_from_link(catalog, parsed)
 
-    def _load_known_options_from_run_db(self, run_id: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Read distinct theatre and format labels already recorded in a run's SQLite DB."""
+    def _load_known_options_from_run_db(
+        self, run_id: str
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, str, str, str], ...]]:
+        """Read distinct theatres, formats, and upcoming shows recorded in a run's SQLite DB."""
         try:
             with self._open_catalog() as catalog:
                 run = catalog.get_run(run_id)
         except Exception:  # noqa: BLE001
-            return (), ()
+            return (), (), ()
         if run is None or not run.db_path.is_file():
-            return (), ()
+            return (), (), ()
+        now_ms = self.clock_ms()
         try:
             with SeatTimelineStore(run.db_path) as store:
                 theatres = tuple(
@@ -1414,9 +1473,22 @@ class MultiMovieLauncher:
                         "WHERE format_label != '' ORDER BY format_label"
                     ).fetchall()
                 )
-            return theatres, formats
+                raw_shows = store._conn.execute(  # noqa: SLF001
+                    "SELECT show_date, show_time, theatre_name, format_label "
+                    "FROM show_meta ORDER BY show_date, show_time"
+                ).fetchall()
+            upcoming: list[tuple[str, str, str, str]] = []
+            for r in raw_shows:
+                sd, st_lbl, th, fm = str(r[0] or ""), str(r[1] or ""), str(r[2] or ""), str(r[3] or "")
+                if not sd or not st_lbl or is_show_past(sd, st_lbl, now_ms):
+                    continue
+                upcoming.append((sd, st_lbl, th, fm))
+            upcoming.sort(
+                key=lambda item: (item[0], _parse_show_start_ms(item[0], item[1]) or 0, item[1])
+            )
+            return theatres, formats, tuple(upcoming)
         except Exception:  # noqa: BLE001
-            return (), ()
+            return (), (), ()
 
     def edit_movie_action(self) -> WatchlistEntry | None:
         """Edit filter/alert preferences of an existing watchlist entry."""
@@ -1438,11 +1510,12 @@ class MultiMovieLauncher:
             self.print_fn("Invalid selection.")
             return None
         existing = entries[int(pick) - 1]
-        known_theatres, known_formats = self._load_known_options_from_run_db(existing.run_id)
+        known_theatres, known_formats, known_shows = self._load_known_options_from_run_db(existing.run_id)
         prefs = self._prompt_movie_preferences(
             existing=existing,
             known_theatres=known_theatres,
             known_formats=known_formats,
+            known_shows=known_shows,
         )
         updated = build_watchlist_entry(
             link=existing.link,
