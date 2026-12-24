@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 import ctypes
 from dataclasses import dataclass
@@ -39,8 +40,9 @@ from src.multi_sweep import (
     MULTI_FIREFOX_PROFILE_DIR,
     MultiStepResult,
     MultiSweepRunner,
-    collect_entry_show_links,
+    DateGotoGate,
     page_load_wait_ms,
+    read_all_show_listings,
 )
 from src.multi_sweep import matches_watchlist_entry
 from src.multi_viewer import DEFAULT_REPORT_DIR, MultiViewer
@@ -75,9 +77,11 @@ from src.seat_timeline import SeatTimelineStore, _parse_show_start_ms, _read_sea
 from src.watchlist import (
     ALLOWED_ALERT_STYLES,
     DEFAULT_WATCHLIST_PATH,
+    FollowRule,
     ParsedMovieLink,
     WatchlistEntry,
     WatchlistError,
+    WatchlistWatcher,
     build_watchlist_entry,
     load_watchlist,
     parse_movie_link,
@@ -156,6 +160,7 @@ class MoviePageInfo:
     formats: tuple[str, ...]
     dates: tuple[str, ...] = ()
     shows: tuple[dict[str, Any], ...] = ()
+    listing: Any = None  # the MovieListing to save, when read from a real page
 
 
 @dataclass(frozen=True)
@@ -583,26 +588,32 @@ def collect_planned_shows_from_db(
     planned: list[PlannedShow] = []
     for run in active_runs:
         entry = entries_by_run.get(run.run_id)
-        if entry is None or not run.db_path.is_file():
+        if entry is None:
             continue
         listed = catalog.get_listed_shows(run.run_id) if catalog is not None else {}
-        try:
-            with SeatTimelineStore(run.db_path) as store:
-                rows = store._conn.execute(  # noqa: SLF001
-                    """
-                    SELECT show_key, theatre_name, movie_name, format_label,
-                           show_date, show_time
-                    FROM show_meta
-                    """
-                ).fetchall()
-        except Exception:  # noqa: BLE001
-            continue
+        if catalog is not None and catalog.get_listing_dates(entry.key):
+            rows: list[Any] = [s for s in catalog.get_listing(entry.key) if s["listed_now"]]
+        else:
+            if not run.db_path.is_file():
+                continue
+            try:
+                with SeatTimelineStore(run.db_path) as store:
+                    rows = store._conn.execute(  # noqa: SLF001
+                        """
+                        SELECT show_key, theatre_name, movie_name, format_label,
+                               show_date, show_time
+                        FROM show_meta
+                        """
+                    ).fetchall()
+            except Exception:  # noqa: BLE001
+                continue
         for row in rows:
             show_date = str(row["show_date"] or "")
             show_time = str(row["show_time"] or "")
             if is_show_past(show_date, show_time, now_ms):
                 continue
             show_dict = {
+                "show_key": str(row["show_key"]),
                 "theatre_name": str(row["theatre_name"] or ""),
                 "format_label": str(row["format_label"] or ""),
                 "show_date": show_date,
@@ -620,7 +631,7 @@ def collect_planned_shows_from_db(
                 PlannedShow(
                     show_key=sk,
                     run_id=run.run_id,
-                    title=str(row["movie_name"] or entry.title),
+                    title=str(dict(row).get("movie_name") or entry.title),
                     theatre_name=show_dict["theatre_name"],
                     start_ms=start_ms,
                     first_seen_ms=first_listed_ms,
@@ -680,9 +691,14 @@ def format_plan_summary(
 # Default live Playwright movie-page discovery (strictly read-only)
 # ---------------------------------------------------------------------------
 
-def default_load_movie_page(parsed: ParsedMovieLink, _now_ms_val: int) -> MoviePageInfo:
-    """Load a single District movie page read-only via ``ff_profile_multi``."""
-    from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright  # noqa: PLC0415
+def default_load_movie_page(
+    parsed: ParsedMovieLink,
+    _now_ms_val: int,
+    *,
+    date_gate: DateGotoGate | None = None,
+) -> MoviePageInfo:
+    """Read every show on every visible date, read-only, via ``ff_profile_multi``."""
+    from playwright.async_api import async_playwright  # noqa: PLC0415
 
     if not is_district_https_url(parsed.canonical_url):
         raise ValueError(f"Refusing non-District or insecure URL: {parsed.canonical_url!r}")
@@ -694,47 +710,19 @@ def default_load_movie_page(parsed: ParsedMovieLink, _now_ms_val: int) -> MovieP
             context = await _launch_firefox_context(p, cfg)
             try:
                 page = await _get_primary_page(context, cfg)
-                resp = await page.goto(parsed.canonical_url, wait_until="domcontentloaded")
-                await page.wait_for_timeout(1200)
-                await _check_page_block_or_transient(page, resp.status if resp else None)
+                listing = await read_all_show_listings(
+                    page, cfg, parsed.canonical_url, parsed.key, date_gate=date_gate
+                )
 
-                title = (
-                    await page.evaluate(
-                        "() => (document.querySelector('h1')?.innerText || document.title || '').trim()"
-                    )
-                ) or parsed.key
-                title = " ".join(str(title).split()).strip()
+                def _unique(key: str) -> tuple[str, ...]:
+                    return tuple(dict.fromkeys(str(s[key]) for s in listing.shows if s.get(key)))
 
-                try:
-                    await page.wait_for_selector(
-                        'button[aria-selected], [role="tab"], a[href*="date="], div[class*="date" i]',
-                        timeout=8000,
-                    )
-                except PlaywrightTimeoutError:
-                    await _check_page_block_or_transient(page)
-                    return MoviePageInfo(title=title, theatres=(), formats=(), dates=())
-
-                date_pills: list[dict[str, Any]] = await page.evaluate(_EXTRACT_DATES_JS)
-                raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
-                theatres: list[str] = []
-                formats: list[str] = []
-                for sess in raw_sessions:
-                    t_name = " ".join(str(sess.get("theatre_name") or "").split()).strip()
-                    f_label = _dedupe_format_label(str(sess.get("format_text") or "")) or ""
-                    if t_name and t_name not in theatres:
-                        theatres.append(t_name)
-                    if f_label and f_label not in formats:
-                        formats.append(f_label)
-                dates = [
-                    " ".join(str(d.get("text") or "").split()).strip()
-                    for d in date_pills
-                    if str(d.get("text") or "").strip()
-                ]
                 return MoviePageInfo(
-                    title=title,
-                    theatres=tuple(theatres),
-                    formats=tuple(formats),
-                    dates=tuple(dates),
+                    title=listing.title,
+                    theatres=_unique("theatre_name"),
+                    formats=_unique("format_label"),
+                    dates=_unique("date_label"),
+                    listing=listing,
                 )
             finally:
                 try:
@@ -827,7 +815,8 @@ def _build_default_sweep_worker(
         from playwright.async_api import async_playwright  # noqa: PLC0415
 
         cfg = _load_multi_bot_config(headless=headless)
-        entries = load_watchlist(paths.watchlist_path)
+        watcher = WatchlistWatcher(paths.watchlist_path)
+        watcher.poll()
 
         async def _loop() -> int:
             with RunCatalog(
@@ -837,8 +826,13 @@ def _build_default_sweep_worker(
                 viewer = MultiViewer(
                     catalog,
                     report_dir=paths.report_dir,
-                    watchlist=entries,
+                    watchlist=watcher.entries,
                 )
+
+                def _after_step() -> None:
+                    viewer.set_watchlist(watcher.entries)
+                    viewer.safe_rebuild_after_sweep()
+
                 async with async_playwright() as p:
 
                     @contextlib.asynccontextmanager
@@ -848,7 +842,10 @@ def _build_default_sweep_worker(
                             page = await _get_primary_page(context, cfg)
 
                             async def _movie_loader(entry: WatchlistEntry, _ts: int) -> tuple[str, list[dict[str, Any]]]:
-                                return await collect_entry_show_links(page, cfg, entry)
+                                return await read_all_show_listings(
+                                    page, cfg, entry.link, entry.title,
+                                    date_gate=runner.date_goto_gate(entry.key),
+                                )
 
                             async def _seat_reader(
                                 _entry: WatchlistEntry,
@@ -866,13 +863,15 @@ def _build_default_sweep_worker(
                                 _ts: int,
                             ) -> tuple[list[dict[str, Any]], str, str]:
                                 return await _read_seat_map_by_click_readonly_entry(
-                                    page, cfg, entry, show, pause=runner.wait_between_loads
+                                    page, cfg, entry, show, pause=runner.wait_between_loads,
+                                    date_gate=runner.date_goto_gate(entry.key),
                                 )
 
                             runner = MultiSweepRunner(
                                 catalog,
-                                entries,
+                                watcher.entries,
                                 cfg,
+                                watchlist_watcher=watcher,
                                 mode=mode,
                                 movie_loader=_movie_loader,
                                 seat_reader=_seat_reader,
@@ -892,7 +891,7 @@ def _build_default_sweep_worker(
                         catalog=catalog,
                         once=once,
                         sleep_seconds=sleep_seconds,
-                        after_step=viewer.safe_rebuild_after_sweep,
+                        after_step=_after_step,
                     )
 
         return asyncio.run(_loop())
@@ -1054,6 +1053,15 @@ class MultiMovieLauncher:
         settings = load_settings(self.paths.settings_path)
         return resolve_scan_mode(settings["mode"])
 
+    def _date_gate(self, catalog: RunCatalog, note: str) -> DateGotoGate:
+        async def _paced_load_ms() -> int:
+            wait_ms = page_load_wait_ms(catalog.get_last_page_load_ms(), self.clock_ms(), random.Random())
+            if wait_ms > 0:
+                self.sleep_fn(wait_ms / 1000.0)
+            return self.clock_ms()
+
+        return DateGotoGate(catalog, note=note, pace=_paced_load_ms)
+
     def _load_counted_movie_page(
         self,
         catalog: RunCatalog,
@@ -1093,11 +1101,30 @@ class MultiMovieLauncher:
             )
             return None
 
+        def _save(listing: Any) -> None:
+            if listing is not None:
+                catalog.save_listing(
+                    parsed.key,
+                    listing.shows,
+                    read_dates=listing.read_dates,
+                    unread_dates=listing.unread_dates,
+                    all_visible_known=listing.all_visible_known,
+                    now_ms=now_ms,
+                )
+
         try:
-            raw_info = self.page_loader(parsed, now_ms)
+            if self.page_loader is default_load_movie_page:
+                raw_info = default_load_movie_page(
+                    parsed, now_ms, date_gate=self._date_gate(catalog, parsed.key)
+                )
+            else:
+                raw_info = self.page_loader(parsed, now_ms)
             catalog.update_page_load_outcome(load_id, outcome="ok", status_code=200)
-            return _coerce_page_info(raw_info, fallback_title=parsed.key)
+            info = _coerce_page_info(raw_info, fallback_title=parsed.key)
+            _save(info.listing)
+            return info
         except _CaptchaBlockError as exc:
+            _save(getattr(exc, "partial_listing", None))
             catalog.update_page_load_outcome(
                 load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
             )
@@ -1113,6 +1140,7 @@ class MultiMovieLauncher:
             return None
         except Exception as exc:  # noqa: BLE001
             catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
+            _save(getattr(exc, "partial_listing", None))
             self.print_fn(f"Failed to load movie page: {exc}")
             return None
 
@@ -1146,7 +1174,7 @@ class MultiMovieLauncher:
             self.print_fn("Available theatres:")
             for idx, name in enumerate(theatre_choices, start=1):
                 self.print_fn(f"  {idx}. {name}")
-            default_t = ", ".join(existing.chosen_theatres)
+            default_t = ", ".join(existing.chosen_theatres) or "any"
 
             def _parse_edit_theatres(s: str) -> list[str]:
                 raw = s.strip()
@@ -1196,7 +1224,7 @@ class MultiMovieLauncher:
             self.print_fn("Available formats:")
             for idx, fmt in enumerate(format_choices, start=1):
                 self.print_fn(f"  {idx}. {fmt}")
-            default_f = ", ".join(existing.formats)
+            default_f = ", ".join(existing.formats) or "any"
 
             def _parse_edit_formats(s: str) -> list[str]:
                 raw = s.strip()
@@ -1262,12 +1290,15 @@ class MultiMovieLauncher:
 
         def_dates = existing.dates if existing is not None else discovered_iso_dates
         def_weekdays = existing.weekdays if existing is not None else _DEFAULT_WEEKDAYS
-        days_hint = (
+        days_hint = ",".join((*def_dates, *def_weekdays)) if existing is not None else (
             ",".join(def_dates) if def_dates else ",".join(def_weekdays)
         )
+        days_hint = days_hint or "any"
 
         def _parse_days_with_numbers(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
             clean = raw.strip()
+            if not clean and existing is not None:
+                return existing.dates, existing.weekdays
             if clean and available_dates:
                 tokens = [t.strip() for t in clean.split(",") if t.strip()]
                 if all(t.isdigit() for t in tokens):
@@ -1568,6 +1599,58 @@ class MultiMovieLauncher:
         except Exception:  # noqa: BLE001
             return (), (), ()
 
+    def _load_known_options(
+        self, entry: WatchlistEntry
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, str, str, str], ...]]:
+        """Options from the saved full listing, falling back to the run DB."""
+        with self._open_catalog() as catalog:
+            listing = [s for s in catalog.get_listing(entry.key) if s["listed_now"]]
+        if not listing:
+            return self._load_known_options_from_run_db(entry.run_id)
+        now_ms = self.clock_ms()
+        rows = [
+            tuple(str(s.get(k) or "") for k in ("show_date", "show_time", "theatre_name", "format_label"))
+            for s in listing
+        ]
+        upcoming = sorted(
+            (r for r in rows if r[0] and r[1] and not is_show_past(r[0], r[1], now_ms)),
+            key=lambda r: (r[0], _parse_show_start_ms(r[0], r[1]) or 0, r[1]),
+        )
+        theatres = tuple(sorted({r[2] for r in rows if r[2]}))
+        formats = tuple(sorted({r[3] for r in rows if r[3]}))
+        return theatres, formats, tuple(upcoming)
+
+    def _pick_follow(self, entry: WatchlistEntry) -> int | None:
+        """Index of the follow rule to edit (``len(follows)`` adds one); None cancels."""
+        if len(entry.follows) == 1:
+            return 0
+        if not entry.follows:
+            answer = self.input_fn("This movie has no follow rule. Add one? (y/N): ").strip().lower()
+            return 0 if answer in {"y", "yes"} else None
+        self.print_fn("Follow rules:")
+        for idx, rule in enumerate(entry.follows, start=1):
+            time_range = rule.time_range
+            self.print_fn(
+                f"  {idx}. theatres={', '.join(rule.theatres) or 'any'} | "
+                f"formats={', '.join(rule.formats) or 'any'} | "
+                f"days={', '.join((*rule.dates, *rule.weekdays)) or 'any'} | "
+                f"time={time_range['start'] + '-' + time_range['end'] if time_range else 'any'}"
+            )
+        pick = self.input_fn("Select follow rule number to edit (blank to cancel): ").strip()
+        if not pick.isdigit() or not (1 <= int(pick) <= len(entry.follows)):
+            return None
+        return int(pick) - 1
+
+    def _must_have_still_tracked(self, entry: WatchlistEntry, updated: WatchlistEntry) -> bool:
+        key = entry.must_have_show
+        if key in updated.skips:
+            return False
+        with self._open_catalog() as catalog:
+            show = next((s for s in catalog.get_listing(entry.key) if s["show_key"] == key), None)
+        if show is not None:
+            return matches_watchlist_entry(show, updated)
+        return bool(updated.follows) or key in updated.picks
+
     def edit_movie_action(self) -> WatchlistEntry | None:
         """Edit filter/alert preferences of an existing watchlist entry."""
         entries = load_watchlist(self.paths.watchlist_path)
@@ -1578,8 +1661,10 @@ class MultiMovieLauncher:
         for idx, entry in enumerate(entries, start=1):
             self.print_fn(
                 f"  {idx}. {entry.title} [{entry.run_id}] | "
-                f"theatres={', '.join(entry.chosen_theatres)} | "
-                f"formats={', '.join(entry.formats)} | alert={entry.alert_style}"
+                f"theatres={', '.join(entry.chosen_theatres) or 'any'} | "
+                f"formats={', '.join(entry.formats) or 'any'} | alert={entry.alert_style}"
+                + (f" | follows={len(entry.follows)}" if len(entry.follows) != 1 else "")
+                + (f" | picks={len(entry.picks)} skips={len(entry.skips)}" if entry.picks or entry.skips else "")
             )
         pick = self.input_fn("Select movie number to edit (blank to cancel): ").strip()
         if not pick:
@@ -1588,28 +1673,60 @@ class MultiMovieLauncher:
             self.print_fn("Invalid selection.")
             return None
         existing = entries[int(pick) - 1]
-        known_theatres, known_formats, known_shows = self._load_known_options_from_run_db(existing.run_id)
+        follow_idx = self._pick_follow(existing)
+        if follow_idx is None:
+            self.print_fn("Edit cancelled.")
+            return None
+        rules = list(existing.follows)
+        old_rule = rules[follow_idx] if follow_idx < len(rules) else None
+        view = dataclasses.replace(existing, follows=(old_rule,) if old_rule else ())
+        known_theatres, known_formats, known_shows = self._load_known_options(existing)
         prefs = self._prompt_movie_preferences(
-            existing=existing,
+            existing=view,
             known_theatres=known_theatres,
             known_formats=known_formats,
             known_shows=known_shows,
         )
-        updated = build_watchlist_entry(
-            link=existing.link,
-            run_id=existing.run_id,
-            title=existing.title,
-            chosen_theatres=prefs["chosen_theatres"],
-            formats=prefs["formats"],
-            dates=prefs["dates"],
-            weekdays=prefs["weekdays"],
-            time_range=prefs["time_range"],
-            wanted_rows=prefs["wanted_rows"],
-            seat_number_range=prefs["seat_number_range"],
-            seats_together=prefs["seats_together"],
-            alert_style=prefs["alert_style"],
-            must_have_show=existing.must_have_show,
+        time_range: dict[str, str] | None = prefs["time_range"]
+        if (old_rule is None or old_rule.time_range is None) and time_range == view.time_range:
+            time_range = None
+        rule = FollowRule(
+            theatres=tuple(prefs["chosen_theatres"]),
+            formats=tuple(prefs["formats"]),
+            dates=tuple(prefs["dates"]),
+            weekdays=tuple(prefs["weekdays"]),
+            time_range=time_range,
         )
+        if old_rule is None:
+            rules.append(rule)
+        else:
+            rules[follow_idx] = rule
+
+        def _build(must_have: str | None) -> WatchlistEntry:
+            return build_watchlist_entry(
+                link=existing.link,
+                run_id=existing.run_id,
+                title=existing.title,
+                picks=existing.picks,
+                skips=existing.skips,
+                follows=rules,
+                wanted_rows=prefs["wanted_rows"],
+                seat_number_range=prefs["seat_number_range"],
+                seats_together=prefs["seats_together"],
+                alert_style=prefs["alert_style"],
+                must_have_show=must_have,
+            )
+
+        try:
+            updated = _build(None)
+            if existing.must_have_show:
+                if self._must_have_still_tracked(existing, updated):
+                    updated = _build(existing.must_have_show)
+                else:
+                    self.print_fn("The must-have show is no longer tracked, so that mark was removed.")
+        except WatchlistError as exc:
+            self.print_fn(f"Not saved: {exc}")
+            return None
         entries[int(pick) - 1] = updated
         save_watchlist(entries, self.paths.watchlist_path)
         self.print_fn(f"Updated settings for '{updated.title}' [{updated.run_id}].")

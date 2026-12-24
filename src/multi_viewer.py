@@ -2536,16 +2536,21 @@ class MultiViewer:
         self.rebuild_min_interval_ms = max(0, int(rebuild_min_interval_ms))
         self._clock_ms = clock_ms or _now_ms
 
-        self.watchlist_by_run: dict[str, WatchlistEntry] = {}
-        if isinstance(watchlist, Mapping):
-            self.watchlist_by_run = dict(watchlist)
-        elif watchlist is not None:
-            self.watchlist_by_run = {e.run_id: e for e in watchlist}
+        self.set_watchlist(watchlist)
 
         self._state_path = self.report_dir / _VIEWER_STATE_FILENAME
         self._run_state: dict[str, dict[str, Any]] = {}
         self._index_sig: str = ""
         self._load_state()
+
+    def set_watchlist(
+        self, watchlist: Sequence[WatchlistEntry] | Mapping[str, WatchlistEntry] | None
+    ) -> None:
+        """Use a new set of watchlist entries for the next rebuild."""
+        if isinstance(watchlist, Mapping):
+            self.watchlist_by_run: dict[str, WatchlistEntry] = dict(watchlist)
+        else:
+            self.watchlist_by_run = {e.run_id: e for e in watchlist or ()}
 
     def _load_state(self) -> None:
         if not self._state_path.is_file():

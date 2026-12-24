@@ -90,7 +90,7 @@ from src.seat_timeline import (
     is_show_past,
     send_timeline_relay_if_eligible,
 )
-from src.watchlist import WatchlistEntry
+from src.watchlist import FORMAT_NOT_SHOWN, FollowRule, WatchlistEntry, WatchlistWatcher
 
 
 logger = logging.getLogger("ticket_bot.multi_sweep")
@@ -156,63 +156,171 @@ def _hhmm_to_minutes(hhmm: str) -> int:
     return int(hh) * 60 + int(mm)
 
 
-def matches_watchlist_entry(
-    show: Mapping[str, Any],
-    entry: WatchlistEntry,
-) -> bool:
-    """Return True iff ``show`` strictly matches a watchlist entry's filters.
+def _session_format_label(session: Mapping[str, Any]) -> str:
+    return _dedupe_format_label(str(session.get("format_text") or "")) or FORMAT_NOT_SHOWN
 
-    Filter rules (used ONLY by the multi-movie sweep, never altering Palazzo-only sweep):
-    - ``chosen_theatres``: exact normalized match (not substring).
-    - ``formats``: exact normalized match after format deduplication.
-    - ``dates`` / ``weekdays``: matches if show date is in ``dates`` or its weekday
-      is in ``weekdays`` (for whichever constraint(s) are set).
-    - ``time_range``: inclusive ``[start, end]`` window in 24-hour local time.
-    """
-    theatre_norm = _normalize_theatre(str(show.get("theatre_name") or ""))
-    allowed_theatres = {_normalize_theatre(t) for t in entry.chosen_theatres}
-    if not theatre_norm or theatre_norm not in allowed_theatres:
-        return False
 
-    fmt_raw = str(show.get("format_label") or show.get("format_text") or "")
-    fmt_norm = _normalize_format(fmt_raw)
-    allowed_formats = {_normalize_format(f) for f in entry.formats}
-    if not fmt_norm or fmt_norm not in allowed_formats:
-        return False
-
-    show_date_str = _clean_space(show.get("show_date"))
-    try:
-        parsed_date = date.fromisoformat(show_date_str)
-    except ValueError:
-        return False
-
-    has_dates = bool(entry.dates)
-    has_weekdays = bool(entry.weekdays)
-    if has_dates or has_weekdays:
-        date_ok = show_date_str in entry.dates if has_dates else False
-        weekday_ok = _WEEKDAY_ABBR[parsed_date.weekday()] in entry.weekdays if has_weekdays else False
-        if not (date_ok or weekday_ok):
+def _follow_matches(show: Mapping[str, Any], rule: FollowRule) -> bool:
+    """True when every filled field of ``rule`` matches; empty fields mean "any"."""
+    if rule.theatres:
+        theatre_norm = _normalize_theatre(str(show.get("theatre_name") or ""))
+        if not theatre_norm or theatre_norm not in {_normalize_theatre(t) for t in rule.theatres}:
             return False
 
-    show_time_str = _clean_space(show.get("show_time") or show.get("time_text"))
-    show_min = parse_time_to_minutes(show_time_str)
-    if show_min is None:
-        return False
-    start_min = _hhmm_to_minutes(entry.time_range["start"])
-    end_min = _hhmm_to_minutes(entry.time_range["end"])
-    if not (start_min <= show_min <= end_min):
-        return False
+    if rule.formats:
+        fmt_raw = str(show.get("format_label") or show.get("format_text") or "") or FORMAT_NOT_SHOWN
+        if _normalize_format(fmt_raw) not in {_normalize_format(f) for f in rule.formats}:
+            return False
+
+    if rule.dates or rule.weekdays:
+        show_date_str = _clean_space(show.get("show_date"))
+        try:
+            parsed_date = date.fromisoformat(show_date_str)
+        except ValueError:
+            return False
+        if not (show_date_str in rule.dates or _WEEKDAY_ABBR[parsed_date.weekday()] in rule.weekdays):
+            return False
+
+    if rule.time_range:
+        show_min = parse_time_to_minutes(_clean_space(show.get("show_time") or show.get("time_text")))
+        if show_min is None:
+            return False
+        if not (_hhmm_to_minutes(rule.time_range["start"]) <= show_min <= _hhmm_to_minutes(rule.time_range["end"])):
+            return False
 
     return True
 
 
-async def collect_entry_show_links(
+def matches_watchlist_entry(
+    show: Mapping[str, Any],
+    entry: WatchlistEntry,
+) -> bool:
+    """The one shared rule for "is this show tracked?".
+
+    Not in ``skips`` AND (in ``picks`` OR any follow rule matches). Matching is exact
+    (normalized, never substring).
+    """
+    show_key = str(show.get("show_key") or "")
+    if show_key and show_key in entry.skips:
+        return False
+    if show_key and show_key in entry.picks:
+        return True
+    return any(_follow_matches(show, rule) for rule in entry.follows)
+
+
+@dataclass
+class MovieListing:
+    """Every show read from one movie page, before any watchlist filtering."""
+
+    title: str
+    shows: list[dict[str, Any]] = field(default_factory=list)
+    read_dates: set[str] = field(default_factory=set)
+    unread_dates: set[str] = field(default_factory=set)
+    all_visible_known: bool = True  # False when no date pills or no shows could be seen
+
+
+class DatesUnreadableError(RuntimeError):
+    """No visible date could be read."""
+
+    def __init__(self, listing: MovieListing) -> None:
+        super().__init__("Could not read any date on the movie page.")
+        self.partial_listing = listing
+
+
+class DateLoadUnavailable(RuntimeError):
+    """The hourly budget has no room for a date's fallback page load."""
+
+
+class DateGotoGate:
+    """Pace, reserve and record the ``page.goto`` fallback of a date change."""
+
+    def __init__(
+        self,
+        catalog: RunCatalog,
+        *,
+        note: str,
+        pace: Callable[[], Awaitable[int]],
+        done: Callable[[], None] | None = None,
+    ) -> None:
+        self._catalog = catalog
+        self._note = note
+        self._pace = pace
+        self._done = done
+        self._load_id: int | None = None
+
+    async def __call__(self) -> None:
+        load_ms = await self._pace()
+        seat_cap, total_cap, _scale, _half = _effective_caps(self._catalog.get_global_block_state(), load_ms)
+        self._load_id = self._catalog.reserve_page_load(
+            None,
+            kind="movie_page",
+            now_ms=load_ms,
+            max_seat_reads_per_hour=seat_cap,
+            max_total_loads_per_hour=total_cap,
+            note=self._note,
+        )
+        if self._load_id is None:
+            raise DateLoadUnavailable("Hourly page-load budget reached before a date page load.")
+
+    def finish(self, outcome: str, status_code: int | None = None, note: str | None = None) -> None:
+        if self._load_id is None:
+            return
+        self._catalog.update_page_load_outcome(
+            self._load_id, outcome=outcome, status_code=status_code, note=note
+        )
+        self._load_id = None
+        if self._done is not None:
+            self._done()
+
+
+async def _date_pill_is_active(page: Page, pill: Mapping[str, Any]) -> bool:
+    text, href = str(pill.get("text") or ""), str(pill.get("href") or "")
+    fresh: list[dict[str, Any]] = await page.evaluate(_EXTRACT_DATES_JS)
+    match = next(
+        (d for d in fresh if (href and d.get("href") == href) or (text and d.get("text") == text)),
+        None,
+    )
+    return bool(match and match.get("is_active"))
+
+
+async def _open_date(
     page: Page,
     cfg: BotConfig,
-    entry: WatchlistEntry,
-) -> tuple[str, list[dict[str, str]]]:
-    """Read-only discovery of watchlist-matching showtimes across visible dates for ``entry``."""
-    movie_url = entry.link
+    pill: Mapping[str, Any],
+    date_gate: DateGotoGate | None,
+) -> None:
+    """Activate a date pill and record the outcome of any fallback page load."""
+    try:
+        await _activate_date_pill(page, cfg, pill, before_goto=date_gate)
+    except _CaptchaBlockError as exc:
+        if date_gate is not None:
+            date_gate.finish("blocked", exc.http_status, exc.reason)
+        raise
+    except BaseException as exc:
+        if date_gate is not None:
+            date_gate.finish("failed", note=type(exc).__name__)
+        raise
+    if date_gate is not None:
+        date_gate.finish("ok", 200)
+
+
+def _session_links(sessions: Sequence[Mapping[str, Any]]) -> list[str]:
+    return sorted(_clean_space(s.get("href")) for s in sessions if _clean_space(s.get("href")))
+
+
+async def read_all_show_listings(
+    page: Page,
+    cfg: BotConfig,
+    movie_url: str,
+    fallback_title: str,
+    *,
+    date_gate: DateGotoGate | None = None,
+) -> MovieListing:
+    """Read-only: ALL shows on ALL visible dates, unfiltered.
+
+    A date that cannot be confirmed lands in ``unread_dates``. Blocks and closed-browser
+    errors propagate, carrying what was read so far as ``exc.partial_listing``.
+    """
     if not is_district_https_url(movie_url):
         raise ValueError(f"Refusing non-District or insecure movie URL: {movie_url!r}")
 
@@ -224,40 +332,68 @@ async def collect_entry_show_links(
         await page.wait_for_selector(_DATE_PILL_SELECTOR, timeout=8000)
     except PlaywrightTimeoutError:
         await _check_page_block_or_transient(page)
-        return entry.title, []
+        return MovieListing(fallback_title, all_visible_known=False)
 
     movie_title = _clean_space(
         await page.evaluate("() => (document.querySelector('h1')?.innerText || document.title || '').trim()")
-    ) or entry.title
+    ) or fallback_title
     date_pills: list[dict[str, Any]] = await page.evaluate(_EXTRACT_DATES_JS)
+    if not date_pills:
+        return MovieListing(movie_title, all_visible_known=False)
+
     ref_date = datetime.now(IST).date()
     base = cfg.browser.base_url.rstrip("/")
-    discovered: list[dict[str, str]] = []
-    seen_keys: set[str] = set()
-
+    dated_pills = []
     for pill in date_pills:
-        await _activate_date_pill(page, cfg, pill)
-        raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
         date_label = _clean_space(pill.get("text"))
-        date_href = _clean_space(pill.get("href"))
         iso_date = extract_iso_date_from_text_or_href(
             date_label,
-            date_href,
+            _clean_space(pill.get("href")),
             reference_date=ref_date,
         ) or (date_label or ref_date.isoformat())
+        dated_pills.append((iso_date, pill))
 
+    listing = MovieListing(movie_title, unread_dates={d for d, _ in dated_pills})
+    seen_keys: set[str] = set()
+    previous_links: list[str] = []
+    any_failed = False  # a date that could not be confirmed (not merely empty)
+
+    for iso_date, pill in dated_pills:
+        try:
+            await _open_date(page, cfg, pill, date_gate)
+            if not await _date_pill_is_active(page, pill):
+                logger.warning("[MULTI] Date %s did not become active; keeping its old list.", iso_date)
+                any_failed = True
+                continue
+            raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
+            links = _session_links(raw_sessions)
+            for _poll in range(6):  # about 3s for the page to swap in this date
+                if not links or links != previous_links:
+                    break
+                await page.wait_for_timeout(500)
+                raw_sessions = await page.evaluate(_EXTRACT_SESSIONS_JS)
+                links = _session_links(raw_sessions)
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, _CaptchaBlockError) or is_browser_closed_error(exc):
+                exc.partial_listing = listing  # type: ignore[attr-defined]
+                raise
+            logger.warning("[MULTI] Could not read date %s: %s", iso_date, exc)
+            any_failed = True
+            continue
+        if links and links == previous_links:
+            logger.warning("[MULTI] Date %s still shows the previous date's shows.", iso_date)
+            any_failed = True
+            continue
+        if not raw_sessions:
+            continue
+        previous_links = links
+
+        date_label = _clean_space(pill.get("text"))
+        date_href = _clean_space(pill.get("href"))
         for sess in raw_sessions:
             theatre_name = _clean_space(sess.get("theatre_name"))
             time_text = _clean_space(sess.get("time_text"))
-            fmt_label = _dedupe_format_label(str(sess.get("format_text") or "")) or ""
-            candidate = {
-                "theatre_name": theatre_name,
-                "format_label": fmt_label,
-                "show_date": iso_date,
-                "show_time": time_text,
-            }
-            if not matches_watchlist_entry(candidate, entry):
-                continue
+            fmt_label = _session_format_label(sess)
 
             href = _clean_space(sess.get("href"))
             seat_url = ""
@@ -275,13 +411,13 @@ async def collect_entry_show_links(
                     continue
                 seat_url = candidate_url
 
-            show_key = build_show_key(movie_title, theatre_name, iso_date, time_text, fmt_label or "2D")
+            show_key = build_show_key(movie_title, theatre_name, iso_date, time_text, fmt_label)
             if show_key in seen_keys:
                 continue
             seen_keys.add(show_key)
             raw_dom_index = sess.get("dom_index")
             dom_index = "" if raw_dom_index is None else _clean_space(raw_dom_index)
-            discovered.append(
+            listing.shows.append(
                 {
                     "show_key": show_key,
                     "theatre_name": theatre_name,
@@ -296,7 +432,43 @@ async def collect_entry_show_links(
                     "is_available": "1" if sess.get("is_available", True) else "0",
                 }
             )
-    return movie_title, discovered
+        listing.read_dates.add(iso_date)
+
+    listing.unread_dates -= listing.read_dates
+    if not listing.read_dates:
+        if any_failed:
+            raise DatesUnreadableError(listing)
+        listing.all_visible_known = False  # every date opened and was empty: an empty scan
+    return listing
+
+
+def _coerce_listing(result: MovieListing | tuple[str, list[dict[str, Any]]], entry: WatchlistEntry) -> MovieListing:
+    """Normalize a loader result; a plain ``(title, shows)`` pair is a complete listing."""
+    if isinstance(result, MovieListing):
+        title, raw_shows = result.title, result.shows
+    else:
+        title, raw_shows = result
+    shows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_show in raw_shows:
+        show = dict(raw_show)
+        if title and not show.get("movie_name"):
+            show["movie_name"] = title
+        if not show.get("show_key"):
+            show["format_label"] = show.get("format_label") or FORMAT_NOT_SHOWN
+            show["show_key"] = build_show_key(
+                str(show.get("movie_name") or entry.title),
+                str(show.get("theatre_name") or ""),
+                str(show.get("show_date") or ""),
+                str(show.get("show_time") or ""),
+                str(show["format_label"]),
+            )
+        if show["show_key"] not in seen:
+            seen.add(show["show_key"])
+            shows.append(show)
+    if isinstance(result, MovieListing):
+        return MovieListing(title, shows, set(result.read_dates), set(result.unread_dates), result.all_visible_known)
+    return MovieListing(title, shows, {str(s.get("show_date") or "") for s in shows})
 
 
 def _extract_seat_id(seat: Mapping[str, Any]) -> str:
@@ -504,26 +676,26 @@ def _match_entry_session_for_click(
     show: Mapping[str, Any],
     entry: WatchlistEntry,
 ) -> Mapping[str, Any] | None:
-    """Locate a matching session for click fallback using ``entry``'s exact theatre filter."""
+    """Locate the on-page session of a tracked ``show`` for the click fallback."""
+    if not matches_watchlist_entry(show, entry):
+        return None
     target_theatre = _normalize_theatre(str(show.get("theatre_name") or ""))
     target_time = parse_time_to_minutes(str(show.get("show_time") or ""))
-    target_fmt = _normalize_format(str(show.get("format_label") or ""))
-    allowed_theatres = {_normalize_theatre(t) for t in entry.chosen_theatres}
+    target_fmt = _normalize_format(str(show.get("format_label") or FORMAT_NOT_SHOWN))
+    unknown_fmt = _normalize_format(FORMAT_NOT_SHOWN)
 
-    exact: Mapping[str, Any] | None = None
-    time_match: Mapping[str, Any] | None = None
-    for sess in raw_sessions:
-        theatre_norm = _normalize_theatre(str(sess.get("theatre_name") or ""))
-        if theatre_norm not in allowed_theatres or theatre_norm != target_theatre:
-            continue
-        if parse_time_to_minutes(str(sess.get("time_text") or "")) != target_time:
-            continue
-        if _normalize_format(str(sess.get("format_text") or "")) == target_fmt:
-            if exact is None:
-                exact = sess
-        elif time_match is None:
-            time_match = sess
-    return exact or time_match
+    same_slot = [
+        sess for sess in raw_sessions
+        if _normalize_theatre(str(sess.get("theatre_name") or "")) == target_theatre
+        and parse_time_to_minutes(str(sess.get("time_text") or "")) == target_time
+    ]
+    for sess in same_slot:
+        if _normalize_format(_session_format_label(sess)) == target_fmt:
+            return sess
+    # A differently labelled session is only safe when no other screen starts then.
+    if len(same_slot) == 1 and unknown_fmt not in (_normalize_format(_session_format_label(same_slot[0])), target_fmt):
+        return same_slot[0]
+    return None
 
 
 class MultiSweepRunner:
@@ -557,7 +729,9 @@ class MultiSweepRunner:
         max_seat_reads_per_step: int = 1,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        watchlist_watcher: WatchlistWatcher | None = None,
     ) -> None:
+        self.watchlist_watcher = watchlist_watcher
         self.catalog = catalog
         self.mode = resolve_scan_mode(mode)
         self.cfg = cfg
@@ -631,11 +805,28 @@ class MultiSweepRunner:
             if run.health == HEALTH_SCANNING:
                 self.catalog.record_heartbeat(run.run_id, now_ms=now)
 
-    async def wait_between_loads(self) -> None:
-        """Wait a random 10-18s since the previous page load.
+    def set_entries(self, entries: Sequence[WatchlistEntry]) -> None:
+        """Apply a new watchlist; removed movies stop being read, history stays."""
+        self.entries_by_run = {e.run_id: e for e in entries}
 
-        Also called by the click reader between its movie page and seat page loads.
+    def date_goto_gate(self, note: str) -> DateGotoGate:
+        """Gate for a date change that needs its own page load.
+
+        Recorded without a run, so it never counts as that run's movie refresh.
         """
+
+        async def _paced_load_ms() -> int:
+            await self._pace()
+            self._last_load_ms = self._now()
+            return self._last_load_ms
+
+        def _loaded() -> None:
+            self._last_load_ms = self._now()
+
+        return DateGotoGate(self.catalog, note=note, pace=_paced_load_ms, done=_loaded)
+
+    async def _pace(self) -> None:
+        """Wait a random 10-18s since the previous page load."""
         stored = self.catalog.get_last_page_load_ms()
         known = [t for t in (stored, self._last_load_ms) if t is not None]
         wait_ms = page_load_wait_ms(max(known, default=None), self._now(), self._rng)
@@ -643,6 +834,13 @@ class MultiSweepRunner:
             self._keep_heartbeat()
             await self._sleep(wait_ms / 1000.0)
         self._keep_heartbeat()
+
+    async def wait_between_loads(self) -> None:
+        """Pace the next load.
+
+        Also called by the click reader between its movie page and seat page loads.
+        """
+        await self._pace()
         if self._fallback_seat_load_id is not None:
             # Second load of a click fallback: record when it really happens.
             self._last_load_ms = self._now()
@@ -772,6 +970,77 @@ class MultiSweepRunner:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("[MULTI] Could not flag gap shows for %s: %s", run.run_id, exc)
 
+    def _record_listing(
+        self,
+        run: RunRecord,
+        entry: WatchlistEntry,
+        listing: MovieListing,
+        load_ms: int,
+        *,
+        baseline: bool,
+    ) -> None:
+        """Save the full list and when each show (chosen or not) was first listed."""
+        prior = self.catalog.get_listing_dates(entry.key)
+        first_full = not self.catalog.has_full_listing(run.run_id)
+        # A short outage must not hide new shows: only long-unread dates are exempt.
+        oldest_fresh_ms = load_ms - 2 * DEFAULT_MOVIE_REFRESH_INTERVAL_MS
+        unread_before = {
+            d for d, info in prior.items()
+            if info["stale"] and (info["last_read_ms"] is None or info["last_read_ms"] < oldest_fresh_ms)
+        }
+        self.catalog.save_listing(
+            entry.key,
+            listing.shows,
+            read_dates=listing.read_dates,
+            unread_dates=listing.unread_dates,
+            all_visible_known=listing.all_visible_known,
+            now_ms=load_ms,
+        )
+        if not listing.all_visible_known:
+            self.catalog.mark_listing_stale(entry.key)
+        if not listing.shows:
+            return
+        with self.catalog.open_run_store(run.run_id) as store:
+            known_first_seen = {
+                str(s["show_key"]): (store.get_show_meta(str(s["show_key"])) or {}).get("first_seen_ms")
+                for s in listing.shows
+            }
+        self.catalog.record_listed_shows(
+            run.run_id,
+            known_first_seen,
+            now_ms=load_ms,
+            baseline=baseline or first_full,
+            exempt={str(s["show_key"]) for s in listing.shows if str(s.get("show_date") or "") in unread_before},
+        )
+        self.catalog.set_full_listing_done(run.run_id)
+
+    def _record_failed_listing(
+        self, run: RunRecord, entry: WatchlistEntry, exc: BaseException, load_ms: int
+    ) -> None:
+        """Keep the old list (stale), saving any dates read before the failure."""
+        partial = getattr(exc, "partial_listing", None)
+        if partial is None:
+            self.catalog.mark_listing_stale(entry.key)
+        else:
+            self._record_listing(run, entry, partial, load_ms, baseline=True)
+        self._load_listing_into_memory(run, entry, load_ms)
+
+    def _load_listing_into_memory(self, run: RunRecord, entry: WatchlistEntry, now_ms: int) -> None:
+        """Hold the full saved list; the watchlist filter is applied at planning time."""
+        if not self.catalog.get_listing_dates(entry.key):
+            return
+        shows = [s for s in self.catalog.get_listing(entry.key) if s["listed_now"]]
+        self.discovered_shows_by_run[run.run_id] = (now_ms, shows)
+        for sk, record in self.catalog.get_listed_shows(run.run_id).items():
+            self._listed_shows[(run.run_id, sk)] = record
+        upcoming = [
+            s for s in shows
+            if not is_show_past(str(s.get("show_date") or ""), str(s.get("show_time") or ""), now_ms)
+        ]
+        # Seed per-show read timestamps from THIS run's isolated DB.
+        with self.catalog.open_run_store(run.run_id) as store:
+            self._seed_show_times_from_store(run.run_id, store, upcoming)
+
     def _should_relay_run(self, run_id: str) -> bool:
         if not self.phone_relay:
             return False
@@ -783,6 +1052,9 @@ class MultiSweepRunner:
         """Execute one fair, budgeted step across ACTIVE runs."""
         ts_ms = self._clock_ms() if now_ms is None else int(now_ms)
         self._clock_offset_ms = 0 if now_ms is None else ts_ms - int(self._clock_ms())
+
+        if self.watchlist_watcher is not None and self.watchlist_watcher.poll():
+            self.set_entries(self.watchlist_watcher.entries)
 
         # 1) Check persisted global block pause and clean 24h recovery reset.
         block_state = self.catalog.get_global_block_state()
@@ -885,7 +1157,7 @@ class MultiSweepRunner:
             run = self.catalog.get_run(run.run_id) or run
             try:
                 self._flag_gap_if_interrupted(run, load_ms)
-                movie_title, raw_shows = await self._movie_loader(entry, load_ms)
+                listing = _coerce_listing(await self._movie_loader(entry, load_ms), entry)
                 self._last_load_ms = self._now()
                 self.catalog.update_page_load_outcome(load_id, outcome="ok", status_code=200)
                 self._last_movie_refresh_mem_ms[run.run_id] = load_ms
@@ -895,6 +1167,7 @@ class MultiSweepRunner:
                 self.catalog.update_page_load_outcome(
                     load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
                 )
+                self._record_failed_listing(run, entry, exc, load_ms)
                 return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=self._now())
             except (asyncio.CancelledError, KeyboardInterrupt):
                 self.catalog.update_page_load_outcome(load_id, outcome="cancelled")
@@ -902,6 +1175,7 @@ class MultiSweepRunner:
             except Exception as exc:  # noqa: BLE001
                 self._last_load_ms = self._now()
                 self.catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
+                self._record_failed_listing(run, entry, exc, load_ms)
                 if is_browser_closed_error(exc):
                     return await self._handle_browser_crash(exc, self._now())
                 had_partial_failure = True
@@ -915,50 +1189,21 @@ class MultiSweepRunner:
                     break
                 continue
 
-            # Replace previous show list completely — NEVER retain stale cached shows.
-            filtered_shows: list[dict[str, Any]] = []
-            seen_keys: set[str] = set()
-            for raw_show in raw_shows:
-                show = dict(raw_show)
-                if movie_title and not show.get("movie_name"):
-                    show["movie_name"] = movie_title
-                if not matches_watchlist_entry(show, entry):
-                    continue
-                sk = str(show.get("show_key") or "")
-                if not sk:
-                    sk = build_show_key(
-                        str(show.get("movie_name") or entry.title),
-                        str(show.get("theatre_name") or ""),
-                        str(show.get("show_date") or ""),
-                        str(show.get("show_time") or ""),
-                        str(show.get("format_label") or ""),
-                    )
-                    show["show_key"] = sk
-                if sk in seen_keys:
-                    continue
-                seen_keys.add(sk)
-                filtered_shows.append(show)
-
-            self.discovered_shows_by_run[run.run_id] = (load_ms, filtered_shows)
             # Judge "first scan / first after a gap" BEFORE this scan is recorded.
             baseline = self.catalog.is_new_show_baseline(run, load_ms, self.heartbeat_timeout_ms)
-            with self.catalog.open_run_store(run.run_id) as store:
-                known_first_seen = {
-                    str(s["show_key"]): (store.get_show_meta(str(s["show_key"])) or {}).get("first_seen_ms")
-                    for s in filtered_shows
-                }
-            listed = self.catalog.record_listed_shows(
-                run.run_id, known_first_seen, now_ms=load_ms, baseline=baseline
-            )
-            for sk, record in listed.items():
-                self._listed_shows[(run.run_id, sk)] = record
+            self._record_listing(run, entry, listing, load_ms, baseline=baseline)
+            self._load_listing_into_memory(run, entry, load_ms)
 
+            saved = self.discovered_shows_by_run.get(run.run_id, (load_ms, []))[1]
+            tracked = [s for s in saved if matches_watchlist_entry(s, entry)]
+            if not listing.all_visible_known and not listing.shows:
+                tracked = []  # no dates on the page: still counts as an empty scan
             upcoming_shows = [
-                s for s in filtered_shows
+                s for s in tracked
                 if not is_show_past(str(s.get("show_date") or ""), str(s.get("show_time") or ""), ts_ms)
             ]
             last_show_date = max(
-                (str(s.get("show_date") or "") for s in filtered_shows if s.get("show_date")),
+                (str(s.get("show_date") or "") for s in tracked if s.get("show_date")),
                 default=None,
             )
             self.catalog.record_scan_outcome(
@@ -970,10 +1215,6 @@ class MultiSweepRunner:
             )
             if self.catalog.should_suggest_archive(run.run_id):
                 archive_suggestions.append(run.run_id)
-
-            # Seed per-show read timestamps from THIS run's isolated DB.
-            with self.catalog.open_run_store(run.run_id) as store:
-                self._seed_show_times_from_store(run.run_id, store, upcoming_shows)
 
         # Advance rotation cursor when we refreshed a movie page.
         if movie_loads_done > 0 and len(active_pairs) > self.mode.max_movie_pages:
@@ -989,6 +1230,8 @@ class MultiSweepRunner:
             if pause_until_ms is not None:
                 break
             active_entries.append(entry)
+            if run.run_id not in self.discovered_shows_by_run:
+                self._load_listing_into_memory(run, entry, plan_ms)
             cached = self.discovered_shows_by_run.get(run.run_id)
             if not cached:
                 continue
@@ -996,7 +1239,7 @@ class MultiSweepRunner:
             for show in show_list:
                 show_date = str(show.get("show_date") or "")
                 show_time = str(show.get("show_time") or "")
-                if is_show_past(show_date, show_time, plan_ms):
+                if is_show_past(show_date, show_time, plan_ms) or not matches_watchlist_entry(show, entry):
                     continue
                 start_ms = _parse_show_start_ms(show_date, show_time)
                 if start_ms is None:
@@ -1317,7 +1560,10 @@ async def run_multi_movie_sweep(
                 page = await _get_primary_page(context, cfg)
 
                 async def _movie_loader(entry: WatchlistEntry, _ts: int) -> tuple[str, list[dict[str, Any]]]:
-                    return await collect_entry_show_links(page, cfg, entry)
+                    return await read_all_show_listings(
+                        page, cfg, entry.link, entry.title,
+                        date_gate=runner.date_goto_gate(entry.key),
+                    )
 
                 async def _seat_reader(
                     _entry: WatchlistEntry,
@@ -1333,7 +1579,8 @@ async def run_multi_movie_sweep(
                     _ts: int,
                 ) -> tuple[list[dict[str, Any]], str, str]:
                     return await _read_seat_map_by_click_readonly_entry(
-                        page, cfg, entry, show, pause=runner.wait_between_loads
+                        page, cfg, entry, show, pause=runner.wait_between_loads,
+                        date_gate=runner.date_goto_gate(entry.key),
                     )
 
                 async def _block_alert(reason: str, page_url: str, _ts: int) -> bool:
@@ -1396,6 +1643,7 @@ async def _read_seat_map_by_click_readonly_entry(
     show: Mapping[str, Any],
     *,
     pause: Callable[[], Awaitable[None]] | None = None,
+    date_gate: DateGotoGate | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
     """Read-only click-to-seat-map fallback matching ``entry``'s exact theatre filter."""
     from src.district_bot import _handle_optional_seat_count_prompt
@@ -1438,7 +1686,12 @@ async def _read_seat_map_by_click_readonly_entry(
         )
     )
     if matched_pill is not None:
-        await _activate_date_pill(page, cfg, dict(matched_pill))
+        try:
+            await _open_date(page, cfg, dict(matched_pill), date_gate)
+        except DateLoadUnavailable:
+            return [], "top", ""
+        if not await _date_pill_is_active(page, matched_pill):
+            return [], "top", ""  # never click another date's show
 
     raw_sessions: list[dict[str, Any]] = await page.evaluate(_EXTRACT_SESSIONS_JS)
     matched = _match_entry_session_for_click(raw_sessions, show, entry)

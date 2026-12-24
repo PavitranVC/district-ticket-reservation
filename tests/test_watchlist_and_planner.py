@@ -264,7 +264,7 @@ class TestWatchlistStorageAndValidation:
             b"",
             b"{not valid json",
             b"[]",
-            b'{"version": 2, "entries": []}',
+            b'{"version": 3, "entries": []}',
             b'{"version": true, "entries": []}',
             b'{"version": 1, "entries": {}, "x": 1}',
             b"\xff\xfe\x00\x00",

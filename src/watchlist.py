@@ -5,16 +5,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Mapping, Sequence
+import time
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
 
+logger = logging.getLogger("ticket_bot.watchlist")
+
 DEFAULT_WATCHLIST_PATH = Path("logs") / "multi" / "watchlist.json"
-WATCHLIST_SCHEMA_VERSION = 1
+WATCHLIST_SCHEMA_VERSION = 2
+_SUPPORTED_VERSIONS = (1, 2)
+FORMAT_NOT_SHOWN = "Format not shown"
 
 ALLOWED_HOSTS = frozenset({"district.in", "www.district.in"})
 CANONICAL_HOST = "www.district.in"
@@ -37,6 +43,9 @@ _ENTRY_REQUIRED_KEYS = frozenset(
 )
 _ENTRY_OPTIONAL_KEYS = frozenset({"dates", "weekdays", "must_have_show"})
 _ENTRY_ALL_KEYS = _ENTRY_REQUIRED_KEYS | _ENTRY_OPTIONAL_KEYS
+_CHOICE_KEYS = frozenset({"picks", "skips", "follows"})
+_LEGACY_FILTER_KEYS = frozenset({"chosen_theatres", "formats", "dates", "weekdays", "time_range"})
+_FOLLOW_KEYS = frozenset({"theatres", "formats", "dates", "weekdays", "time_range"})
 _TOP_LEVEL_KEYS = frozenset({"version", "entries"})
 
 _CINEMA_ID_RE = re.compile(r"-CD\d+", re.IGNORECASE)
@@ -85,6 +94,26 @@ class ParsedMovieLink:
 
 
 @dataclass(frozen=True)
+class FollowRule:
+    """One "track every show like this" rule. An empty field means "any"."""
+
+    theatres: tuple[str, ...] = ()
+    formats: tuple[str, ...] = ()
+    dates: tuple[str, ...] = ()
+    weekdays: tuple[str, ...] = ()
+    time_range: dict[str, str] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "theatres": list(self.theatres),
+            "formats": list(self.formats),
+            "dates": list(self.dates),
+            "weekdays": list(self.weekdays),
+            "time_range": dict(self.time_range) if self.time_range else None,
+        }
+
+
+@dataclass(frozen=True)
 class WatchlistEntry:
     """Validated watchlist entry for one movie in one city."""
 
@@ -92,16 +121,41 @@ class WatchlistEntry:
     key: str
     run_id: str
     title: str
-    chosen_theatres: tuple[str, ...]
-    formats: tuple[str, ...]
-    time_range: dict[str, str]
     wanted_rows: tuple[str, ...]
     seat_number_range: dict[str, int]
     seats_together: int
     alert_style: str
-    dates: tuple[str, ...] = field(default_factory=tuple)
-    weekdays: tuple[str, ...] = field(default_factory=tuple)
+    picks: tuple[str, ...] = ()
+    skips: tuple[str, ...] = ()
+    follows: tuple[FollowRule, ...] = ()
     must_have_show: str | None = None
+
+    # Read-only summaries of the follow rules for display and defaults. Never used for matching.
+    def _union(self, name: str) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(v for rule in self.follows for v in getattr(rule, name)))
+
+    @property
+    def chosen_theatres(self) -> tuple[str, ...]:
+        return self._union("theatres")
+
+    @property
+    def formats(self) -> tuple[str, ...]:
+        return self._union("formats")
+
+    @property
+    def dates(self) -> tuple[str, ...]:
+        return self._union("dates")
+
+    @property
+    def weekdays(self) -> tuple[str, ...]:
+        return self._union("weekdays")
+
+    @property
+    def time_range(self) -> dict[str, str]:
+        ranges = [rule.time_range for rule in self.follows if rule.time_range]
+        if not ranges:
+            return {"start": "00:00", "end": "23:59"}
+        return {"start": min(r["start"] for r in ranges), "end": max(r["end"] for r in ranges)}
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this entry to a JSON-compatible dictionary."""
@@ -110,11 +164,9 @@ class WatchlistEntry:
             "key": self.key,
             "run_id": self.run_id,
             "title": self.title,
-            "chosen_theatres": list(self.chosen_theatres),
-            "formats": list(self.formats),
-            "dates": list(self.dates),
-            "weekdays": list(self.weekdays),
-            "time_range": dict(self.time_range),
+            "picks": list(self.picks),
+            "skips": list(self.skips),
+            "follows": [rule.to_dict() for rule in self.follows],
             "wanted_rows": list(self.wanted_rows),
             "seat_number_range": dict(self.seat_number_range),
             "seats_together": self.seats_together,
@@ -333,6 +385,42 @@ def _require_seat_number_range(value: Any) -> dict[str, int]:
     return {"min": min_seat, "max": max_seat}
 
 
+def _follow_from_legacy(data: Mapping[str, Any]) -> FollowRule:
+    """Validate the version 1 filter fields and turn them into one follow rule."""
+    theatres = _require_str_list(data["chosen_theatres"], "chosen_theatres")
+    formats = _require_str_list(data["formats"], "formats")
+    dates = _require_dates(data.get("dates"))
+    weekdays = _require_weekdays(data.get("weekdays"))
+    if not dates and not weekdays:
+        raise WatchlistError("Watchlist entry must specify at least one date or weekday.")
+    time_range = _require_time_range(data["time_range"])
+    return FollowRule(theatres, formats, dates, weekdays, time_range)
+
+
+def validate_follow(raw: FollowRule | Mapping[str, Any]) -> FollowRule:
+    """Validate one follow rule; a rule with every field empty is rejected."""
+    if isinstance(raw, FollowRule):
+        data: Mapping[str, Any] = raw.to_dict()
+    elif isinstance(raw, Mapping):
+        data = raw
+    else:
+        raise WatchlistError("Each follow rule must be an object.")
+    unknown = set(data.keys()) - _FOLLOW_KEYS
+    if unknown:
+        raise WatchlistError(f"Follow rule has unknown field(s): {sorted(unknown)}.")
+    raw_time = data.get("time_range")
+    rule = FollowRule(
+        theatres=_require_str_list(data.get("theatres") or [], "follows.theatres", allow_empty=True),
+        formats=_require_str_list(data.get("formats") or [], "follows.formats", allow_empty=True),
+        dates=_require_dates(data.get("dates")),
+        weekdays=_require_weekdays(data.get("weekdays")),
+        time_range=_require_time_range(raw_time) if raw_time else None,
+    )
+    if not (rule.theatres or rule.formats or rule.dates or rule.weekdays or rule.time_range):
+        raise WatchlistError("A follow rule must fill at least one field.")
+    return rule
+
+
 def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
     """Validate and normalize a single watchlist entry."""
     if isinstance(raw, WatchlistEntry):
@@ -342,11 +430,17 @@ def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
     else:
         raise WatchlistError("Watchlist entry must be a mapping or WatchlistEntry.")
 
-    unknown_keys = set(data.keys()) - _ENTRY_ALL_KEYS
+    new_format = bool(_CHOICE_KEYS & set(data.keys()))
+    allowed_keys, required_keys = _ENTRY_ALL_KEYS, _ENTRY_REQUIRED_KEYS
+    if new_format:
+        allowed_keys = (_ENTRY_ALL_KEYS - _LEGACY_FILTER_KEYS) | _CHOICE_KEYS
+        required_keys = _ENTRY_REQUIRED_KEYS - _LEGACY_FILTER_KEYS
+
+    unknown_keys = set(data.keys()) - allowed_keys
     if unknown_keys:
         raise WatchlistError(f"Watchlist entry has unknown field(s): {sorted(unknown_keys)}.")
 
-    missing_keys = _ENTRY_REQUIRED_KEYS - set(data.keys())
+    missing_keys = required_keys - set(data.keys())
     if missing_keys:
         raise WatchlistError(f"Watchlist entry is missing required field(s): {sorted(missing_keys)}.")
 
@@ -369,14 +463,17 @@ def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
         )
 
     title = _require_non_empty_str(data["title"], "title")
-    chosen_theatres = _require_str_list(data["chosen_theatres"], "chosen_theatres")
-    formats = _require_str_list(data["formats"], "formats")
-    dates = _require_dates(data.get("dates"))
-    weekdays = _require_weekdays(data.get("weekdays"))
-    if not dates and not weekdays:
-        raise WatchlistError("Watchlist entry must specify at least one date or weekday.")
+    if new_format:
+        picks = _require_str_list(data.get("picks") or [], "picks", allow_empty=True)
+        skips = _require_str_list(data.get("skips") or [], "skips", allow_empty=True)
+        raw_follows = data.get("follows") or []
+        if not isinstance(raw_follows, (list, tuple)):
+            raise WatchlistError("Field 'follows' must be a list of rules.")
+        follows = tuple(validate_follow(rule) for rule in raw_follows)
+    else:
+        picks, skips = (), ()
+        follows = (_follow_from_legacy(data),)
 
-    time_range = _require_time_range(data["time_range"])
     wanted_rows = _require_str_list(data["wanted_rows"], "wanted_rows", uppercase=True)
     seat_number_range = _require_seat_number_range(data["seat_number_range"])
 
@@ -401,17 +498,19 @@ def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
         must_have_show = None
     else:
         must_have_show = _require_non_empty_str(raw_must_have, "must_have_show")
+        if must_have_show in skips:
+            raise WatchlistError("Field 'must_have_show' is also in 'skips'.")
+        if not follows and must_have_show not in picks:
+            raise WatchlistError("Field 'must_have_show' is not tracked by any pick or follow rule.")
 
     return WatchlistEntry(
         link=parsed_link.canonical_url,
         key=key_str,
         run_id=run_id,
         title=title,
-        chosen_theatres=chosen_theatres,
-        formats=formats,
-        dates=dates,
-        weekdays=weekdays,
-        time_range=time_range,
+        picks=picks,
+        skips=skips,
+        follows=follows,
         wanted_rows=wanted_rows,
         seat_number_range=seat_number_range,
         seats_together=seats_together,
@@ -425,30 +524,50 @@ def build_watchlist_entry(
     link: str,
     run_id: str,
     title: str,
-    chosen_theatres: Sequence[str],
-    formats: Sequence[str],
-    time_range: Mapping[str, str],
     wanted_rows: Sequence[str],
     seat_number_range: Mapping[str, int],
     seats_together: int,
     alert_style: str,
+    chosen_theatres: Sequence[str] | None = None,
+    formats: Sequence[str] | None = None,
+    time_range: Mapping[str, str] | None = None,
     dates: Sequence[str] | None = None,
     weekdays: Sequence[str] | None = None,
     must_have_show: str | None = None,
+    picks: Sequence[str] | None = None,
+    skips: Sequence[str] | None = None,
+    follows: Sequence[FollowRule | Mapping[str, Any]] | None = None,
 ) -> WatchlistEntry:
-    """Convenience constructor that derives ``key`` from ``link`` and validates all fields."""
+    """Convenience constructor that derives ``key`` from ``link`` and validates all fields.
+
+    The single-filter arguments (``chosen_theatres``, ``formats``, ...) make one follow rule.
+    """
     parsed = parse_movie_link(link)
+    rules: list[FollowRule | Mapping[str, Any]] = []
+    if chosen_theatres is not None or formats is not None or time_range is not None:
+        rules.append(
+            _follow_from_legacy(
+                {
+                    "chosen_theatres": list(chosen_theatres or ()),
+                    "formats": list(formats or ()),
+                    "dates": list(dates or ()),
+                    "weekdays": list(weekdays or ()),
+                    "time_range": dict(time_range or {}),
+                }
+            )
+        )
+    elif dates or weekdays:
+        raise WatchlistError("'dates'/'weekdays' need 'chosen_theatres', 'formats' and 'time_range' too.")
+    rules.extend(follows or ())
     return validate_entry(
         {
             "link": parsed.canonical_url,
             "key": parsed.key,
             "run_id": run_id,
             "title": title,
-            "chosen_theatres": list(chosen_theatres),
-            "formats": list(formats),
-            "dates": list(dates or ()),
-            "weekdays": list(weekdays or ()),
-            "time_range": dict(time_range),
+            "picks": list(picks or ()),
+            "skips": list(skips or ()),
+            "follows": rules,
             "wanted_rows": list(wanted_rows),
             "seat_number_range": dict(seat_number_range),
             "seats_together": seats_together,
@@ -497,7 +616,15 @@ def _atomic_write_json(target_path: Path, payload: Mapping[str, Any]) -> None:
             tmp_file.write(raw)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, target_path)
+        for attempt in range(20):
+            try:
+                os.replace(tmp_path, target_path)
+                break
+            except PermissionError:
+                # Windows refuses the swap while the tracker is reading the file.
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -520,8 +647,16 @@ def load_watchlist(path: str | Path = DEFAULT_WATCHLIST_PATH) -> list[WatchlistE
         raise WatchlistError(f"Watchlist path is not a regular file: {target}")
 
     try:
-        raw_text = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        raw = target.read_bytes()
+    except OSError as exc:
+        raise WatchlistError(f"Failed to read watchlist file {target}: {exc}") from exc
+    return _parse_watchlist(raw, target)
+
+
+def _parse_watchlist(raw: bytes, target: Path) -> list[WatchlistEntry]:
+    try:
+        raw_text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise WatchlistError(f"Failed to read watchlist file {target}: {exc}") from exc
 
     try:
@@ -544,7 +679,7 @@ def load_watchlist(path: str | Path = DEFAULT_WATCHLIST_PATH) -> list[WatchlistE
         )
 
     version = data["version"]
-    if isinstance(version, bool) or version != WATCHLIST_SCHEMA_VERSION:
+    if isinstance(version, bool) or version not in _SUPPORTED_VERSIONS:
         raise WatchlistError(
             f"Watchlist file {target} has unsupported schema version {version!r} "
             f"(expected {WATCHLIST_SCHEMA_VERSION})."
@@ -568,5 +703,52 @@ def save_watchlist(
         "version": WATCHLIST_SCHEMA_VERSION,
         "entries": [entry.to_dict() for entry in validated],
     }
+    _backup_old_format(target)
     _atomic_write_json(target, payload)
     return target
+
+
+def _backup_old_format(target: Path) -> None:
+    """Keep a copy of a version 1 file before it is first rewritten; never overwrite one."""
+    if not target.is_file():
+        return
+    raw = target.read_bytes()
+    try:
+        if json.loads(raw.decode("utf-8")).get("version") != 1:
+            return
+    except (ValueError, AttributeError):
+        return
+    try:
+        with open(target.with_name(target.name + ".v1.bak"), "xb") as handle:
+            handle.write(raw)
+    except FileExistsError:
+        pass
+
+
+class WatchlistWatcher:
+    """Reload ``watchlist.json`` when it changes, keeping the last good version."""
+
+    def __init__(self, path: str | Path, *, warn: Callable[[str], Any] | None = None) -> None:
+        self.path = Path(path)
+        self.entries: list[WatchlistEntry] = []
+        self._warn = warn or logger.warning
+        self._seen: bytes | None = None
+        self._polled = False
+
+    def poll(self) -> bool:
+        """Return True when a new valid version was loaded into :attr:`entries`."""
+        try:
+            raw: bytes | None = self.path.read_bytes()
+        except OSError:
+            raw = None
+        if self._polled and raw == self._seen:
+            return False
+        self._polled, self._seen = True, raw
+        try:
+            if raw is None:
+                raise WatchlistError(f"Watchlist file {self.path} is missing or unreadable.")
+            self.entries = _parse_watchlist(raw, self.path)
+        except WatchlistError as exc:
+            self._warn(f"[WATCHLIST] Keeping the last good version: {exc}")
+            return False
+        return True

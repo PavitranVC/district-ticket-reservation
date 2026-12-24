@@ -11,7 +11,7 @@ import logging
 from pathlib import Path
 import random
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urljoin
 
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeoutError, async_playwright
@@ -1438,6 +1438,7 @@ async def _activate_date_pill(
     target_pill: Mapping[str, Any],
     *,
     rng: Any = random,
+    before_goto: Callable[[], Any] | None = None,
 ) -> None:
     """Switch to ``target_pill`` via gentle in-page SPA click, falling back to href only if needed."""
     target_text = str(target_pill.get("text") or "")
@@ -1484,6 +1485,8 @@ async def _activate_date_pill(
         full_url = urljoin(anchor_base, target_href)
         if not is_district_https_url(full_url):
             raise ValueError(f"Refusing non-District or insecure date URL: {full_url!r}")
+        if before_goto is not None:
+            await before_goto()  # may raise to stop the load
         resp = await page.goto(full_url, wait_until="domcontentloaded")
         await page.wait_for_timeout(800)
         await _check_page_block_or_transient(page, resp.status if resp else None)

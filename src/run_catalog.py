@@ -21,7 +21,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Collection, Any, Callable, Iterable, Mapping, Sequence
 
 from .scan_planner import (
     HOUR_MS,
@@ -622,8 +622,38 @@ class RunCatalog:
                     exempt_new      INTEGER NOT NULL,
                     PRIMARY KEY (run_id, show_key)
                 );
+
+                CREATE TABLE IF NOT EXISTS listed_shows (
+                    movie_key     TEXT NOT NULL,
+                    show_key      TEXT NOT NULL,
+                    show_date     TEXT NOT NULL,
+                    theatre       TEXT NOT NULL,
+                    format        TEXT NOT NULL,
+                    show_time     TEXT NOT NULL,
+                    availability  TEXT NOT NULL,
+                    payload       TEXT NOT NULL,
+                    first_seen_ms INTEGER NOT NULL,
+                    last_seen_ms  INTEGER NOT NULL,
+                    listed_now    INTEGER NOT NULL,
+                    PRIMARY KEY (movie_key, show_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS listed_dates (
+                    movie_key    TEXT NOT NULL,
+                    show_date    TEXT NOT NULL,
+                    last_read_ms INTEGER,
+                    stale        INTEGER NOT NULL,
+                    visible      INTEGER NOT NULL,
+                    PRIMARY KEY (movie_key, show_date)
+                );
                 """
             )
+            # Added after run_scan_state already existed in saved catalogs.
+            columns = {r[1] for r in self._conn.execute("PRAGMA table_info(run_scan_state)")}
+            if "listing_done" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE run_scan_state ADD COLUMN listing_done INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.execute(
                 """
                 INSERT INTO schema_meta (key, value)
@@ -696,6 +726,7 @@ class RunCatalog:
         *,
         now_ms: int,
         baseline: bool,
+        exempt: Collection[str] = (),
     ) -> dict[str, tuple[int, bool]]:
         """Save when each show was first listed; never overwrites an existing record.
 
@@ -710,11 +741,122 @@ class RunCatalog:
                         run_id,
                         show_key,
                         int(now_ms if seen_ms is None else seen_ms),
-                        1 if (baseline or seen_ms is not None) else 0,
+                        1 if (baseline or seen_ms is not None or show_key in exempt) else 0,
                     ),
                 )
         self._set_scan_state(run_id, baseline_done=1)
         return self.get_listed_shows(run_id)
+
+    # ------------------------------------------------------------------
+    # Full show listing per movie (every theatre and date, chosen or not)
+    # ------------------------------------------------------------------
+
+    def save_listing(
+        self,
+        movie_key: str,
+        shows: Sequence[Mapping[str, Any]],
+        *,
+        read_dates: Collection[str],
+        unread_dates: Collection[str] = (),
+        all_visible_known: bool = True,
+        now_ms: int,
+    ) -> None:
+        """Replace the list of each date read; other dates keep their old list."""
+        with self._conn:
+            for show_date in read_dates:
+                self._conn.execute(
+                    "UPDATE listed_shows SET listed_now = 0 WHERE movie_key = ? AND show_date = ?",
+                    (movie_key, show_date),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO listed_dates VALUES (?, ?, ?, 0, 1)",
+                    (movie_key, show_date, int(now_ms)),
+                )
+            for show in shows:
+                if str(show.get("show_date") or "") not in read_dates:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO listed_shows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(movie_key, show_key) DO UPDATE SET
+                        show_date = excluded.show_date, theatre = excluded.theatre,
+                        format = excluded.format, show_time = excluded.show_time,
+                        availability = excluded.availability, payload = excluded.payload,
+                        last_seen_ms = excluded.last_seen_ms, listed_now = 1
+                    """,
+                    (
+                        movie_key,
+                        str(show["show_key"]),
+                        str(show.get("show_date") or ""),
+                        str(show.get("theatre_name") or ""),
+                        str(show.get("format_label") or ""),
+                        str(show.get("show_time") or ""),
+                        str(show.get("is_available", "1")),
+                        json.dumps(dict(show)),
+                        int(now_ms),
+                        int(now_ms),
+                    ),
+                )
+            for show_date in unread_dates:
+                self._conn.execute(
+                    """
+                    INSERT INTO listed_dates VALUES (?, ?, NULL, 1, 1)
+                    ON CONFLICT(movie_key, show_date) DO UPDATE SET stale = 1, visible = 1
+                    """,
+                    (movie_key, show_date),
+                )
+            if all_visible_known and not unread_dates:
+                for show_date in set(self.get_listing_dates(movie_key)) - set(read_dates):
+                    for table, column in (("listed_dates", "visible"), ("listed_shows", "listed_now")):
+                        self._conn.execute(
+                            f"UPDATE {table} SET {column} = 0 WHERE movie_key = ? AND show_date = ?",
+                            (movie_key, show_date),
+                        )
+
+    def mark_listing_stale(self, movie_key: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE listed_dates SET stale = 1 WHERE movie_key = ? AND visible = 1", (movie_key,)
+            )
+
+    def get_listing_dates(self, movie_key: str) -> dict[str, dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM listed_dates WHERE movie_key = ?", (movie_key,)
+        ).fetchall()
+        return {
+            r["show_date"]: {
+                "last_read_ms": r["last_read_ms"],
+                "stale": bool(r["stale"]),
+                "visible": bool(r["visible"]),
+            }
+            for r in rows
+        }
+
+    def get_listing(self, movie_key: str) -> list[dict[str, Any]]:
+        """Every saved show of a movie, with ``listed_now``, ``stale`` and seen times."""
+        dates = self.get_listing_dates(movie_key)
+        rows = self._conn.execute(
+            "SELECT * FROM listed_shows WHERE movie_key = ? ORDER BY show_date, show_time, show_key",
+            (movie_key,),
+        ).fetchall()
+        return [
+            {
+                **json.loads(r["payload"]),
+                "listed_now": bool(r["listed_now"]),
+                "stale": dates.get(r["show_date"], {}).get("stale", False),
+                "first_seen_ms": int(r["first_seen_ms"]),
+                "last_seen_ms": int(r["last_seen_ms"]),
+            }
+            for r in rows
+        ]
+
+    def has_full_listing(self, run_id: str) -> bool:
+        """True once the runner has saved a full show listing for this run."""
+        state = self._get_scan_state(run_id)
+        return state is not None and bool(state["listing_done"])
+
+    def set_full_listing_done(self, run_id: str) -> None:
+        self._set_scan_state(run_id, listing_done=1)
 
     def get_movie_retry_after_ms(self, run_id: str) -> int:
         state = self._get_scan_state(run_id)
