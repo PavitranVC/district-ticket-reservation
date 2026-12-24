@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 from collections.abc import Callable, Mapping, Sequence
 import ctypes
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
@@ -35,8 +37,10 @@ from src.district_bot import (
 )
 from src.multi_sweep import (
     MULTI_FIREFOX_PROFILE_DIR,
+    MultiStepResult,
     MultiSweepRunner,
     collect_entry_show_links,
+    page_load_wait_ms,
 )
 from src.multi_sweep import matches_watchlist_entry
 from src.multi_viewer import DEFAULT_REPORT_DIR, MultiViewer
@@ -571,6 +575,8 @@ def collect_planned_shows_from_db(
     active_runs: Sequence[RunRecord],
     entries: Sequence[WatchlistEntry],
     now_ms: int,
+    *,
+    catalog: RunCatalog | None = None,
 ) -> list[PlannedShow]:
     """Read upcoming shows from active run DBs (read-only) for pre-start planning."""
     entries_by_run = {e.run_id: e for e in entries}
@@ -579,12 +585,13 @@ def collect_planned_shows_from_db(
         entry = entries_by_run.get(run.run_id)
         if entry is None or not run.db_path.is_file():
             continue
+        listed = catalog.get_listed_shows(run.run_id) if catalog is not None else {}
         try:
             with SeatTimelineStore(run.db_path) as store:
                 rows = store._conn.execute(  # noqa: SLF001
                     """
                     SELECT show_key, theatre_name, movie_name, format_label,
-                           show_date, show_time, first_seen_ms
+                           show_date, show_time
                     FROM show_meta
                     """
                 ).fetchall()
@@ -607,6 +614,8 @@ def collect_planned_shows_from_db(
             if start_ms is None:
                 continue
             sk = str(row["show_key"])
+            # Only a saved listing record can make a show "new".
+            first_listed_ms, exempt_new = listed.get(sk, (None, True))
             planned.append(
                 PlannedShow(
                     show_key=sk,
@@ -614,7 +623,8 @@ def collect_planned_shows_from_db(
                     title=str(row["movie_name"] or entry.title),
                     theatre_name=show_dict["theatre_name"],
                     start_ms=start_ms,
-                    first_seen_ms=int(row["first_seen_ms"]) if row["first_seen_ms"] is not None else None,
+                    first_seen_ms=first_listed_ms,
+                    seen_on_first_scan=exempt_new,
                     is_must_have=(entry.must_have_show == sk),
                     date_label=show_date,
                     show_time_label=show_time,
@@ -745,6 +755,64 @@ def _load_multi_bot_config(*, headless: bool = True) -> BotConfig:
     return cfg
 
 
+async def wait_for_block_end(
+    until_ms: int,
+    *,
+    clock_ms: Callable[[], int] = _now_ms,
+    sleep_fn: Callable[[float], Any] = asyncio.sleep,
+) -> None:
+    """Sleep in short slices until ``until_ms`` so Ctrl+C stays responsive."""
+    while (remaining_ms := until_ms - clock_ms()) > 0:
+        await sleep_fn(min(30.0, remaining_ms / 1000.0))
+
+
+async def run_sweep_sessions(
+    open_session: Callable[[], Any],
+    *,
+    catalog: RunCatalog,
+    once: bool = False,
+    sleep_seconds: float = 60.0,
+    clock_ms: Callable[[], int] = _now_ms,
+    sleep_fn: Callable[[float], Any] = asyncio.sleep,
+    print_fn: PrintFn = print,
+    after_step: Callable[[], Any] | None = None,
+) -> int:
+    """Step the sweep, waiting out block pauses with the browser closed.
+
+    ``open_session`` returns an async context manager that launches the browser and
+    yields a runner; leaving it closes the browser. Nothing is loaded while blocked.
+    """
+    while True:
+        state = catalog.get_global_block_state()
+        if state.is_blocked(clock_ms()):
+            if once:
+                print_fn(f"[BLOCKED] Pause active until {_format_ts(state.block_until_ms)}.")
+                return EXIT_BLOCKED
+            print_fn(
+                f"[BLOCKED] {state.last_block_reason}. Browser closed; resuming automatically at "
+                f"{_format_ts(state.block_until_ms)}. Press Ctrl+C to exit."
+            )
+            await wait_for_block_end(state.block_until_ms, clock_ms=clock_ms, sleep_fn=sleep_fn)
+            continue
+
+        async with open_session() as runner:
+            while True:
+                result = await runner.step()
+                if after_step is not None:
+                    after_step()
+                if result.status in {"BLOCKED", "BLOCKED_PAUSE"}:
+                    break
+                if result.status == "CRASH":
+                    print_fn(f"[CRASH] {result.reason}")
+                    return EXIT_ERROR
+                if once:
+                    return EXIT_OK
+                await sleep_fn(max(1.0, float(sleep_seconds)))
+        if once:
+            print_fn(f"[BLOCKED] {result.reason}")
+            return EXIT_BLOCKED
+
+
 def _build_default_sweep_worker(
     paths: TrackerPaths,
     *,
@@ -772,62 +840,60 @@ def _build_default_sweep_worker(
                     watchlist=entries,
                 )
                 async with async_playwright() as p:
-                    context = await _launch_firefox_context(p, cfg)
-                    try:
-                        page = await _get_primary_page(context, cfg)
 
-                        async def _movie_loader(entry: WatchlistEntry, _ts: int) -> tuple[str, list[dict[str, Any]]]:
-                            return await collect_entry_show_links(page, cfg, entry)
-
-                        async def _seat_reader(
-                            _entry: WatchlistEntry,
-                            _show: Mapping[str, Any],
-                            seat_url: str,
-                            _ts: int,
-                        ) -> tuple[list[dict[str, Any]], str]:
-                            return await _read_seat_map_readonly(page, seat_url)
-
-                        from src.multi_sweep import _read_seat_map_by_click_readonly_entry  # noqa: PLC0415
-
-                        async def _click_reader(
-                            entry: WatchlistEntry,
-                            show: Mapping[str, Any],
-                            _ts: int,
-                        ) -> tuple[list[dict[str, Any]], str, str]:
-                            return await _read_seat_map_by_click_readonly_entry(page, cfg, entry, show)
-
-                        runner = MultiSweepRunner(
-                            catalog,
-                            entries,
-                            cfg,
-                            mode=mode,
-                            movie_loader=_movie_loader,
-                            seat_reader=_seat_reader,
-                            click_reader=_click_reader,
-                            max_movie_refreshes_per_step=max(1, resolve_scan_mode(mode).max_movie_pages),
-                            max_seat_reads_per_step=6,
-                        )
-
-                        while True:
-                            result = await runner.step()
-                            viewer.safe_rebuild_after_sweep()
-                            if result.status in {"BLOCKED", "BLOCKED_PAUSE"}:
-                                print(
-                                    f"[BLOCKED] {result.reason} "
-                                    f"(pausing until {_format_ts(result.next_wake_ms)}; not restarting)"
-                                )
-                                return EXIT_BLOCKED
-                            if result.status == "CRASH":
-                                print(f"[CRASH] {result.reason}")
-                                return EXIT_ERROR
-                            if once:
-                                return EXIT_OK
-                            await asyncio.sleep(max(1.0, float(sleep_seconds)))
-                    finally:
+                    @contextlib.asynccontextmanager
+                    async def _session():
+                        context = await _launch_firefox_context(p, cfg)
                         try:
-                            await context.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                            page = await _get_primary_page(context, cfg)
+
+                            async def _movie_loader(entry: WatchlistEntry, _ts: int) -> tuple[str, list[dict[str, Any]]]:
+                                return await collect_entry_show_links(page, cfg, entry)
+
+                            async def _seat_reader(
+                                _entry: WatchlistEntry,
+                                _show: Mapping[str, Any],
+                                seat_url: str,
+                                _ts: int,
+                            ) -> tuple[list[dict[str, Any]], str]:
+                                return await _read_seat_map_readonly(page, seat_url)
+
+                            from src.multi_sweep import _read_seat_map_by_click_readonly_entry  # noqa: PLC0415
+
+                            async def _click_reader(
+                                entry: WatchlistEntry,
+                                show: Mapping[str, Any],
+                                _ts: int,
+                            ) -> tuple[list[dict[str, Any]], str, str]:
+                                return await _read_seat_map_by_click_readonly_entry(
+                                    page, cfg, entry, show, pause=runner.wait_between_loads
+                                )
+
+                            runner = MultiSweepRunner(
+                                catalog,
+                                entries,
+                                cfg,
+                                mode=mode,
+                                movie_loader=_movie_loader,
+                                seat_reader=_seat_reader,
+                                click_reader=_click_reader,
+                                max_movie_refreshes_per_step=max(1, resolve_scan_mode(mode).max_movie_pages),
+                                max_seat_reads_per_step=6,
+                            )
+                            yield runner
+                        finally:
+                            try:
+                                await context.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+
+                    return await run_sweep_sessions(
+                        _session,
+                        catalog=catalog,
+                        once=once,
+                        sleep_seconds=sleep_seconds,
+                        after_step=viewer.safe_rebuild_after_sweep,
+                    )
 
         return asyncio.run(_loop())
 
@@ -1001,6 +1067,18 @@ class MultiMovieLauncher:
                 f"{_format_ts(block_state.block_until_ms)} ({block_state.last_block_reason})."
             )
             return None
+        pause_until_ms = catalog.get_failure_pause_until_ms()
+        if now_ms < pause_until_ms:
+            self.print_fn(
+                f"Cannot load movie page: paused after repeated load failures until "
+                f"{_format_ts(pause_until_ms)}."
+            )
+            return None
+
+        wait_ms = page_load_wait_ms(catalog.get_last_page_load_ms(), now_ms, random.Random())
+        if wait_ms > 0:
+            self.sleep_fn(wait_ms / 1000.0)
+            now_ms = self.clock_ms()
 
         load_id = catalog.reserve_page_load(
             None,
@@ -1609,6 +1687,10 @@ class MultiMovieLauncher:
                 return None
 
             viewer = self._build_viewer(catalog)
+            lock = ExclusiveFileLock(self.paths.lock_path)
+            if not lock.acquire():
+                self.print_fn("Cannot archive while a sweep is running. Stop the tracker first.")
+                return None
             try:
                 archived = catalog.archive_run(
                     target.run_id,
@@ -1618,6 +1700,8 @@ class MultiMovieLauncher:
             except RunCatalogError as exc:
                 self.print_fn(f"Archive failed: {exc}")
                 return None
+            finally:
+                lock.release()
             viewer.safe_rebuild_after_sweep(force=False)
             self.print_fn(
                 f"Archived '{archived.title}' [{archived.run_id}]. "
@@ -1732,7 +1816,9 @@ class MultiMovieLauncher:
             if self.shows_provider is not None:
                 planned_shows = self.shows_provider(active_runs, active_entries, now_ms)
             else:
-                planned_shows = collect_planned_shows_from_db(active_runs, active_entries, now_ms)
+                planned_shows = collect_planned_shows_from_db(
+                    active_runs, active_entries, now_ms, catalog=catalog
+                )
         plan = plan_scans(active_entries, planned_shows, mode, now_ms=now_ms)
         return plan, active_entries
 

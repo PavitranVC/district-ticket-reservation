@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
+import contextlib
 from pathlib import Path
 import subprocess
 import sys
@@ -996,3 +998,141 @@ def test_edit_shows_available_dates_and_timings_and_accepts_date_numbers(
     updated = load_watchlist(paths.watchlist_path)
     assert updated[0].dates == ("2026-12-27",)
     assert updated[0].weekdays == ()
+
+
+def test_archive_refused_while_a_sweep_holds_the_lock(tmp_path: Path) -> None:
+    paths = tm.TrackerPaths.under(tmp_path)
+    with RunCatalog(paths.catalog_path, reports_dir=paths.report_dir / "runs") as catalog:
+        run = catalog.create_run(
+            title="Busy",
+            link="https://www.district.in/movies/busy-movie-tickets-in-chennai-MV7788",
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_NOW_MS,
+        )
+    launcher, io, _ = _make_launcher(tmp_path, ["1", "yes"])
+    lock = tm.ExclusiveFileLock(paths.lock_path)
+    assert lock.acquire()
+    try:
+        assert launcher.stop_and_archive_action() is None
+    finally:
+        lock.release()
+    assert "running" in io.output
+    with RunCatalog(paths.catalog_path) as catalog:
+        assert catalog.get_run(run.run_id).user_choice == USER_CHOICE_ACTIVE
+
+
+def test_worker_waits_out_a_block_with_browser_closed_then_resumes(tmp_path: Path) -> None:
+    now = {"ms": BASE_NOW_MS}
+    events: list[str] = []
+    lines: list[str] = []
+    until = BASE_NOW_MS + 30 * 60_000
+
+    class _Runner:
+        async def step(self):
+            events.append(f"step@{now['ms'] >= until}")
+            if len(events) > 3:
+                raise KeyboardInterrupt
+            return tm.MultiStepResult(status="OK")
+
+    @contextlib.asynccontextmanager
+    async def _session():
+        events.append("open")
+        try:
+            yield _Runner()
+        finally:
+            events.append("close")
+
+    async def _sleep(seconds: float) -> None:
+        now["ms"] += int(seconds * 1000)
+
+    with RunCatalog(tmp_path / "catalog.db") as catalog:
+        catalog.record_global_block("HTTP 429", now_ms=BASE_NOW_MS)
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(
+                tm.run_sweep_sessions(
+                    _session,
+                    catalog=catalog,
+                    once=False,
+                    clock_ms=lambda: now["ms"],
+                    sleep_fn=_sleep,
+                    print_fn=lines.append,
+                )
+            )
+    assert events[0] == "open" and now["ms"] >= until
+    assert "step@False" not in events
+    assert any("[BLOCKED]" in line for line in lines)
+
+
+def test_worker_closes_browser_when_a_step_reports_a_block(tmp_path: Path) -> None:
+    events: list[str] = []
+    now = {"ms": BASE_NOW_MS}
+
+    with RunCatalog(tmp_path / "catalog.db") as catalog:
+
+        class _Runner:
+            async def step(self):
+                if "close" not in events:
+                    state = catalog.record_global_block("HTTP 429", now_ms=now["ms"])
+                    return tm.MultiStepResult(status="BLOCKED", next_wake_ms=state.block_until_ms)
+                events.append("resumed")
+                raise KeyboardInterrupt
+
+        @contextlib.asynccontextmanager
+        async def _session():
+            events.append("open")
+            try:
+                yield _Runner()
+            finally:
+                events.append("close")
+
+        async def _sleep(seconds: float) -> None:
+            events.append("sleep")
+            now["ms"] += int(seconds * 1000)
+
+        with pytest.raises(KeyboardInterrupt):
+            asyncio.run(
+                tm.run_sweep_sessions(
+                    _session, catalog=catalog, once=False, clock_ms=lambda: now["ms"],
+                    sleep_fn=_sleep, print_fn=lambda _m: None,
+                )
+            )
+    assert events[:3] == ["open", "close", "sleep"]
+    assert "resumed" in events
+
+
+def test_add_movie_load_is_paced_and_reserved_with_real_time(tmp_path: Path) -> None:
+    now = {"ms": BASE_NOW_MS}
+    sleeps: list[float] = []
+    loaded_at: list[int] = []
+
+    def _sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now["ms"] += int(seconds * 1000) + 1
+
+    def _loader(_parsed, ts: int):
+        loaded_at.append(ts)
+        return _sample_page_info()
+
+    launcher, _io, paths = _make_launcher(tmp_path, [], page_loader=_loader, sleep_fn=_sleep)
+    launcher.clock_ms = lambda: now["ms"]
+    parsed = tm.parse_movie_link("https://www.district.in/movies/paced-movie-tickets-in-chennai-MV7790")
+    with RunCatalog(paths.catalog_path) as catalog:
+        catalog.reserve_page_load(None, kind="movie_page", now_ms=BASE_NOW_MS - 2000)
+        assert launcher._load_counted_movie_page(catalog, parsed) is not None
+        assert len(sleeps) == 1 and 8.0 <= sleeps[0] <= 16.0
+        assert loaded_at == [now["ms"]]
+        assert catalog.get_last_page_load_ms() == now["ms"]
+        assert now["ms"] - (BASE_NOW_MS - 2000) >= 10_000
+
+
+def test_add_movie_loads_nothing_during_failure_pause(tmp_path: Path) -> None:
+    loads: list[int] = []
+    launcher, io, paths = _make_launcher(tmp_path, [], page_loader=lambda _p, ts: loads.append(ts))
+    parsed = tm.parse_movie_link("https://www.district.in/movies/paused-movie-tickets-in-chennai-MV7791")
+    with RunCatalog(paths.catalog_path) as catalog:
+        for _ in range(3):
+            catalog.record_load_failure(BASE_NOW_MS)
+        assert launcher._load_counted_movie_page(catalog, parsed) is None
+        assert catalog.count_recent_page_loads(BASE_NOW_MS) == 0
+    assert loads == []
+    assert "paused after repeated load failures until" in io.output

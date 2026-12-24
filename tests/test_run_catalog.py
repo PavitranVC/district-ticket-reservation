@@ -668,3 +668,87 @@ def test_task3_schema_hooks_present(tmp_path: Path) -> None:
         assert {"schema_meta", "runs", "run_gaps", "related_runs", "run_show_flags", "run_page_loads"} <= tables
         cols = {r[1] for r in catalog._conn.execute("PRAGMA table_info(runs)").fetchall()}
         assert "cooldown_until_ms" in cols
+
+
+def test_archive_retry_redoes_phases_when_run_db_changed(tmp_path: Path) -> None:
+    with RunCatalog(tmp_path / "catalog.db") as catalog:
+        run = catalog.create_run(
+            title="Changed Mid Archive",
+            link="https://www.district.in/movies/changed-movie-tickets-in-chennai-MV7777",
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_MS,
+        )
+        seen: list[int] = []
+
+        def _builder(_run, db_path: Path, target: Path) -> Path:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                seen.append(conn.execute("SELECT COUNT(*) FROM extra_snapshots").fetchone()[0])
+            finally:
+                conn.close()
+            target.write_text(f"snapshots={seen[-1]}", encoding="utf-8")
+            return target
+
+        def _add_snapshot() -> None:
+            conn = sqlite3.connect(str(run.db_path))
+            try:
+                with conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS extra_snapshots (n INTEGER)")
+                    conn.execute("INSERT INTO extra_snapshots VALUES (1)")
+            finally:
+                conn.close()
+
+        def _boom(phase: str) -> None:
+            if phase == "REPORT_BUILT":
+                raise RuntimeError("power cut")
+
+        _add_snapshot()
+        with pytest.raises(RuntimeError):
+            catalog.archive_run(run.run_id, report_builder=_builder, _phase_hook=_boom, now_ms=BASE_MS)
+        _add_snapshot()
+        done = catalog.archive_run(run.run_id, report_builder=_builder, now_ms=BASE_MS + 1000)
+        assert done.user_choice == USER_CHOICE_ARCHIVED
+        assert seen == [1, 2]
+        assert Path(done.report_path).read_text(encoding="utf-8") == "snapshots=2"
+
+
+def test_archive_crash_while_restarting_phases_still_redoes_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with RunCatalog(tmp_path / "catalog.db") as catalog:
+        run = catalog.create_run(
+            title="Crash Window",
+            link="https://www.district.in/movies/window-movie-tickets-in-chennai-MV7778",
+            user_choice=USER_CHOICE_ACTIVE,
+            now_ms=BASE_MS,
+        )
+        built: list[int] = []
+
+        def _builder(_run, _db_path: Path, target: Path) -> Path:
+            built.append(1)
+            target.write_text("page", encoding="utf-8")
+            return target
+
+        def _boom(phase: str) -> None:
+            if phase == "REPORT_BUILT":
+                raise RuntimeError("power cut")
+
+        with pytest.raises(RuntimeError):
+            catalog.archive_run(run.run_id, report_builder=_builder, _phase_hook=_boom, now_ms=BASE_MS)
+        conn = sqlite3.connect(str(run.db_path))
+        with conn:
+            conn.execute("CREATE TABLE later_data (n INTEGER)")
+        conn.close()
+
+        real_set = catalog._set_scan_state
+
+        def _crash_after_fingerprint(run_id: str, **values) -> None:
+            real_set(run_id, **values)
+            raise RuntimeError("power cut after fingerprint")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(catalog, "_set_scan_state", _crash_after_fingerprint)
+            with pytest.raises(RuntimeError):
+                catalog.archive_run(run.run_id, report_builder=_builder, now_ms=BASE_MS + 1000)
+        catalog.archive_run(run.run_id, report_builder=_builder, now_ms=BASE_MS + 2000)
+        assert len(built) == 2

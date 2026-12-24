@@ -12,6 +12,7 @@ import argparse
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .scan_planner import (
     HOUR_MS,
@@ -72,6 +73,10 @@ EMPTY_SCAN_MIN_SPAN_MS = 24 * 60 * 60 * 1000
 CONTINUE_SUGGESTION_WINDOW_MS = 21 * 24 * 60 * 60 * 1000
 
 INCOMPLETE_SHOW_LABEL = "ended, incomplete data"
+
+# Outage (non-block) backoff, separate from the block escalation ladder.
+FAILURE_BACKOFF_SEQUENCE_MS: tuple[int, ...] = tuple(m * 60_000 for m in (2, 4, 8, 16, 30))
+FAILURE_PAUSE_THRESHOLD = 3
 
 BLOCK_BACKOFF_SEQUENCE_MS: tuple[int, ...] = (
     30 * 60_000,   # 1st block: 30 minutes
@@ -601,6 +606,22 @@ class RunCatalog:
                 );
                 CREATE INDEX IF NOT EXISTS idx_run_page_loads_ts
                     ON run_page_loads(loaded_at_ms);
+
+                CREATE TABLE IF NOT EXISTS run_scan_state (
+                    run_id               TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    baseline_done        INTEGER,
+                    movie_failures       INTEGER NOT NULL DEFAULT 0,
+                    movie_retry_after_ms INTEGER NOT NULL DEFAULT 0,
+                    archive_fingerprint  TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS run_shows (
+                    run_id          TEXT NOT NULL REFERENCES runs(run_id),
+                    show_key        TEXT NOT NULL,
+                    first_listed_ms INTEGER NOT NULL,
+                    exempt_new      INTEGER NOT NULL,
+                    PRIMARY KEY (run_id, show_key)
+                );
                 """
             )
             self._conn.execute(
@@ -610,6 +631,142 @@ class RunCatalog:
                 ON CONFLICT(key) DO NOTHING
                 """,
                 (str(CATALOG_SCHEMA_VERSION),),
+            )
+
+    # ------------------------------------------------------------------
+    # Persisted scan state: listed shows, interruptions and failure backoff
+    # ------------------------------------------------------------------
+
+    def _set_scan_state(self, run_id: str, **values: Any) -> None:
+        with self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO run_scan_state (run_id) VALUES (?)", (run_id,))
+            for column, value in values.items():
+                self._conn.execute(
+                    f"UPDATE run_scan_state SET {column} = ? WHERE run_id = ?", (value, run_id)
+                )
+
+    def _get_scan_state(self, run_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM run_scan_state WHERE run_id = ?", (run_id,)
+        ).fetchone()
+
+    def is_new_show_baseline(self, run: RunRecord, now_ms: int, gap_threshold_ms: int) -> bool:
+        """True when shows first listed by this scan must NOT count as new.
+
+        That is the run's first successful scan, or the first one after an interruption.
+        ``run`` must be read before the scan outcome is recorded.
+        """
+        state = self._get_scan_state(run.run_id)
+        baseline_done = state["baseline_done"] if state is not None else None
+        if baseline_done is None:
+            baseline_done = run.health_reason == "imported"
+        if not baseline_done:
+            return True
+        if (
+            run.health != HEALTH_SCANNING
+            and run.last_heartbeat_ms is not None
+            and now_ms - run.last_heartbeat_ms >= gap_threshold_ms
+        ):
+            return True
+        if run.last_successful_scan_ms is None:
+            return False
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM run_gaps
+            WHERE run_id = ?
+              AND (ended_at_ms IS NULL OR ended_at_ms > ?)
+              AND COALESCE(ended_at_ms, ?) - started_at_ms >= ?
+            LIMIT 1
+            """,
+            (run.run_id, run.last_successful_scan_ms, int(now_ms), int(gap_threshold_ms)),
+        ).fetchone()
+        return row is not None
+
+    def get_listed_shows(self, run_id: str) -> dict[str, tuple[int, bool]]:
+        """Read-only: ``{show_key: (first_listed_ms, exempt_from_new)}``."""
+        rows = self._conn.execute(
+            "SELECT show_key, first_listed_ms, exempt_new FROM run_shows WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        return {r["show_key"]: (int(r["first_listed_ms"]), bool(r["exempt_new"])) for r in rows}
+
+    def record_listed_shows(
+        self,
+        run_id: str,
+        known_first_seen: Mapping[str, int | None],
+        *,
+        now_ms: int,
+        baseline: bool,
+    ) -> dict[str, tuple[int, bool]]:
+        """Save when each show was first listed; never overwrites an existing record.
+
+        ``known_first_seen`` maps show_key to the run DB's first-seen time (or ``None``).
+        Returns ``{show_key: (first_listed_ms, exempt_from_new)}``.
+        """
+        with self._conn:
+            for show_key, seen_ms in known_first_seen.items():
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO run_shows VALUES (?, ?, ?, ?)",
+                    (
+                        run_id,
+                        show_key,
+                        int(now_ms if seen_ms is None else seen_ms),
+                        1 if (baseline or seen_ms is not None) else 0,
+                    ),
+                )
+        self._set_scan_state(run_id, baseline_done=1)
+        return self.get_listed_shows(run_id)
+
+    def get_movie_retry_after_ms(self, run_id: str) -> int:
+        state = self._get_scan_state(run_id)
+        return int(state["movie_retry_after_ms"]) if state is not None else 0
+
+    def record_movie_load_result(self, run_id: str, *, ok: bool, now_ms: int) -> None:
+        """Back off a failing movie page per run: 2, 4, 8, 16, then 30 minutes."""
+        if ok:
+            self._set_scan_state(run_id, movie_failures=0, movie_retry_after_ms=0)
+            return
+        state = self._get_scan_state(run_id)
+        failures = (int(state["movie_failures"]) if state is not None else 0) + 1
+        delay = FAILURE_BACKOFF_SEQUENCE_MS[min(failures, len(FAILURE_BACKOFF_SEQUENCE_MS)) - 1]
+        self._set_scan_state(run_id, movie_failures=failures, movie_retry_after_ms=int(now_ms) + delay)
+
+    def get_failure_pause_until_ms(self) -> int:
+        return self._get_meta_int("global_failure_pause_until_ms", 0)
+
+    def record_load_failure(self, now_ms: int) -> int | None:
+        """Count a failed load; after 3 in a row pause all loads. Returns the pause end."""
+        streak = self._get_meta_int("global_failure_streak", 0) + 1
+        items = {"global_failure_streak": str(streak)}
+        until: int | None = None
+        if streak >= FAILURE_PAUSE_THRESHOLD:
+            count = self._get_meta_int("global_failure_pause_count", 0)
+            delay = FAILURE_BACKOFF_SEQUENCE_MS[min(count, len(FAILURE_BACKOFF_SEQUENCE_MS) - 1)]
+            until = int(now_ms) + delay
+            items["global_failure_pause_count"] = str(count + 1)
+            items["global_failure_pause_until_ms"] = str(until)
+        with self._conn:
+            self._set_meta_items_tx(items)
+        return until
+
+    def record_load_success(self) -> None:
+        with self._conn:
+            self._set_meta_items_tx(
+                {
+                    "global_failure_streak": "0",
+                    "global_failure_pause_count": "0",
+                    "global_failure_pause_until_ms": "0",
+                }
+            )
+
+    def get_last_page_load_ms(self) -> int | None:
+        row = self._conn.execute("SELECT MAX(loaded_at_ms) AS mx FROM run_page_loads").fetchone()
+        return int(row["mx"]) if row is not None and row["mx"] is not None else None
+
+    def set_page_load_time(self, load_id: int, loaded_at_ms: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE run_page_loads SET loaded_at_ms = ? WHERE id = ?",
+                (int(loaded_at_ms), int(load_id)),
             )
 
     def resolve_run_db_path(self, run_id: str) -> Path:
@@ -1638,6 +1795,17 @@ class RunCatalog:
     def _phase_reached(self, current: str, target: str) -> bool:
         return _ARCHIVE_PHASE_ORDER.get(current, 0) >= _ARCHIVE_PHASE_ORDER[target]
 
+    def _run_db_fingerprint(self, db_path: Path) -> str:
+        """Content hash of a run DB (unaffected by checkpoint/VACUUM file churn)."""
+        digest = hashlib.sha256()
+        conn = sqlite3.connect(str(db_path), timeout=10.0)
+        try:
+            for statement in conn.iterdump():
+                digest.update(statement.encode("utf-8", "replace"))
+        finally:
+            conn.close()
+        return digest.hexdigest()
+
     def archive_run(
         self,
         run_id: str,
@@ -1664,6 +1832,15 @@ class RunCatalog:
             # Phase 1: PENDING (ensure DB file exists and mark intent)
             if not db_path.is_file():
                 raise RunCatalogError(f"Run database not found for archiving: {db_path}")
+            fingerprint = self._run_db_fingerprint(db_path)
+            state = self._get_scan_state(run_id)
+            if state is None or state["archive_fingerprint"] != fingerprint:
+                # The run DB changed since earlier phases ran: redo all of them.
+                phase = ARCHIVE_NONE
+                # Reset the stored phase FIRST: a crash before the fingerprint is
+                # saved must still redo every phase.
+                self._set_archive_phase(run_id, phase, now_ms=ref_now)
+                self._set_scan_state(run_id, archive_fingerprint=fingerprint)
             if not self._phase_reached(phase, ARCHIVE_PENDING):
                 phase = ARCHIVE_PENDING
                 self._set_archive_phase(run_id, phase, now_ms=ref_now)
@@ -1890,9 +2067,31 @@ class RunCatalog:
         ``MAX_TOTAL_PAGE_LOADS_PER_HOUR = 60``.
         Returns the inserted ``run_page_loads.id``, or ``None`` if a cap would be exceeded.
         """
-        clean_kind = str(kind or "").strip().lower()
-        if clean_kind not in {"movie_page", "seat_read", "click_fallback", "failed"}:
-            raise RunCatalogError(f"Invalid page load kind {kind!r}.")
+        ids = self.reserve_page_loads(
+            run_id,
+            kinds=(kind,),
+            now_ms=now_ms,
+            max_seat_reads_per_hour=max_seat_reads_per_hour,
+            max_total_loads_per_hour=max_total_loads_per_hour,
+            note=note,
+        )
+        return None if ids is None else ids[0]
+
+    def reserve_page_loads(
+        self,
+        run_id: str | None,
+        *,
+        kinds: Sequence[str],
+        now_ms: int | None = None,
+        max_seat_reads_per_hour: int = MAX_SEAT_READS_PER_HOUR,
+        max_total_loads_per_hour: int = MAX_TOTAL_PAGE_LOADS_PER_HOUR,
+        note: str = "",
+    ) -> list[int] | None:
+        """Reserve every load in ``kinds`` or none of them."""
+        clean_kinds = [str(kind or "").strip().lower() for kind in kinds]
+        for kind in clean_kinds:
+            if kind not in {"movie_page", "seat_read", "click_fallback", "failed"}:
+                raise RunCatalogError(f"Invalid page load kind {kind!r}.")
 
         ref_now = _now_ms() if now_ms is None else int(now_ms)
         eff_total_cap = max(0, min(int(max_total_loads_per_hour), MAX_TOTAL_PAGE_LOADS_PER_HOUR))
@@ -1907,30 +2106,33 @@ class RunCatalog:
                 (cutoff,),
             ).fetchone()
             recent_total = int(total_row["c"]) if total_row is not None else 0
-            if recent_total >= eff_total_cap:
+            if recent_total + len(clean_kinds) > eff_total_cap:
                 self._conn.execute("ROLLBACK;")
                 return None
 
-            if clean_kind == "seat_read":
+            new_seats = clean_kinds.count("seat_read")
+            if new_seats:
                 seat_row = self._conn.execute(
                     "SELECT COUNT(*) AS c FROM run_page_loads WHERE loaded_at_ms >= ? AND kind = 'seat_read'",
                     (cutoff,),
                 ).fetchone()
                 recent_seats = int(seat_row["c"]) if seat_row is not None else 0
-                if recent_seats >= eff_seat_cap:
+                if recent_seats + new_seats > eff_seat_cap:
                     self._conn.execute("ROLLBACK;")
                     return None
 
-            cur = self._conn.execute(
-                """
-                INSERT INTO run_page_loads (run_id, loaded_at_ms, kind, outcome, status_code, note)
-                VALUES (?, ?, ?, 'pending', NULL, ?)
-                """,
-                (run_id, ref_now, clean_kind, str(note or "")),
-            )
-            load_id = int(cur.lastrowid)
+            load_ids: list[int] = []
+            for clean_kind in clean_kinds:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO run_page_loads (run_id, loaded_at_ms, kind, outcome, status_code, note)
+                    VALUES (?, ?, ?, 'pending', NULL, ?)
+                    """,
+                    (run_id, ref_now, clean_kind, str(note or "")),
+                )
+                load_ids.append(int(cur.lastrowid))
             self._conn.execute("COMMIT;")
-            return load_id
+            return load_ids
         except Exception:
             self._conn.execute("ROLLBACK;")
             raise
@@ -2183,6 +2385,7 @@ class RunCatalog:
                 ),
             )
 
+        self._set_scan_state(run_id, baseline_done=1)
         run = self._require_run(run_id)
         return ImportResult(
             run=run,

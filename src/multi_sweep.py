@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 import logging
 from pathlib import Path
+import random
 import re
 import time
 from typing import Any
@@ -122,7 +123,7 @@ RelaySenderFn = Callable[..., Awaitable[bool]]
 class MultiStepResult:
     """Result returned by one scheduling step of :class:`MultiSweepRunner`."""
 
-    status: str  # "OK" | "IDLE" | "BUDGET_CAP" | "BLOCKED_PAUSE" | "BLOCKED" | "CRASH" | "ERROR"
+    status: str  # "OK" | "IDLE" | "BACKOFF" | "BUDGET_CAP" | "BLOCKED_PAUSE" | "BLOCKED" | "CRASH" | "ERROR"
     reason: str = ""
     movie_pages_loaded: int = 0
     seat_reads_attempted: int = 0
@@ -472,6 +473,20 @@ async def send_entry_seat_alert_if_eligible(
     return ok
 
 
+# Random pause between any two page loads (seconds).
+LOAD_GAP_MIN_SECONDS = 10.0
+LOAD_GAP_MAX_SECONDS = 18.0
+_default_sleep = asyncio.sleep
+
+
+def page_load_wait_ms(last_load_ms: int | None, now_ms: int, rng: random.Random) -> int:
+    """Milliseconds still to wait so page loads stay a random 10-18s apart."""
+    if last_load_ms is None:
+        return 0
+    gap_ms = int(rng.uniform(LOAD_GAP_MIN_SECONDS, LOAD_GAP_MAX_SECONDS) * 1000)
+    return max(0, min(gap_ms, last_load_ms + gap_ms - now_ms))
+
+
 def _effective_caps(block_state: GlobalBlockState, now_ms: int) -> tuple[int, int, float, bool]:
     """Return ``(seat_cap_per_hr, total_cap_per_hr, interval_scale, half_speed)``."""
     if block_state.is_half_speed(now_ms):
@@ -540,6 +555,8 @@ class MultiSweepRunner:
         heartbeat_timeout_ms: int = DEFAULT_HEARTBEAT_TIMEOUT_MS,
         max_movie_refreshes_per_step: int = 1,
         max_seat_reads_per_step: int = 1,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.catalog = catalog
         self.mode = resolve_scan_mode(mode)
@@ -564,14 +581,20 @@ class MultiSweepRunner:
 
         # Per-run state (newest discovered show list ONLY — old lists are replaced).
         self.discovered_shows_by_run: dict[str, tuple[int, list[dict[str, Any]]]] = {}
-        self._first_scan_done_runs: set[str] = set()
-        self._interrupted_runs: set[str] = set()
-        self._show_first_seen_ms: dict[tuple[str, str], int] = {}
+        # (first_listed_ms, exempt_from_new), mirrored from catalog.db.
+        self._listed_shows: dict[tuple[str, str], tuple[int, bool]] = {}
         self._show_last_read_ms: dict[tuple[str, str], int] = {}
         self._show_failures: dict[tuple[str, str], int] = {}
         self._show_backoff_until_ms: dict[tuple[str, str], int] = {}
         self._movie_rotation_cursor: int = 0
         self._last_movie_refresh_mem_ms: dict[str, int] = {}
+
+        # Page-load pacing.
+        self._sleep = sleep_fn or _default_sleep
+        self._rng = rng or random.Random()
+        self._clock_offset_ms = 0
+        self._last_load_ms: int | None = None
+        self._fallback_seat_load_id: int | None = None
 
         # Crash-loop state (reset ONLY after a full successful sweep).
         self.consecutive_browser_crashes: int = 0
@@ -597,6 +620,44 @@ class MultiSweepRunner:
         if mem_last is None:
             return db_last
         return max(db_last, mem_last)
+
+    def _now(self) -> int:
+        return int(self._clock_ms()) + self._clock_offset_ms
+
+    def _keep_heartbeat(self) -> None:
+        """Refresh the heartbeat of runs still SCANNING (never closes an outage gap)."""
+        now = self._now()
+        for run, _entry in self._active_runs_and_entries():
+            if run.health == HEALTH_SCANNING:
+                self.catalog.record_heartbeat(run.run_id, now_ms=now)
+
+    async def wait_between_loads(self) -> None:
+        """Wait a random 10-18s since the previous page load.
+
+        Also called by the click reader between its movie page and seat page loads.
+        """
+        stored = self.catalog.get_last_page_load_ms()
+        known = [t for t in (stored, self._last_load_ms) if t is not None]
+        wait_ms = page_load_wait_ms(max(known, default=None), self._now(), self._rng)
+        if wait_ms > 0:
+            self._keep_heartbeat()
+            await self._sleep(wait_ms / 1000.0)
+        self._keep_heartbeat()
+        if self._fallback_seat_load_id is not None:
+            # Second load of a click fallback: record when it really happens.
+            self._last_load_ms = self._now()
+            self.catalog.set_page_load_time(self._fallback_seat_load_id, self._last_load_ms)
+            self._fallback_seat_load_id = None
+
+    def _note_load_failure(self) -> int | None:
+        """Count a failed load; returns the pause end once all loads must stop."""
+        now = self._now()
+        until = self.catalog.record_load_failure(now)
+        if until is not None:
+            for run, _entry in self._active_runs_and_entries():
+                if run.health == HEALTH_SCANNING:
+                    self.catalog.mark_interrupted(run.run_id, reason="repeated_load_failures", now_ms=now)
+        return until
 
     async def _send_block_alert(self, reason: str, page_url: str, now_ms: int) -> bool:
         if self._block_alert_sender is not None:
@@ -689,9 +750,6 @@ class MultiSweepRunner:
             key = (run_id, sk)
             meta = store.get_show_meta(sk)
             if meta:
-                first_seen = meta.get("first_seen_ms")
-                if first_seen is not None and key not in self._show_first_seen_ms:
-                    self._show_first_seen_ms[key] = int(first_seen)
                 last_kf = store.get_latest_keyframe_time(sk)
                 last_seen = int(meta["last_seen_ms"]) if meta.get("last_seen_ms") is not None else 0
                 best_last = max(last_kf or 0, last_seen)
@@ -703,7 +761,6 @@ class MultiSweepRunner:
         if run.health == HEALTH_INTERRUPTED and run.last_heartbeat_ms is not None:
             gap_span = now_ms - run.last_heartbeat_ms
             if gap_span >= self.heartbeat_timeout_ms:
-                self._interrupted_runs.add(run.run_id)
                 try:
                     self.catalog.flag_shows_ended_during_gap(
                         run.run_id,
@@ -725,6 +782,7 @@ class MultiSweepRunner:
     async def step(self, now_ms: int | None = None) -> MultiStepResult:
         """Execute one fair, budgeted step across ACTIVE runs."""
         ts_ms = self._clock_ms() if now_ms is None else int(now_ms)
+        self._clock_offset_ms = 0 if now_ms is None else ts_ms - int(self._clock_ms())
 
         # 1) Check persisted global block pause and clean 24h recovery reset.
         block_state = self.catalog.get_global_block_state()
@@ -737,16 +795,22 @@ class MultiSweepRunner:
                 next_wake_ms=block_state.block_until_ms,
             )
 
+        pause_until = self.catalog.get_failure_pause_until_ms()
+        if ts_ms < pause_until:
+            return MultiStepResult(
+                status="BACKOFF",
+                reason=f"Repeated page-load failures; waiting until {pause_until}.",
+                next_wake_ms=pause_until,
+            )
+
         seat_cap, total_cap, interval_scale, half_speed = _effective_caps(block_state, ts_ms)
 
         # 2) Detect stale active runs (records gap + marks INTERRUPTED; never archives).
-        stale_runs = self.catalog.detect_stale_runs(
+        self.catalog.detect_stale_runs(
             now_ms=ts_ms,
             heartbeat_timeout_ms=self.heartbeat_timeout_ms,
             reason="heartbeat_timeout",
         )
-        for stale in stale_runs:
-            self._interrupted_runs.add(stale.run_id)
 
         # 3) Gather ACTIVE runs only (PAUSED and ARCHIVED are excluded).
         active_pairs = self._active_runs_and_entries()
@@ -763,6 +827,7 @@ class MultiSweepRunner:
 
         # 4) Enforce shared rolling 1h budget before attempting any page load.
         if self.catalog.count_recent_page_loads(ts_ms) >= total_cap:
+            self._keep_heartbeat()
             return MultiStepResult(
                 status="BUDGET_CAP",
                 reason=f"Shared hourly page-load budget reached ({total_cap}/hr).",
@@ -776,11 +841,14 @@ class MultiSweepRunner:
         relays_sent = 0
         archive_suggestions: list[str] = []
         had_partial_failure = False
+        pause_until_ms: int | None = None
 
         # 5) Movie-page refresh phase: stalest-first across ACTIVE runs in mode window.
         movie_refresh_interval_ms = int(DEFAULT_MOVIE_REFRESH_INTERVAL_MS * interval_scale)
         movie_candidates: list[tuple[int, int, RunRecord, WatchlistEntry]] = []
         for idx, (run, entry) in enumerate(window_pairs):
+            if ts_ms < self.catalog.get_movie_retry_after_ms(run.run_id):
+                continue
             last_ref = self._last_movie_refresh_ms(run.run_id)
             if last_ref is None:
                 movie_candidates.append((0, idx, run, entry))
@@ -789,10 +857,12 @@ class MultiSweepRunner:
         movie_candidates.sort(key=lambda item: (item[0], item[1], item[2].run_id))
 
         for _tier, _sort_ts, run, entry in movie_candidates[: self.max_movie_refreshes_per_step]:
+            await self.wait_between_loads()
+            load_ms = self._now()
             load_id = self.catalog.reserve_page_load(
                 run.run_id,
                 kind="movie_page",
-                now_ms=ts_ms,
+                now_ms=load_ms,
                 max_seat_reads_per_hour=seat_cap,
                 max_total_loads_per_hour=total_cap,
                 note=entry.key,
@@ -811,28 +881,38 @@ class MultiSweepRunner:
                 )
 
             movie_loads_done += 1
+            self._last_load_ms = load_ms
+            run = self.catalog.get_run(run.run_id) or run
             try:
-                self._flag_gap_if_interrupted(run, ts_ms)
-                movie_title, raw_shows = await self._movie_loader(entry, ts_ms)
+                self._flag_gap_if_interrupted(run, load_ms)
+                movie_title, raw_shows = await self._movie_loader(entry, load_ms)
+                self._last_load_ms = self._now()
                 self.catalog.update_page_load_outcome(load_id, outcome="ok", status_code=200)
-                self._last_movie_refresh_mem_ms[run.run_id] = ts_ms
+                self._last_movie_refresh_mem_ms[run.run_id] = load_ms
+                self.catalog.record_load_success()
+                self.catalog.record_movie_load_result(run.run_id, ok=True, now_ms=load_ms)
             except _CaptchaBlockError as exc:
                 self.catalog.update_page_load_outcome(
                     load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
                 )
-                return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=ts_ms)
+                return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=self._now())
             except (asyncio.CancelledError, KeyboardInterrupt):
                 self.catalog.update_page_load_outcome(load_id, outcome="cancelled")
                 raise
             except Exception as exc:  # noqa: BLE001
+                self._last_load_ms = self._now()
                 self.catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
                 if is_browser_closed_error(exc):
-                    return await self._handle_browser_crash(exc, ts_ms)
+                    return await self._handle_browser_crash(exc, self._now())
                 had_partial_failure = True
                 self.catalog.record_scan_outcome(
-                    run.run_id, status="failed", reason=str(exc), now_ms=ts_ms
+                    run.run_id, status="failed", reason=str(exc), now_ms=self._now()
                 )
+                self.catalog.record_movie_load_result(run.run_id, ok=False, now_ms=self._now())
                 logger.warning("[MULTI] Movie refresh failed for %s: %s", run.run_id, exc)
+                pause_until_ms = self._note_load_failure()
+                if pause_until_ms is not None:
+                    break
                 continue
 
             # Replace previous show list completely — NEVER retain stale cached shows.
@@ -858,11 +938,20 @@ class MultiSweepRunner:
                     continue
                 seen_keys.add(sk)
                 filtered_shows.append(show)
-                self._show_first_seen_ms.setdefault((run.run_id, sk), ts_ms)
 
-            self.discovered_shows_by_run[run.run_id] = (ts_ms, filtered_shows)
-            if run.run_id not in self._first_scan_done_runs:
-                self._first_scan_done_runs.add(run.run_id)
+            self.discovered_shows_by_run[run.run_id] = (load_ms, filtered_shows)
+            # Judge "first scan / first after a gap" BEFORE this scan is recorded.
+            baseline = self.catalog.is_new_show_baseline(run, load_ms, self.heartbeat_timeout_ms)
+            with self.catalog.open_run_store(run.run_id) as store:
+                known_first_seen = {
+                    str(s["show_key"]): (store.get_show_meta(str(s["show_key"])) or {}).get("first_seen_ms")
+                    for s in filtered_shows
+                }
+            listed = self.catalog.record_listed_shows(
+                run.run_id, known_first_seen, now_ms=load_ms, baseline=baseline
+            )
+            for sk, record in listed.items():
+                self._listed_shows[(run.run_id, sk)] = record
 
             upcoming_shows = [
                 s for s in filtered_shows
@@ -877,7 +966,7 @@ class MultiSweepRunner:
                 status="ok",
                 upcoming_shows_count=len(upcoming_shows),
                 last_show_date=last_show_date,
-                now_ms=ts_ms,
+                now_ms=load_ms,
             )
             if self.catalog.should_suggest_archive(run.run_id):
                 archive_suggestions.append(run.run_id)
@@ -895,7 +984,10 @@ class MultiSweepRunner:
         show_lookup: dict[tuple[str, str], tuple[RunRecord, WatchlistEntry, dict[str, Any]]] = {}
         active_entries: list[WatchlistEntry] = []
 
+        plan_ms = self._now()
         for run, entry in window_pairs:
+            if pause_until_ms is not None:
+                break
             active_entries.append(entry)
             cached = self.discovered_shows_by_run.get(run.run_id)
             if not cached:
@@ -904,13 +996,14 @@ class MultiSweepRunner:
             for show in show_list:
                 show_date = str(show.get("show_date") or "")
                 show_time = str(show.get("show_time") or "")
-                if is_show_past(show_date, show_time, ts_ms):
+                if is_show_past(show_date, show_time, plan_ms):
                     continue
                 start_ms = _parse_show_start_ms(show_date, show_time)
                 if start_ms is None:
                     continue
                 sk = str(show["show_key"])
                 key = (run.run_id, sk)
+                first_listed_ms, exempt_new = self._listed_shows.get(key, (None, True))
                 planned_shows.append(
                     PlannedShow(
                         show_key=sk,
@@ -918,10 +1011,9 @@ class MultiSweepRunner:
                         title=str(show.get("movie_name") or entry.title),
                         theatre_name=str(show.get("theatre_name") or ""),
                         start_ms=start_ms,
-                        first_seen_ms=self._show_first_seen_ms.get(key),
+                        first_seen_ms=first_listed_ms,
                         is_must_have=(entry.must_have_show == sk),
-                        seen_on_first_scan=(run.run_id not in self._first_scan_done_runs),
-                        seen_after_interruption=(run.run_id in self._interrupted_runs),
+                        seen_on_first_scan=exempt_new,
                         date_label=show_date,
                         show_time_label=show_time,
                         format_label=str(show.get("format_label") or ""),
@@ -936,8 +1028,7 @@ class MultiSweepRunner:
                 active_entries,
                 planned_shows,
                 self.mode,
-                now_ms=ts_ms,
-                interrupted_runs=self._interrupted_runs,
+                now_ms=plan_ms,
             )
             planned_by_key = {(ps.run_id, ps.show_key): ps for ps in planned_shows}
             for sp in plan.show_plans:
@@ -948,7 +1039,7 @@ class MultiSweepRunner:
                 if bundle is None:
                     continue
                 bo_until = self._show_backoff_until_ms.get(key)
-                if bo_until is not None and ts_ms < bo_until:
+                if bo_until is not None and plan_ms < bo_until:
                     continue
                 base_gap_min = sp.expected_gap_min if sp.expected_gap_min is not None else 60.0
                 eff_gap_ms = max(60_000, int(round(base_gap_min * 60_000 * interval_scale)))
@@ -959,7 +1050,7 @@ class MultiSweepRunner:
                     tier_pri = 0 if sp.tier == "must_have_last_24h" else 1
                     due_candidates.append((0, -float(10 - tier_pri), ps.start_ms, f"{sp.run_id}|{sp.show_key}", bundle))
                 else:
-                    elapsed = ts_ms - last_read
+                    elapsed = plan_ms - last_read
                     if elapsed >= eff_gap_ms:
                         overdue_ratio = elapsed / float(eff_gap_ms)
                         due_candidates.append((1, -overdue_ratio, ps.start_ms, f"{sp.run_id}|{sp.show_key}", bundle))
@@ -967,32 +1058,26 @@ class MultiSweepRunner:
             due_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         # 8) Execute seat reads within BOTH persistent shared hourly limits.
+        def _budget_cap(reason: str) -> MultiStepResult:
+            self._keep_heartbeat()
+            return MultiStepResult(
+                status="BUDGET_CAP",
+                reason=reason,
+                movie_pages_loaded=movie_loads_done,
+                seat_reads_attempted=seat_reads_done,
+                snapshots_written=snapshots_written,
+                alerts_sent=alerts_sent,
+                relays_sent=relays_sent,
+                half_speed=half_speed,
+                archive_suggestions=tuple(archive_suggestions),
+            )
+
         for _grp, _neg_score, _start_ms, _tie, (run, entry, show) in due_candidates[: self.max_seat_reads_per_step]:
+            if pause_until_ms is not None:
+                break
             sk = str(show["show_key"])
             key = (run.run_id, sk)
 
-            load_id = self.catalog.reserve_page_load(
-                run.run_id,
-                kind="seat_read",
-                now_ms=ts_ms,
-                max_seat_reads_per_hour=seat_cap,
-                max_total_loads_per_hour=total_cap,
-                note=sk,
-            )
-            if load_id is None:
-                return MultiStepResult(
-                    status="BUDGET_CAP",
-                    reason="Shared hourly seat-read or total page-load budget reached.",
-                    movie_pages_loaded=movie_loads_done,
-                    seat_reads_attempted=seat_reads_done,
-                    snapshots_written=snapshots_written,
-                    alerts_sent=alerts_sent,
-                    relays_sent=relays_sent,
-                    half_speed=half_speed,
-                    archive_suggestions=tuple(archive_suggestions),
-                )
-
-            seat_reads_done += 1
             raw_seats: list[dict[str, Any]] = []
             screen_pos = "top"
             resolved_seat_url = ""
@@ -1006,94 +1091,110 @@ class MultiSweepRunner:
                     if cached_url and is_district_https_url(cached_url):
                         candidate_url = cached_url
 
-            tried_direct = False
+            attempted = False
             if candidate_url:
-                tried_direct = True
+                await self.wait_between_loads()
+                load_ms = self._now()
+                load_id = self.catalog.reserve_page_load(
+                    run.run_id,
+                    kind="seat_read",
+                    now_ms=load_ms,
+                    max_seat_reads_per_hour=seat_cap,
+                    max_total_loads_per_hour=total_cap,
+                    note=sk,
+                )
+                if load_id is None:
+                    return _budget_cap("Shared hourly seat-read or total page-load budget reached.")
+                attempted = True
+                seat_reads_done += 1
+                self._last_load_ms = load_ms
                 try:
-                    raw_seats, screen_pos = await self._seat_reader(entry, show, candidate_url, ts_ms)
+                    raw_seats, screen_pos = await self._seat_reader(entry, show, candidate_url, load_ms)
+                    self._last_load_ms = self._now()
                     resolved_seat_url = candidate_url if raw_seats else ""
                     self.catalog.update_page_load_outcome(
                         load_id, outcome="ok" if raw_seats else "empty", status_code=200
                     )
+                    if raw_seats:
+                        self.catalog.record_load_success()
                 except _CaptchaBlockError as exc:
                     self.catalog.update_page_load_outcome(
                         load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
                     )
-                    return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=ts_ms)
+                    return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=self._now())
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     self.catalog.update_page_load_outcome(load_id, outcome="cancelled")
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    self._last_load_ms = self._now()
                     self.catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
                     if is_browser_closed_error(exc):
-                        return await self._handle_browser_crash(exc, ts_ms)
+                        return await self._handle_browser_crash(exc, self._now())
                     raw_seats = []
                     logger.warning("[MULTI] Direct seat read failed for %s/%s: %s", run.run_id, sk, exc)
+                    pause_until_ms = self._note_load_failure()
 
-            # Click fallback (button-only reuses the seat_read slot; fallback after failed direct reserves click_fallback).
-            if not raw_seats and self._click_reader is not None:
-                if tried_direct:
-                    fb_load_id = self.catalog.reserve_page_load(
-                        run.run_id,
-                        kind="click_fallback",
-                        now_ms=ts_ms,
-                        max_seat_reads_per_hour=seat_cap,
-                        max_total_loads_per_hour=total_cap,
-                        note=sk,
-                    )
-                    if fb_load_id is None:
-                        return MultiStepResult(
-                            status="BUDGET_CAP",
-                            reason="Shared hourly total page-load budget reached before click fallback.",
-                            movie_pages_loaded=movie_loads_done,
-                            seat_reads_attempted=seat_reads_done,
-                            snapshots_written=snapshots_written,
-                            alerts_sent=alerts_sent,
-                            relays_sent=relays_sent,
-                            half_speed=half_speed,
-                            archive_suggestions=tuple(archive_suggestions),
+            # Click fallback loads the movie page AND the seat page: reserve both up front.
+            if not raw_seats and self._click_reader is not None and pause_until_ms is None:
+                await self.wait_between_loads()
+                load_ms = self._now()
+                fallback_ids = self.catalog.reserve_page_loads(
+                    run.run_id,
+                    kinds=("click_fallback", "seat_read"),
+                    now_ms=load_ms,
+                    max_seat_reads_per_hour=seat_cap,
+                    max_total_loads_per_hour=total_cap,
+                    note=sk,
+                )
+                if fallback_ids is not None:
+                    movie_load_id, seat_load_id = fallback_ids
+                    attempted = True
+                    seat_reads_done += 0 if candidate_url else 1
+                    self._last_load_ms = load_ms
+                    self._fallback_seat_load_id = seat_load_id
+                    outcome, status_code, note = "cancelled", None, None
+                    try:
+                        raw_seats, screen_pos, click_url = await self._click_reader(entry, show, load_ms)
+                        outcome, status_code = ("ok" if raw_seats else "empty"), 200
+                        if raw_seats:
+                            self.catalog.record_load_success()
+                        if click_url and is_district_https_url(click_url):
+                            resolved_seat_url = click_url
+                    except _CaptchaBlockError as exc:
+                        outcome, status_code, note = "blocked", exc.http_status, exc.reason
+                        return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=self._now())
+                    except (asyncio.CancelledError, KeyboardInterrupt):
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        outcome, note = "failed", type(exc).__name__
+                        if is_browser_closed_error(exc):
+                            return await self._handle_browser_crash(exc, self._now())
+                        had_partial_failure = True
+                        pause_until_ms = self._note_load_failure()
+                        fails = self._show_failures.get(key, 0) + 1
+                        self._show_failures[key] = fails
+                        self._show_backoff_until_ms[key] = load_ms + int(
+                            min(3600.0, 120.0 * (2 ** min(fails - 1, 5))) * 1000
                         )
-                    active_load_id = fb_load_id
-                else:
-                    active_load_id = load_id
+                        self._show_last_read_ms[key] = load_ms
+                        continue
+                    finally:
+                        self._last_load_ms = self._now()
+                        self._fallback_seat_load_id = None
+                        for fallback_id in fallback_ids:
+                            self.catalog.update_page_load_outcome(
+                                fallback_id, outcome=outcome, status_code=status_code, note=note
+                            )
 
-                try:
-                    raw_seats, screen_pos, click_url = await self._click_reader(entry, show, ts_ms)
-                    self.catalog.update_page_load_outcome(
-                        active_load_id, outcome="ok" if raw_seats else "empty", status_code=200
-                    )
-                    if click_url and is_district_https_url(click_url):
-                        resolved_seat_url = click_url
-                except _CaptchaBlockError as exc:
-                    self.catalog.update_page_load_outcome(
-                        active_load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
-                    )
-                    return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=ts_ms)
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    self.catalog.update_page_load_outcome(active_load_id, outcome="cancelled")
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    self.catalog.update_page_load_outcome(
-                        active_load_id, outcome="failed", note=type(exc).__name__
-                    )
-                    if is_browser_closed_error(exc):
-                        return await self._handle_browser_crash(exc, ts_ms)
-                    had_partial_failure = True
-                    fails = self._show_failures.get(key, 0) + 1
-                    self._show_failures[key] = fails
-                    self._show_backoff_until_ms[key] = ts_ms + int(
-                        min(3600.0, 120.0 * (2 ** min(fails - 1, 5))) * 1000
-                    )
-                    self._show_last_read_ms[key] = ts_ms
-                    continue
-            elif not raw_seats and not tried_direct:
-                self.catalog.update_page_load_outcome(load_id, outcome="empty", status_code=None)
+            if not attempted:
+                continue
 
-            self._show_last_read_ms[key] = ts_ms
+            read_ms = self._now()
+            self._show_last_read_ms[key] = read_ms
             if not raw_seats:
                 fails = self._show_failures.get(key, 0) + 1
                 self._show_failures[key] = fails
-                self._show_backoff_until_ms[key] = ts_ms + int(
+                self._show_backoff_until_ms[key] = read_ms + int(
                     min(3600.0, 120.0 * (2 ** min(fails - 1, 5))) * 1000
                 )
                 continue
@@ -1116,7 +1217,7 @@ class MultiSweepRunner:
                     show_date=str(show.get("show_date") or ""),
                     show_time=str(show.get("show_time") or ""),
                     raw_seats=raw_seats,
-                    captured_at_ms=ts_ms,
+                    captured_at_ms=read_ms,
                     seat_url=resolved_seat_url or None,
                     excluded_tiers=self.cfg.seat_selection.excluded_tiers,
                     screen_position=screen_pos,
@@ -1148,7 +1249,7 @@ class MultiSweepRunner:
                         format_label=str(show.get("format_label") or ""),
                         newly_opened_groups=newly_opened_groups,
                         current_groups=curr_groups,
-                        now_ms=ts_ms,
+                        now_ms=read_ms,
                         seat_url=resolved_seat_url,
                         sender=self._alert_sender,
                     )
@@ -1169,12 +1270,11 @@ class MultiSweepRunner:
                     if relayed:
                         relays_sent += 1
 
-            self.catalog.record_heartbeat(run.run_id, now_ms=ts_ms)
+            self.catalog.record_heartbeat(run.run_id, now_ms=read_ms)
 
         # Keep heartbeat fresh for alive SCANNING runs waiting between scheduled refreshes.
-        for run, _entry in active_pairs:
-            if run.health == HEALTH_SCANNING:
-                self.catalog.record_heartbeat(run.run_id, now_ms=ts_ms)
+        # Re-read health: a run interrupted during this step keeps its single open gap.
+        self._keep_heartbeat()
 
         # Reset crash counter ONLY after a full successful sweep with actual work completed.
         if not had_partial_failure and (movie_loads_done > 0 or seat_reads_done > 0):
@@ -1189,6 +1289,7 @@ class MultiSweepRunner:
             alerts_sent=alerts_sent,
             relays_sent=relays_sent,
             half_speed=half_speed,
+            next_wake_ms=pause_until_ms,
             archive_suggestions=tuple(archive_suggestions),
         )
 
@@ -1231,7 +1332,9 @@ async def run_multi_movie_sweep(
                     show: Mapping[str, Any],
                     _ts: int,
                 ) -> tuple[list[dict[str, Any]], str, str]:
-                    return await _read_seat_map_by_click_readonly_entry(page, cfg, entry, show)
+                    return await _read_seat_map_by_click_readonly_entry(
+                        page, cfg, entry, show, pause=runner.wait_between_loads
+                    )
 
                 async def _block_alert(reason: str, page_url: str, _ts: int) -> bool:
                     await _save_screenshot(page, cfg, "multi_sweep_captcha")
@@ -1291,6 +1394,8 @@ async def _read_seat_map_by_click_readonly_entry(
     cfg: BotConfig,
     entry: WatchlistEntry,
     show: Mapping[str, Any],
+    *,
+    pause: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[list[dict[str, Any]], str, str]:
     """Read-only click-to-seat-map fallback matching ``entry``'s exact theatre filter."""
     from src.district_bot import _handle_optional_seat_count_prompt
@@ -1344,6 +1449,8 @@ async def _read_seat_map_by_click_readonly_entry(
     if isinstance(raw_idx, bool) or not re.fullmatch(r"\d+", dom_idx_str):
         return [], "top", ""
 
+    if pause is not None:
+        await pause()
     await page.locator(f'[data-bot-show-idx="{dom_idx_str}"]').first.click()
     await page.wait_for_timeout(900)
     await _check_page_block_or_transient(page)

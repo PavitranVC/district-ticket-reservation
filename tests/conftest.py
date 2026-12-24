@@ -25,3 +25,14 @@ def isolate_local_vault(monkeypatch, tmp_path):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _blocked_network)
     monkeypatch.setattr(smtplib.SMTP, "connect", _blocked_network)
     monkeypatch.setattr(smtplib.SMTP_SSL, "connect", _blocked_network)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_page_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sweep tests with fake pages must not really wait 10-18s between loads."""
+    import src.multi_sweep
+
+    async def _no_wait(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(src.multi_sweep, "_default_sleep", _no_wait, raising=False)
