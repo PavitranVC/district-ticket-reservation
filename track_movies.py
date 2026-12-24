@@ -9,6 +9,7 @@ Read-only invariants:
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import asyncio
 import contextlib
@@ -25,6 +26,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 import webbrowser
@@ -963,13 +965,14 @@ def supervise_worker(
         restarts += 1
 
 
-def _run_subprocess_worker(
+def worker_command(
     *,
     paths: TrackerPaths,
     mode: ScanModeSpec,
     headless: bool = True,
     once: bool = False,
-) -> int:
+) -> list[str]:
+    """Command line of one sweep worker; the caller must hold the tracker lock."""
     cmd = [
         sys.executable,
         "-u",
@@ -992,6 +995,34 @@ def _run_subprocess_worker(
         cmd.append("--headless")
     if once:
         cmd.append("--once")
+    return cmd
+
+
+def interrupt_when_stdin_closes() -> None:
+    """Turn the end of stdin into Ctrl+C, so a parent without a console can stop us cleanly.
+
+    It also stops the worker when the parent dies, because the pipe then closes by itself.
+    """
+
+    def _wait() -> None:
+        try:
+            while os.read(0, 1024):
+                pass
+        except OSError:
+            pass
+        _thread.interrupt_main()
+
+    threading.Thread(target=_wait, name="stop-with-stdin", daemon=True).start()
+
+
+def _run_subprocess_worker(
+    *,
+    paths: TrackerPaths,
+    mode: ScanModeSpec,
+    headless: bool = True,
+    once: bool = False,
+) -> int:
+    cmd = worker_command(paths=paths, mode=mode, headless=headless, once=once)
     env = dict(os.environ)
     env["TRACK_MOVIES_LOCK_OWNER"] = str(os.getpid())
     completed = subprocess.run(cmd, env=env, check=False)
@@ -1839,31 +1870,35 @@ class MultiMovieLauncher:
                 self.print_fn("Archive cancelled — run remains in Live.")
                 return None
 
-            viewer = self._build_viewer(catalog)
-            lock = ExclusiveFileLock(self.paths.lock_path)
-            if not self._acquire_tracker_lock(lock):
-                self.print_fn(
-                    "Cannot archive while a sweep is running or the picker is loading a page. "
-                    "Stop the tracker first."
-                )
-                return None
-            try:
-                archived = catalog.archive_run(
-                    target.run_id,
-                    report_builder=viewer.archive_report_builder,
-                    now_ms=self.clock_ms(),
-                )
-            except RunCatalogError as exc:
-                self.print_fn(f"Archive failed: {exc}")
-                return None
-            finally:
-                lock.release()
-            viewer.safe_rebuild_after_sweep(force=False)
+            return self.archive_confirmed_run(catalog, target.run_id)
+
+    def archive_confirmed_run(self, catalog: RunCatalog, run_id: str) -> RunRecord | None:
+        """Archive a run the user has already confirmed; None (with a message) on refusal."""
+        viewer = self._build_viewer(catalog)
+        lock = ExclusiveFileLock(self.paths.lock_path)
+        if not self._acquire_tracker_lock(lock):
             self.print_fn(
-                f"Archived '{archived.title}' [{archived.run_id}]. "
-                f"Report: {archived.report_path}"
+                "Cannot archive while a sweep is running or the picker is loading a page. "
+                "Stop the tracker first."
             )
-            return archived
+            return None
+        try:
+            archived = catalog.archive_run(
+                run_id,
+                report_builder=viewer.archive_report_builder,
+                now_ms=self.clock_ms(),
+            )
+        except RunCatalogError as exc:
+            self.print_fn(f"Archive failed: {exc}")
+            return None
+        finally:
+            lock.release()
+        viewer.safe_rebuild_after_sweep(force=False)
+        self.print_fn(
+            f"Archived '{archived.title}' [{archived.run_id}]. "
+            f"Report: {archived.report_path}"
+        )
+        return archived
 
     def archive_list_action(self) -> RunRecord | None:
         """Browse archived runs and View, Continue, or Start a new release."""
@@ -1987,8 +2022,8 @@ class MultiMovieLauncher:
         plan = plan_scans(active_entries, planned_shows, mode, now_ms=now_ms)
         return plan, active_entries
 
-    def build_picker_service(self) -> PickerService:
-        return PickerService(
+    def build_picker_service(self, service_class: type[PickerService] = PickerService) -> PickerService:
+        return service_class(
             open_catalog=self._open_catalog,
             watchlist_path=self.paths.watchlist_path,
             lock_factory=lambda: ExclusiveFileLock(self.paths.lock_path),
@@ -2130,6 +2165,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Internal single sweep worker invoked by supervisor (expects parent lock).",
     )
+    parser.add_argument(
+        "--stop-with-stdin",
+        action="store_true",
+        help="Internal, with --worker: stop cleanly when stdin is closed (used by the desktop app).",
+    )
     parser.add_argument("--picker", action="store_true", help="Open the local browser picker.")
     parser.add_argument("--mode", default=None, help="Scan mode override (more_snapshots/balanced/more_movies).")
     parser.add_argument("--watchlist", default=str(DEFAULT_WATCHLIST_PATH))
@@ -2165,7 +2205,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             headless=args.headless,
             once=args.once,
         )
-        return worker()
+        if not args.stop_with_stdin:
+            return worker()
+        try:
+            interrupt_when_stdin_closes()
+            return worker()
+        except KeyboardInterrupt:
+            return EXIT_SIGINT
 
     launcher = MultiMovieLauncher(
         paths,

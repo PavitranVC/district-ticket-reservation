@@ -852,7 +852,8 @@ function takeToken() {
 }
 
 async function start() {
-  const wantsAdd = takeToken();
+  const params = new URLSearchParams(location.search); // used by the desktop app's links
+  const wantsAdd = takeToken() || params.has("add");
   if (!S.token) return lock();
   $("movie").addEventListener("change", (e) => selectMovie(e.target.value));
   $("add-open").addEventListener("click", openAdd);
@@ -892,7 +893,8 @@ async function start() {
   if (first.status !== 200) return show("notice", first.data.error);
   applyMovies(first.data);
   render();
-  if (S.movies.length) await selectMovie(S.movies[0].run_id);
+  const wanted = S.movies.find((m) => m.run_id === params.get("run_id")) || S.movies[0];
+  if (wanted) await selectMovie(wanted.run_id);
   if (wantsAdd) openAdd();
 }
 

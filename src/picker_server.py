@@ -676,9 +676,10 @@ class PickerService:
 class PickerServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+    handler_class: type[BaseHTTPRequestHandler] | None = None  # set by the desktop app
 
     def __init__(self, service: PickerService) -> None:
-        super().__init__(("127.0.0.1", 0), PickerHandler)
+        super().__init__(("127.0.0.1", 0), self.handler_class or PickerHandler)
         self.service = service
         self.token = secrets.token_urlsafe(32)
         self.stop_event = threading.Event()
@@ -696,12 +697,12 @@ class PickerHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args: Any) -> None:  # requests are never logged
         return
 
-    def _send(self, status: int, payload: bytes, content_type: str) -> None:
+    def _send(self, status: int, payload: bytes, content_type: str, csp: str = CSP) -> None:
         self.send_response(status)
         for name, value in (
             ("Content-Type", content_type),
             ("Content-Length", str(len(payload))),
-            ("Content-Security-Policy", CSP),
+            ("Content-Security-Policy", csp),
             ("X-Content-Type-Options", "nosniff"),
             ("Referrer-Policy", "no-referrer"),
             ("Cache-Control", "no-store"),
@@ -764,11 +765,9 @@ class PickerHandler(BaseHTTPRequestHandler):
 
     def _get(self) -> None:
         self._check_source(need_origin=False)
-        static = STATIC_FILES.get(self.path)
-        if static is not None:
-            self._send(200, (PAGE_DIR / static[0]).read_bytes(), static[1])
-            return
         url = urlsplit(self.path)
+        if self._send_page(url.path):
+            return
         if not url.path.startswith("/api/"):
             raise PickerError(404, "Not found.")
         self._check_token()
@@ -783,6 +782,23 @@ class PickerHandler(BaseHTTPRequestHandler):
             self._json(200, service.listing((parse_qs(url.query).get("run_id") or [""])[0]))
         else:
             raise PickerError(404, "Not found.")
+
+    def _send_page(self, path: str) -> bool:
+        """Send a static page or file; False when ``path`` is not one."""
+        static = STATIC_FILES.get(path)
+        if static is None:
+            return False
+        self._send(200, (PAGE_DIR / static[0]).read_bytes(), static[1])
+        return True
+
+    def _actions(self) -> dict[str, Callable[[Mapping[str, Any]], Mapping[str, Any]]]:
+        service = self.server.service
+        return {
+            "/api/preview": service.preview,
+            "/api/save": service.save,
+            "/api/refresh": service.refresh,
+            "/api/add": service.add,
+        }
 
     def _post(self) -> None:
         body = self._read_body()  # read first so a refusal reaches the client cleanly
@@ -802,12 +818,7 @@ class PickerHandler(BaseHTTPRequestHandler):
             self._json(200, {"state": "closing"})
             self.server.stop_event.set()
             return
-        actions = {
-            "/api/preview": service.preview,
-            "/api/save": service.save,
-            "/api/refresh": service.refresh,
-            "/api/add": service.add,
-        }
+        actions = self._actions()
         if self.path not in actions:
             raise PickerError(404, "Not found.")
         self._json(200, actions[self.path](data))

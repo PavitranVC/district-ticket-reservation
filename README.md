@@ -134,6 +134,9 @@ Use [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) 
 Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie_tracker.bat) (thin wrapper forwarding args to [track_movies.py](file:///c:/Projects/Ticket-Reservation/track_movies.py)) to manage multiple District movies safely with shared hourly page-load limits (`36` seat reads/hr, `60` total page loads/hr), separate per-release SQLite databases under `logs/multi/`, and a static offline viewer at `logs/multi/report/index.html`.
 
 ```powershell
+# Desktop app: tracker controls, picker and seat history in one Firefox window
+.\open_app.bat
+
 # Open the interactive launcher menu (Start, Add movie, Edit, Pause/Resume, Archive, Mode, Viewer)
 .\start_movie_tracker.bat
 
@@ -147,6 +150,7 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 .\.venv\Scripts\python.exe -m src.run_catalog import --source logs\seat_timeline.db --link "https://www.district.in/movies/..." --title "Dune: Part Three"
 ```
 
+- **Desktop app**: `open_app.bat` opens its own Firefox window (installed Firefox, separate profile in `logs/multi/app_profile`). Closing the window stops the tracker cleanly; minimise it to keep tracking. The terminal menu still works, but only one tracker can run at a time.
 - **Picker**: "Add movie" and "Edit" in the menu, or `open_picker.bat`, open a local page (127.0.0.1 only) with date tabs and every theatre, format and time. Tap a time to track it, star a must-have show, follow a theatre or format, set seats and alerts, then Save. "Edit in terminal" (option 10) keeps the old prompts.
 - **Isolation**: Uses a separate Firefox profile (`./ff_profile_multi`) and stores watchlist/settings/catalog/reports in `logs/multi/`.
 - **Shared Lock**: Acquires the exact same exclusive lock file (`logs/seat_tracker.lock`) as `start_seat_tracker.bat`, so both trackers never run simultaneously.

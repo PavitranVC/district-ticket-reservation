@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Seat tracker</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/shell.css">
+</head>
+<body>
+  <main class="home" id="home" hidden>
+    <p id="notice" class="note warn" role="alert" hidden></p>
+    <section class="card status-card">
+      <div>
+        <h1 id="state"></h1>
+        <p id="state-detail" class="muted"></p>
+        <p id="pause-note" hidden></p>
+      </div>
+      <button id="toggle" type="button" class="primary big"></button>
+    </section>
+    <section class="card meters" aria-label="Limits and mode">
+      <label for="mode">Mode
+        <select id="mode"></select>
+      </label>
+      <label>Seat reads in the last hour: <span id="seat-text"></span>
+        <progress id="seat-bar" max="36" value="0"></progress>
+      </label>
+      <label>Page loads in the last hour: <span id="total-text"></span>
+        <progress id="total-bar" max="60" value="0"></progress>
+      </label>
+    </section>
+    <section class="card">
+      <div class="section-head">
+        <h2>Movies</h2>
+        <a class="add" href="/shows?add=1">Add movie</a>
+      </div>
+      <p id="no-live" class="muted" hidden>No movies yet. Add one to start.</p>
+      <div id="live"></div>
+    </section>
+    <details class="card">
+      <summary id="archive-summary">Archive</summary>
+      <div id="archived"></div>
+    </details>
+    <details class="card">
+      <summary>Activity</summary>
+      <pre id="log" tabindex="0" aria-label="Tracker messages"></pre>
+    </details>
+    <p class="muted">Closing this window stops the tracker. Minimise it to keep tracking. Your movies stay live either way.</p>
+  </main>
+  <script src="/nav.js"></script>
+  <script src="/home.js"></script>
+</body>
+</html>
