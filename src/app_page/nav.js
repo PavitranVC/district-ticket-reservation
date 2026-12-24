@@ -12,9 +12,11 @@ const Shell = (() => {
     running: "Tracker is running", stopping: "Tracker is stopping\u2026",
     stopped: "Tracker is stopped", elsewhere: "Running in another window",
   };
-  const PAGES = [["/", "Home"], ["/shows", "Choose shows"], ["/history", "Seat history"]];
+  const PAGES = [["/", "Home"], ["/shows", "Choose shows"], ["/history", "Seat history"],
+    ["/connections", "Connections"]];
   let state = "";
   let leaving = false;
+  let background = false;
 
   function el(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -64,7 +66,10 @@ const Shell = (() => {
 
   async function poll() {
     const r = await api("/api/tracker");
-    if (r.status === 200) setState(r.data.state);
+    if (r.status === 200) {
+      background = r.data.background;
+      setState(r.data.state);
+    }
     else lost(r.status === 401 ? "No access. Open the app again." : "The app is not answering");
     setTimeout(poll, 3000);
   }
@@ -83,8 +88,8 @@ const Shell = (() => {
     go(link.getAttribute("href"));
   });
   window.addEventListener("beforeunload", (event) => {
-    if (leaving || state !== "running") return;
-    event.preventDefault(); // closing the window stops the tracker
+    if (leaving || background || state !== "running") return;
+    event.preventDefault(); // without a tray icon, closing the window stops the tracker
     event.returnValue = "";
   });
   const close = document.getElementById("close");

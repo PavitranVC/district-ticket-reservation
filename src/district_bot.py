@@ -685,7 +685,13 @@ class BookingLockResult:
     dry_run: bool = False
 
 
-async def _launch_firefox_context(playwright: Any, cfg: BotConfig, *, headless_override: bool | None = None) -> BrowserContext:
+async def _launch_firefox_context(
+    playwright: Any,
+    cfg: BotConfig,
+    *,
+    headless_override: bool | None = None,
+    user_prefs: dict[str, Any] | None = None,
+) -> BrowserContext:
     profile_path = cfg.resolve_path(cfg.browser.profile_dir)
     profile_path.mkdir(parents=True, exist_ok=True)
     headless = cfg.browser.headless if headless_override is None else headless_override
@@ -698,6 +704,7 @@ async def _launch_firefox_context(playwright: Any, cfg: BotConfig, *, headless_o
         viewport={"width": cfg.browser.viewport_width, "height": cfg.browser.viewport_height},
         locale="en-IN",
         timezone_id="Asia/Kolkata",
+        **({"firefox_user_prefs": user_prefs} if user_prefs else {}),
     )
     return context
 

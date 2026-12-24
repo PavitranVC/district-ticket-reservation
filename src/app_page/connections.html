@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connections</title>
+  <link rel="icon" href="/app.ico">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/shell.css">
+</head>
+<body>
+  <main class="home" id="page" hidden>
+    <p id="notice" class="note" role="status" hidden></p>
+    <section class="card">
+      <div class="section-head"><h2>Phone</h2><span id="phone-state" class="muted"></span></div>
+      <p class="muted">The phone app shows the same movies and controls. It only sends small encrypted messages; this PC does the work.</p>
+      <div class="row">
+        <button id="qr-show" type="button">Show pairing code</button>
+        <button id="phone-test" type="button">Send test alert</button>
+      </div>
+      <div id="qr-box" hidden>
+        <canvas id="qr" aria-label="Pairing code. Scan it with the phone app."></canvas>
+        <p class="muted">Scan this in the phone app under Alarm settings. It disappears after 30 seconds. Do not share it.</p>
+      </div>
+    </section>
+    <section class="card">
+      <div class="section-head"><h2>District window</h2><span id="district-state" class="muted"></span></div>
+      <p class="muted">A separate Firefox for signing in and booking, with the booking helper loaded. It stops at checkout; you always pay yourself.</p>
+      <div class="row">
+        <button id="district-open" type="button">Open District</button>
+        <button id="ublock-open" type="button">Get uBlock Origin</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="section-head"><h2>WhatsApp on this PC</h2><span id="bridge-state" class="muted"></span></div>
+      <div class="row"><button id="bridge-toggle" type="button"></button></div>
+      <pre id="bridge-qr" aria-label="WhatsApp link code" hidden></pre>
+      <p id="bridge-help" class="muted" hidden>In WhatsApp on your phone: Linked devices, Link a device, then scan this.</p>
+    </section>
+    <section>
+      <h2>Alerts</h2>
+      <p class="muted">Phone alerts are always on when paired. Turn on others as a backup. Saved details are encrypted on this PC and never shown again.</p>
+      <div id="channels"></div>
+    </section>
+    <section class="card">
+      <h2>Lighter tracking</h2>
+      <label class="check"><input id="block-images" type="checkbox"> <span>Do not load pictures while tracking. Saves the most data and memory. Turn it off if seats stop being recorded.</span></label>
+    </section>
+  </main>
+  <script src="/nav.js"></script>
+  <script src="/qrcode.js"></script>
+  <script src="/connections.js"></script>
+</body>
+</html>

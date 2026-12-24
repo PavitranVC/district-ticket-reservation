@@ -31,6 +31,9 @@ import time
 from typing import Any
 import webbrowser
 
+from src.app_server import load_app_options
+from src.app_window import LIGHT_PREFS
+from src.connections import AlertSettings
 from src.config import BotConfig, is_district_https_url, load_config
 from src.district_bot import (
     _EXTRACT_DATES_JS,
@@ -94,6 +97,8 @@ from src.watchlist import (
     watchlist_lock,
 )
 
+
+ALERT_SETTINGS_PATH = Path("logs") / "alerts.vault"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -746,7 +751,19 @@ def _load_multi_bot_config(*, headless: bool = True) -> BotConfig:
         config_candidate = Path("config.demo.json")
     cfg = load_config(config_candidate, headless_override=headless)
     cfg.browser.profile_dir = MULTI_FIREFOX_PROFILE_DIR
+    try:
+        AlertSettings(ALERT_SETTINGS_PATH).apply(cfg.notifications)
+    except Exception as exc:  # noqa: BLE001 - tracking and ntfy alerts must go on without them
+        print(f"[WARN] The saved alert settings could not be read ({type(exc).__name__}).")
     return cfg
+
+
+def _tracker_browser_prefs(paths: TrackerPaths) -> dict[str, Any]:
+    """Light Firefox settings for the tracker; pictures are blocked only if the user chose that."""
+    prefs: dict[str, Any] = {**LIGHT_PREFS, "media.autoplay.default": 5}
+    if load_app_options(paths.multi_dir / "app_settings.json")["block_images"]:
+        prefs["permissions.default.image"] = 2
+    return prefs
 
 
 async def wait_for_block_end(
@@ -843,7 +860,9 @@ def _build_default_sweep_worker(
 
                     @contextlib.asynccontextmanager
                     async def _session():
-                        context = await _launch_firefox_context(p, cfg)
+                        context = await _launch_firefox_context(
+                            p, cfg, user_prefs=_tracker_browser_prefs(paths)
+                        )
                         try:
                             page = await _get_primary_page(context, cfg)
 

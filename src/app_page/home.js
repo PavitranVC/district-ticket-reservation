@@ -103,6 +103,9 @@
     $("state").textContent = title;
     $("state-detail").textContent = detail + " Plan: " + plan.status + ", " + plan.show_count +
       (plan.show_count === 1 ? " show" : " shows") + ". " + plan.reasons.join(" ");
+    $("closing").textContent = tracker.background
+      ? "You can close this window. Tracking goes on, and the icon near the clock opens it again."
+      : "Closing this window stops the tracker. Minimise it to keep tracking. Your movies stay live either way.";
     const until = data.blocked_until_ms || data.paused_until_ms;
     $("pause-note").hidden = !until;
     $("pause-note").textContent = !until ? "" :

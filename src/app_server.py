@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Mapping
 import contextlib
+import json
 import logging
 import os
 from pathlib import Path
@@ -49,8 +50,12 @@ _JS, _CSS, _HTML = "text/javascript; charset=utf-8", "text/css; charset=utf-8", 
 APP_FILES = {
     "/": ("home.html", _HTML),
     "/history": ("history.html", _HTML),
+    "/connections": ("connections.html", _HTML),
     "/home.js": ("home.js", _JS),
     "/history.js": ("history.js", _JS),
+    "/connections.js": ("connections.js", _JS),
+    "/qrcode.js": ("../../firefox-extension/lib/qrcode.js", _JS),
+    "/app.ico": ("app.ico", "image/x-icon"),
     "/nav.js": ("nav.js", _JS),
     "/shell.css": ("shell.css", _CSS),
 }
@@ -61,8 +66,17 @@ REPORT_CSP = (
     "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 )
 PLAN_CACHE_MS = 30_000
+APP_OPTIONS = {"block_images": False}  # name -> default
 STOP_TIMEOUT_S = 45.0
 WINDOW_GONE_S = 8.0  # Firefox may restart itself, so wait for the page to really go quiet
+
+
+def load_app_options(path: Path) -> dict[str, bool]:
+    saved: Any = {}
+    with contextlib.suppress(OSError, ValueError):
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    saved = saved if isinstance(saved, Mapping) else {}
+    return {name: bool(saved.get(name, default)) for name, default in APP_OPTIONS.items()}
 
 
 class TrackerControl:
@@ -193,13 +207,18 @@ class TrackerControl:
 
 
 class AppService(PickerService):
-    """The picker service plus everything the home and history screens need."""
+    """The picker service plus everything the other app screens need."""
 
     launcher: MultiMovieLauncher
     control: TrackerControl
+    connections: Any = None  # src.connections.Connections
+    district: Any = None  # src.district_window.DistrictWindow
+    phone: Any = None  # src.phone_link.PhoneLink
+    background = False  # True when a tray icon keeps the app alive without its window
 
     def attach(self, launcher: MultiMovieLauncher, control: TrackerControl) -> None:
         self.launcher, self.control = launcher, control
+        self.options_path = launcher.paths.multi_dir / "app_settings.json"
         self.last_seen = time.monotonic()
         self._plan: tuple[int, dict[str, Any]] | None = None
 
@@ -221,7 +240,10 @@ class AppService(PickerService):
     def _tracker(self) -> dict[str, Any]:
         state = self.control.state
         elsewhere = state == "stopped" and self.tracker_running()
-        return {"state": "elsewhere" if elsewhere else state, "exit_code": self.control.exit_code}
+        return {
+            "state": "elsewhere" if elsewhere else state, "exit_code": self.control.exit_code,
+            "background": self.background,
+        }
 
     def tracker(self) -> dict[str, Any]:
         """Small status for the bar on every screen."""
@@ -271,7 +293,25 @@ class AppService(PickerService):
             "log": list(self.control.lines),
         }
 
+    def connections_page(self) -> dict[str, Any]:
+        return {
+            **self.connections.status(), "district": self.district.status(),
+            "options": load_app_options(self.options_path),
+        }
+
     # -- actions -------------------------------------------------------
+
+    def set_options(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        if not body or any(k not in APP_OPTIONS or not isinstance(v, bool) for k, v in body.items()):
+            raise PickerError(400, "Unknown option.")
+        options = {**load_app_options(self.options_path), **body}
+        temp = self.options_path.with_name(self.options_path.name + ".tmp")
+        temp.write_text(json.dumps(options), encoding="utf-8")
+        os.replace(temp, self.options_path)
+        return options
+
+    def open_district(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        return self.district.open(ublock=body.get("ublock") is True)
 
     def save(self, body: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -422,7 +462,7 @@ class AppHandler(PickerHandler):
         return True
 
     def _get(self) -> None:
-        reads = {"/api/home": "home", "/api/tracker": "tracker"}
+        reads = {"/api/home": "home", "/api/tracker": "tracker", "/api/connections": "connections_page"}
         if self.path not in reads:
             super()._get()
             return
@@ -432,15 +472,24 @@ class AppHandler(PickerHandler):
 
     def _actions(self) -> dict[str, Callable[[Mapping[str, Any]], Mapping[str, Any]]]:
         service = self.server.service
-        return {
+        actions = {
             **super()._actions(),
             "/api/tracker": service.tracker_action,
             "/api/run": service.run_action,
             "/api/mode": service.set_mode,
+            "/api/options": service.set_options,
+            "/api/district": service.open_district,
             "/api/history": lambda body: {
                 "url": f"/report/{self.server.report_key}/{quote(service.history_page(body))}"
             },
         }
+        links = service.connections
+        if links is not None:
+            actions.update({
+                "/api/alerts": links.save_channel, "/api/alerts/test": links.test,
+                "/api/bridge": links.bridge_action, "/api/pairing": links.pairing,
+            })
+        return actions
 
 
 class AppServer(PickerServer):
@@ -466,27 +515,66 @@ def run_app(
     service: AppService,
     open_window: Callable[[str], Any],
     *,
+    make_tray: Callable[..., Any] | None = None,
     poll_s: float = 0.5,
     window_gone_s: float = WINDOW_GONE_S,
 ) -> None:
-    """Serve until the app window is closed, then stop the tracker cleanly."""
+    """Serve the app. With a tray icon, closing the window frees its Firefox and keeps tracking;
+    without one, closing the window ends the app and stops the tracker cleanly."""
     server = AppServer(service)
     threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/#{server.token}"
+    window: Any = None
+    window_lock = threading.Lock()
+
+    def _open() -> None:
+        nonlocal window
+        with window_lock:
+            if window is None or window.poll() is not None:
+                window = open_window(url)
+                service.last_seen = time.monotonic()
+
+    def _toggle() -> None:
+        action = "start" if service.control.state == "stopped" else "stop"
+        try:
+            service.tracker_action({"action": action})
+        except PickerError as exc:
+            tray.notify("Seat tracker", exc.message)
+
+    tray = None
+    if make_tray is not None:
+        tray = make_tray(
+            on_open=_open, on_toggle=_toggle, on_quit=server.stop_event.set,
+            is_tracking=lambda: service.control.state == "running",
+        )
+        service.background = tray.start()
+    told = False
     try:
-        window = open_window(f"http://127.0.0.1:{server.server_address[1]}/#{server.token}")
-        service.last_seen = time.monotonic()
+        _open()
+        if service.phone is not None:
+            service.phone.start()
         while not server.stop_event.wait(poll_s):
-            if window.poll() is not None and time.monotonic() - service.last_seen > window_gone_s:
+            gone = window.poll() is not None and time.monotonic() - service.last_seen > window_gone_s
+            if gone and not service.background:
                 break
+            if gone and not told:
+                told = True
+                tray.notify("Seat tracker is still running", "Click the icon to open it, or right-click to quit.")
     except KeyboardInterrupt:
         pass
     finally:
         service.close()
+        if service.phone is not None:
+            service.phone.stop()
         service.control.stop()
         service.control.wait()
+        if service.connections is not None:
+            service.connections.bridge.stop()
         service.wait_idle()
         server.shutdown()
         server.server_close()
+        if tray is not None:
+            tray.stop()
 
 
 def worker_python() -> str:

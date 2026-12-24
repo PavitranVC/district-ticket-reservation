@@ -1,4 +1,4 @@
-"""Desktop app for the seat tracker: one Firefox window with every control. See open_app.bat."""
+"""Desktop app for the seat tracker: one light window with every control. See open_app.bat."""
 
 from __future__ import annotations
 
@@ -7,9 +7,22 @@ from functools import partial
 from pathlib import Path
 import sys
 
-from src.app_server import build_app_service, run_app, worker_python
+from src.app_server import APP_PAGE_DIR, build_app_service, run_app, worker_python
 from src.app_window import FirefoxNotFoundError, open_window
-from track_movies import ExclusiveFileLock, MultiMovieLauncher, TrackerPaths, worker_command
+from src.connections import BRIDGE_DIR, AlertSettings, BridgeControl, Connections
+from src.district_window import DistrictWindow
+from src.phone_link import PhoneApi, PhoneLink
+from src.tray import Tray, ask_running_app_to_open
+from track_movies import (
+    ALERT_SETTINGS_PATH,
+    ExclusiveFileLock,
+    MultiMovieLauncher,
+    TrackerPaths,
+    _load_multi_bot_config,
+    worker_command,
+)
+
+ROOT = Path(__file__).resolve().parent
 
 
 def _tell(message: str) -> None:
@@ -20,20 +33,43 @@ def _tell(message: str) -> None:
         print(message)
 
 
-def main() -> int:
-    paths = TrackerPaths()
-    app_lock = ExclusiveFileLock(Path(paths.multi_dir) / "app.lock")
-    if not app_lock.acquire():
-        _tell("The seat tracker app is already open, or is still closing.")
-        return 1
+def build(paths: TrackerPaths):
+    """Wire every part of the app together; nothing is started here."""
 
     def _command(mode: object) -> list[str]:
-        command = worker_command(paths=paths, mode=mode)
-        return [worker_python(), *command[1:], "--stop-with-stdin"]
+        return [worker_python(), *worker_command(paths=paths, mode=mode)[1:], "--stop-with-stdin"]
 
+    service = build_app_service(partial(MultiMovieLauncher, paths), _command)
+    phone = PhoneLink(PhoneApi(service), lambda: _load_multi_bot_config().notifications)
+    service.phone = phone
+    service.connections = Connections(
+        AlertSettings(ALERT_SETTINGS_PATH),
+        BridgeControl(BRIDGE_DIR),
+        _load_multi_bot_config,
+        on_pairing_change=phone.reload,
+        link_status=lambda: {"link": phone.state, "last_request_ms": phone.last_request_ms},
+    )
+    service.district = DistrictWindow(paths.multi_dir / "district_profile", ROOT / "firefox-extension")
+    return service
+
+
+def main() -> int:
+    paths = TrackerPaths()
+    app_lock = ExclusiveFileLock(paths.multi_dir / "app.lock")
+    if not app_lock.acquire():
+        if not ask_running_app_to_open():
+            _tell("The seat tracker app is still starting or closing. Try again in a moment.")
+        return 0
     try:
-        service = build_app_service(partial(MultiMovieLauncher, paths), _command)
-        run_app(service, partial(open_window, Path(paths.multi_dir) / "app_profile"))
+        service = build(paths)
+        connections = service.connections
+        if connections.notifications().whatsapp_bridge_enabled and connections.bridge.installed():
+            connections.bridge.start()
+        run_app(
+            service,
+            partial(open_window, paths.multi_dir / "app_profile"),
+            make_tray=partial(Tray, APP_PAGE_DIR / "app.ico"),
+        )
         return 0
     except FirefoxNotFoundError as exc:
         _tell(str(exc))
