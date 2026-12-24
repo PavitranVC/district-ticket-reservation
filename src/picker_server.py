@@ -163,6 +163,7 @@ def show_states(
                 "stale": bool(show.get("stale")),
                 "tracked": matches_watchlist_entry(show, entry),
                 "why": why,
+                "followed": followed,
                 "must_have": key == entry.must_have_show,
             }
         )
@@ -173,6 +174,7 @@ def show_states(
             {
                 "show_key": key, "date": "", "time": "", "theatre": "", "format": "",
                 "availability": False, "started": False, "listed_now": False, "stale": True,
+                "followed": False,
                 "tracked": key not in entry.skips and key in entry.picks,
                 "why": "skipped" if key in entry.skips else "picked" if key in entry.picks else "none",
                 "must_have": key == entry.must_have_show,
@@ -398,6 +400,8 @@ class PickerService:
             unchanged = must == entry.must_have_show
             if not listed and not unchanged:
                 raise PickerError(400, "Field 'must_have_show' is not a listed show.")
+            if listed and not unchanged and _started(show, now):
+                raise PickerError(400, "Field 'must_have_show' has already started.")
             if listed and not matches_watchlist_entry(show, draft):
                 raise PickerError(400, "Field 'must_have_show' is not tracked by these choices.")
         return draft
@@ -644,7 +648,13 @@ class PickerService:
                 if lock.acquire():
                     def _finish(load_catalog: RunCatalog, info: Any) -> str:
                         found = info.title if info.title != parsed.key else title
-                        return self._create(load_catalog, parsed, choice, found, previous).run_id
+                        run = self._create(load_catalog, parsed, choice, found, previous)
+                        # This load counts as the movie's refresh for the next 5 minutes.
+                        load_catalog.accept_refresh(
+                            parsed.key, run.run_id, status="done",
+                            now_ms=self._clock_ms(), min_interval_ms=REFRESH_INTERVAL_MS,
+                        )
+                        return run.run_id
 
                     self._start_load("add", parsed, lock, _finish)
                     return {"state": "loading", "message": "Loading the movie page."}
@@ -809,6 +819,7 @@ def run_picker(
     open_fn: Callable[[str], Any],
     print_fn: Callable[[str], Any] = print,
     poll_s: float = 0.5,
+    add: bool = False,
 ) -> None:
     """Serve until Close, Ctrl+C or 30 idle minutes. The tracker is never touched."""
     server = PickerServer(service)
@@ -816,10 +827,17 @@ def run_picker(
     serving.start()
     try:
         # The token travels only in the fragment, which browsers never send to a server.
-        if open_fn(f"http://127.0.0.1:{server.server_address[1]}/#{server.token}") is False:
-            print_fn("Could not open the default browser.")
-            return
-        print_fn("Picker is open in your browser. Press Close there, or Ctrl+C here, to stop.")
+        url = f"http://127.0.0.1:{server.server_address[1]}/#{server.token}" + ("&add" if add else "")
+        try:
+            opened = open_fn(url) is not False
+        except Exception:  # noqa: BLE001 - any browser failure falls back to the printed address
+            opened = False
+        if opened:
+            print_fn("Picker is open in your browser. Press Close there, or Ctrl+C here, to stop.")
+        else:  # the only time the address with the token is shown; it is never logged
+            print_fn("Could not open the default browser. Open this address by hand (keep it private):")
+            print_fn(url)
+            print_fn("Press Close there, or Ctrl+C here, to stop.")
         while not server.stop_event.wait(poll_s):
             if service.idle_expired():
                 print_fn("Picker closed after 30 minutes without use.")

@@ -178,7 +178,7 @@ def test_edit_pause_resume_via_menu(tmp_path: Path) -> None:
     launcher, io, _ = _make_launcher(
         tmp_path,
         [
-            "3",  # Edit
+            "10",  # Edit in terminal
             "1",  # movie 1
             "SPI Sathyam",  # theatre
             "2D",  # format
@@ -754,7 +754,6 @@ def test_add_movie_backfills_watchlist_for_imported_existing_run(tmp_path: Path)
     launcher, io, _ = _make_launcher(
         tmp_path,
         [
-            "2",  # Add movie
             link,
             "1",  # theatre: PVR Palazzo
             "1",  # format: IMAX 2D
@@ -764,11 +763,10 @@ def test_add_movie_backfills_watchlist_for_imported_existing_run(tmp_path: Path)
             "",   # seat range default
             "",   # seats together default
             "",   # alert style default
-            "0",  # Exit
         ],
         page_loader=fake_loader,
     )
-    assert launcher.run_menu() == tm.EXIT_OK
+    assert launcher.add_movie_action() is not None
     assert loads == 1
     assert f"Added watchlist entry for existing run {imported_run_id}" in io.output
 
@@ -835,7 +833,7 @@ def test_edit_accepts_numbers_and_plan_filters_by_watchlist_entry(tmp_path: Path
     launcher, _io, _ = _make_launcher(
         tmp_path,
         [
-            "3",  # Edit
+            "10",  # Edit in terminal
             "1",  # Movie 1
             "2",  # Choose theatre #2 -> PVR Palazzo (sorted: 1=INOX Phoenix, 2=PVR Palazzo)
             "",   # Keep format
@@ -910,7 +908,7 @@ def test_edit_lists_db_theatres_numbered_even_when_watchlist_had_digit_or_commas
     launcher, io, _ = _make_launcher(
         tmp_path,
         [
-            "3",  # Edit
+            "10",  # Edit in terminal
             "1",  # Movie 1
             "1",  # Pick #1 from DB theatres -> full comma-containing name!
             "", "", "", "", "", "", "",
@@ -978,7 +976,7 @@ def test_edit_shows_available_dates_and_timings_and_accepts_date_numbers(
     launcher, io, _ = _make_launcher(
         tmp_path,
         [
-            "3",  # Edit
+            "10",  # Edit in terminal
             "1",  # Movie 1
             "1",  # Theatre #1
             "1",  # Format #1
@@ -1136,3 +1134,18 @@ def test_add_movie_loads_nothing_during_failure_pause(tmp_path: Path) -> None:
         assert catalog.count_recent_page_loads(BASE_NOW_MS) == 0
     assert loads == []
     assert "paused after repeated load failures until" in io.output
+
+
+def test_menu_add_and_edit_open_the_picker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher, io, _ = _make_launcher(tmp_path, ["2", "3", "0"])
+    opened: list[bool] = []
+    monkeypatch.setattr(tm, "run_picker", lambda _service, **kw: opened.append(kw["add"]))
+    assert launcher.run_menu() == tm.EXIT_OK
+    assert opened == [True, False]
+    assert "10. Edit in terminal" in io.output
+
+
+def test_open_picker_bat_passes_the_picker_flag() -> None:
+    text = (REPO_ROOT / "open_picker.bat").read_text(encoding="utf-8")
+    assert "track_movies.py\" --picker %*" in text
+    assert "open_picker.bat" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")

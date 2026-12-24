@@ -4,12 +4,140 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Seat tracker picker</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <h1>Seat tracker picker</h1>
-  <p id="message">The picker page is not built yet.</p>
-  <button id="close" type="button">Close</button>
+  <section id="locked" class="message-screen" hidden>
+    <h1>Open the picker again</h1>
+    <p>This page no longer has access. Open the picker from the tracker menu or run open_picker.bat.</p>
+  </section>
+  <section id="closed" class="message-screen" hidden>
+    <h1>Picker closed</h1>
+    <p>You can close this tab.</p>
+  </section>
+
+  <div id="app" hidden>
+    <header class="topbar">
+      <h1>Seat tracker picker</h1>
+      <div class="row">
+        <label for="movie" class="sr-only">Movie</label>
+        <select id="movie"></select>
+        <button id="add-open" type="button">Add movie</button>
+        <span id="updated" class="muted"></span>
+        <button id="refresh" type="button">Refresh</button>
+        <button id="close" type="button">Close</button>
+      </div>
+      <p id="global" class="note warn" hidden></p>
+      <p id="load-status" class="note" role="status" hidden></p>
+      <p id="notice" class="note warn" role="alert" hidden></p>
+      <div id="conflict" class="note warn" role="alert" hidden>
+        <p>The saved choices changed somewhere else since this page loaded them. Your changes are still on screen and nothing was overwritten.</p>
+        <div class="row">
+          <button id="conflict-reload" type="button">Reload saved choices</button>
+          <button id="conflict-keep" type="button">Keep my changes and try again</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <div id="movie-view">
+        <div class="content">
+          <div id="date-tabs" class="tabs" role="tablist" aria-label="Show date"></div>
+          <div class="filters">
+            <div id="format-chips" class="row" role="group" aria-label="Show only these formats"></div>
+            <div id="time-chips" class="row" role="group" aria-label="Show only these times of day"></div>
+            <label for="search" class="sr-only">Search theatres</label>
+            <input id="search" type="search" placeholder="Search theatres" autocomplete="off">
+          </div>
+          <div id="date-panel" role="tabpanel">
+            <p id="stale" class="muted" hidden>These times may be out of date.</p>
+            <div id="empty" class="note" hidden>
+              <p id="empty-text"></p>
+              <button id="clear-filters" type="button" hidden>Clear filters</button>
+              <button id="empty-refresh" type="button" hidden>Refresh</button>
+            </div>
+            <div id="theatres"></div>
+          </div>
+          <section id="gone" class="card" hidden>
+            <h2>Not listed now</h2>
+            <ul id="gone-list"></ul>
+          </section>
+        </div>
+
+        <aside>
+          <details id="follow-panel" class="card">
+            <summary id="follow-summary">Follow theatre</summary>
+            <p class="muted">Track every matching show, including ones listed later.</p>
+            <ul id="follow-list"></ul>
+            <form id="follow-form" novalidate>
+              <h3 id="follow-heading">Follow theatre</h3>
+              <fieldset><legend>Theatres</legend><div id="f-theatres" class="checks scroll"></div></fieldset>
+              <fieldset><legend>Formats (none ticked means any)</legend><div id="f-formats" class="checks"></div></fieldset>
+              <fieldset><legend>Days (none ticked means any)</legend><div id="f-weekdays" class="checks"></div></fieldset>
+              <fieldset><legend>Dates (none ticked means any)</legend><div id="f-dates" class="checks"></div></fieldset>
+              <fieldset><legend>Time range (leave empty for any)</legend>
+                <label>From <input id="f-start" type="time"></label>
+                <label>To <input id="f-end" type="time"></label>
+              </fieldset>
+              <p id="follow-error" class="error" role="alert" hidden></p>
+              <div class="row">
+                <button id="follow-submit" type="submit">Add follow</button>
+                <button id="follow-cancel" type="button" hidden>Cancel edit</button>
+              </div>
+            </form>
+            <div class="row any-format">
+              <label for="any-format">Follow this format at any theatre</label>
+              <select id="any-format"></select>
+              <button id="any-format-add" type="button">Follow format</button>
+            </div>
+          </details>
+
+          <details id="seats-panel" class="card">
+            <summary>Seats &amp; alerts</summary>
+            <label>Rows (comma separated) <input id="s-rows" type="text" autocomplete="off"></label>
+            <label>First seat number <input id="s-min" type="number" min="1" max="500" inputmode="numeric"></label>
+            <label>Last seat number <input id="s-max" type="number" min="1" max="500" inputmode="numeric"></label>
+            <label>Seats together <input id="s-together" type="number" min="1" max="20" inputmode="numeric"></label>
+            <label>Alert style
+              <select id="s-alert">
+                <option value="off">Off</option>
+                <option value="silent">Silent</option>
+                <option value="ring">Ring</option>
+              </select>
+            </label>
+          </details>
+        </aside>
+      </div>
+      <p id="no-movies" class="note" hidden>No movies yet. Press Add movie to start.</p>
+    </main>
+
+    <footer id="bar">
+      <div class="bar-text" role="status">
+        <strong id="chosen"></strong>
+        <span id="plan"></span>
+        <div id="plan-details"></div>
+      </div>
+      <div class="bar-actions">
+        <span id="save-state" class="muted"></span>
+        <button id="save" type="button" class="primary">Save</button>
+      </div>
+    </footer>
+
+    <dialog id="add-dialog" aria-labelledby="add-title">
+      <form id="add-form" novalidate>
+        <h2 id="add-title">Add movie</h2>
+        <label for="add-link">District movie link</label>
+        <input id="add-link" type="url" autocomplete="off">
+        <p id="add-message" role="alert"></p>
+        <div id="add-choices" class="checks"></div>
+        <div class="row">
+          <button id="add-submit" type="submit" class="primary">Add</button>
+          <button id="add-cancel" type="button">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
   <script src="/app.js"></script>
 </body>
 </html>

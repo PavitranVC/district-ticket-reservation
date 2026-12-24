@@ -137,6 +137,9 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 # Open the interactive launcher menu (Start, Add movie, Edit, Pause/Resume, Archive, Mode, Viewer)
 .\start_movie_tracker.bat
 
+# Open the browser picker only (also usable while the tracker is running)
+.\open_picker.bat
+
 # Bypass the menu and run supervised scanning directly
 .\start_movie_tracker.bat --run
 
@@ -144,6 +147,7 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 .\.venv\Scripts\python.exe -m src.run_catalog import --source logs\seat_timeline.db --link "https://www.district.in/movies/..." --title "Dune: Part Three"
 ```
 
+- **Picker**: "Add movie" and "Edit" in the menu, or `open_picker.bat`, open a local page (127.0.0.1 only) with date tabs and every theatre, format and time. Tap a time to track it, star a must-have show, follow a theatre or format, set seats and alerts, then Save. "Edit in terminal" (option 10) keeps the old prompts.
 - **Isolation**: Uses a separate Firefox profile (`./ff_profile_multi`) and stores watchlist/settings/catalog/reports in `logs/multi/`.
 - **Shared Lock**: Acquires the exact same exclusive lock file (`logs/seat_tracker.lock`) as `start_seat_tracker.bat`, so both trackers never run simultaneously.
 - **Safety**: Strictly read-only — never selects seats, clicks Proceed, or bypasses CAPTCHAs. Closing the window only interrupts scanning (runs stay in Live and resume with a gap recorded); archiving requires explicit confirmation.

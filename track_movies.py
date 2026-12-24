@@ -2003,9 +2003,9 @@ class MultiMovieLauncher:
             clock_ms=self.clock_ms,
         )
 
-    def open_picker_action(self) -> int:
+    def open_picker_action(self, *, add: bool = False) -> int:
         """Run the local browser picker until it is closed or idle."""
-        run_picker(self.build_picker_service(), open_fn=self.open_fn, print_fn=self.print_fn)
+        run_picker(self.build_picker_service(), open_fn=self.open_fn, print_fn=self.print_fn, add=add)
         return EXIT_OK
 
     def _acquire_tracker_lock(self, lock: ExclusiveFileLock) -> bool:
@@ -2083,6 +2083,7 @@ class MultiMovieLauncher:
             self.print_fn("7. Archive list")
             self.print_fn("8. Change mode")
             self.print_fn("9. Open viewer")
+            self.print_fn("10. Edit in terminal")
             self.print_fn("0. Exit")
             choice = self.input_fn("Select option: ").strip()
 
@@ -2091,9 +2092,9 @@ class MultiMovieLauncher:
                 if rc in {EXIT_LOCKED, EXIT_BLOCKED, EXIT_SIGINT}:
                     return rc
             elif choice == "2":
-                self.add_movie_action()
+                self.open_picker_action(add=True)
             elif choice == "3":
-                self.edit_movie_action()
+                self.open_picker_action()
             elif choice == "4":
                 self.pause_action()
             elif choice == "5":
@@ -2106,11 +2107,13 @@ class MultiMovieLauncher:
                 self.change_mode_action()
             elif choice == "9":
                 self.open_viewer_action()
+            elif choice == "10":
+                self.edit_movie_action()
             elif choice == "0":
                 self.print_fn(f"Exiting. {WINDOW_CLOSE_NOTE}")
                 return EXIT_OK
             else:
-                self.print_fn("Unknown option. Enter a number from 0 to 9.")
+                self.print_fn("Unknown option. Enter a number from 0 to 10.")
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:

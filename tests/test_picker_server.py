@@ -435,6 +435,7 @@ def test_add_new_movie_stopped_and_running(rig: Rig) -> None:
     assert entry.title == "Loaded Title" and entry.picks == () and entry.follows == ()
     assert rig.service.status()["job"]["run_id"] == entry.run_id
     assert rig.service.add({"link": NEW_LINK}) == {"state": "selected", "run_id": entry.run_id}
+    assert rig.service.refresh({"run_id": entry.run_id})["state"] == "too_soon"  # adding loaded the page
 
     lock = tm.ExclusiveFileLock(rig.paths.lock_path)
     assert lock.acquire()
@@ -627,3 +628,13 @@ def test_menu_save_survives_a_busy_watchlist_lock(
         assert rig.launcher._upsert_watchlist_entry(rig.entry) is False
     assert any("Nothing was saved" in line for line in printed)
     assert rig.paths.watchlist_path.read_bytes() == before
+
+
+def test_a_started_show_cannot_be_newly_starred(rig: Rig) -> None:
+    follows = [{"theatres": [PALAZZO]}]
+    with pytest.raises(PickerError, match="already started"):
+        rig.service.save(rig.body(picks=[], skips=[], follows=follows, must_have_show="old"))
+    rig.service.save(rig.body(picks=[], skips=[], follows=follows, must_have_show="sat-p"))
+    rig.clock.advance_ms(5 * 24 * 60 * MIN)
+    rig.service.save(rig.body(wanted_rows=["K"]))  # an existing star may stay after its show starts
+    assert load_watchlist(rig.paths.watchlist_path)[0].must_have_show == "sat-p"
