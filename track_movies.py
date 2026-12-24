@@ -41,11 +41,13 @@ from src.multi_sweep import (
     MultiStepResult,
     MultiSweepRunner,
     DateGotoGate,
+    _effective_caps,
     page_load_wait_ms,
     read_all_show_listings,
 )
 from src.multi_sweep import matches_watchlist_entry
 from src.multi_viewer import DEFAULT_REPORT_DIR, MultiViewer
+from src.picker_server import PickerService, run_picker
 from src.pattern_tracker import (
     IST,
     _CaptchaBlockError,
@@ -86,6 +88,8 @@ from src.watchlist import (
     load_watchlist,
     parse_movie_link,
     save_watchlist,
+    WatchlistLockError,
+    watchlist_lock,
 )
 
 
@@ -1088,16 +1092,20 @@ class MultiMovieLauncher:
             self.sleep_fn(wait_ms / 1000.0)
             now_ms = self.clock_ms()
 
+        # Half speed applies here too in the 24h after a block.
+        seat_cap, total_cap, _scale, _half = _effective_caps(catalog.get_global_block_state(), now_ms)
         load_id = catalog.reserve_page_load(
             None,
             kind="movie_page",
             now_ms=now_ms,
+            max_seat_reads_per_hour=seat_cap,
+            max_total_loads_per_hour=total_cap,
             note=parsed.key,
         )
         if load_id is None:
             self.print_fn(
                 "Cannot load movie page right now: hourly page-load budget reached "
-                f"({MAX_TOTAL_PAGE_LOADS_PER_HOUR}/hr limit)."
+                f"({total_cap}/hr limit)."
             )
             return None
 
@@ -1122,6 +1130,7 @@ class MultiMovieLauncher:
             catalog.update_page_load_outcome(load_id, outcome="ok", status_code=200)
             info = _coerce_page_info(raw_info, fallback_title=parsed.key)
             _save(info.listing)
+            catalog.record_load_success()
             return info
         except _CaptchaBlockError as exc:
             _save(getattr(exc, "partial_listing", None))
@@ -1141,6 +1150,7 @@ class MultiMovieLauncher:
         except Exception as exc:  # noqa: BLE001
             catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
             _save(getattr(exc, "partial_listing", None))
+            catalog.record_load_failure(now_ms)  # 3 in a row pause all loads
             self.print_fn(f"Failed to load movie page: {exc}")
             return None
 
@@ -1382,19 +1392,28 @@ class MultiMovieLauncher:
             "alert_style": alert_style,
         }
 
-    def _upsert_watchlist_entry(self, entry: WatchlistEntry) -> None:
-        entries = load_watchlist(self.paths.watchlist_path)
-        replaced = False
-        updated: list[WatchlistEntry] = []
-        for item in entries:
-            if item.key == entry.key or item.run_id == entry.run_id:
+    def _upsert_watchlist_entry(self, entry: WatchlistEntry) -> bool:
+        """Save a newly set up entry, unless one for this run appeared meanwhile."""
+        try:
+            return self._upsert_locked(entry)
+        except WatchlistLockError as exc:
+            self.print_fn(f"Nothing was saved: {exc}")
+            return False
+
+    def _upsert_locked(self, entry: WatchlistEntry) -> bool:
+        with watchlist_lock(self.paths.watchlist_path):
+            entries = load_watchlist(self.paths.watchlist_path)
+            if any(item.run_id == entry.run_id for item in entries):
+                self.print_fn(
+                    f"'{entry.title}' was set up elsewhere while you were answering; "
+                    "that entry was kept and your answers were not saved."
+                )
+                return False
+            updated = [entry if item.key == entry.key else item for item in entries]
+            if not any(item.key == entry.key for item in entries):
                 updated.append(entry)
-                replaced = True
-            else:
-                updated.append(item)
-        if not replaced:
-            updated.append(entry)
-        save_watchlist(updated, self.paths.watchlist_path)
+            save_watchlist(updated, self.paths.watchlist_path)
+        return True
 
     def _create_new_release_from_link(
         self,
@@ -1461,8 +1480,8 @@ class MultiMovieLauncher:
             seats_together=prefs["seats_together"],
             alert_style=prefs["alert_style"],
         )
-        self._upsert_watchlist_entry(entry)
-        self.print_fn(f"Saved movie '{entry.title}' as run {new_run.run_id}.")
+        if self._upsert_watchlist_entry(entry):
+            self.print_fn(f"Saved movie '{entry.title}' as run {new_run.run_id}.")
         return new_run
 
     def add_movie_action(self) -> RunRecord | None:
@@ -1515,8 +1534,8 @@ class MultiMovieLauncher:
                     seats_together=prefs["seats_together"],
                     alert_style=prefs["alert_style"],
                 )
-                self._upsert_watchlist_entry(entry)
-                self.print_fn(f"Added watchlist entry for existing run {run.run_id}.")
+                if self._upsert_watchlist_entry(entry):
+                    self.print_fn(f"Added watchlist entry for existing run {run.run_id}.")
                 return run
 
             if decision.action == "prompt_archived" and decision.archived_runs:
@@ -1727,8 +1746,25 @@ class MultiMovieLauncher:
         except WatchlistError as exc:
             self.print_fn(f"Not saved: {exc}")
             return None
-        entries[int(pick) - 1] = updated
-        save_watchlist(entries, self.paths.watchlist_path)
+        try:
+            return self._save_edit(existing, updated)
+        except WatchlistLockError as exc:
+            self.print_fn(f"Nothing was saved: {exc}")
+            return None
+
+    def _save_edit(self, existing: WatchlistEntry, updated: WatchlistEntry) -> WatchlistEntry | None:
+        # Prompts can take minutes, so the lock is taken only now and the file re-read.
+        with watchlist_lock(self.paths.watchlist_path):
+            current = load_watchlist(self.paths.watchlist_path)
+            position = next((i for i, e in enumerate(current) if e.run_id == existing.run_id), None)
+            if position is None or current[position] != existing:
+                self.print_fn(
+                    f"Not saved: '{existing.title}' was changed elsewhere while you were editing. "
+                    "Nothing was overwritten; edit it again."
+                )
+                return None
+            current[position] = updated
+            save_watchlist(current, self.paths.watchlist_path)
         self.print_fn(f"Updated settings for '{updated.title}' [{updated.run_id}].")
         return updated
 
@@ -1805,8 +1841,11 @@ class MultiMovieLauncher:
 
             viewer = self._build_viewer(catalog)
             lock = ExclusiveFileLock(self.paths.lock_path)
-            if not lock.acquire():
-                self.print_fn("Cannot archive while a sweep is running. Stop the tracker first.")
+            if not self._acquire_tracker_lock(lock):
+                self.print_fn(
+                    "Cannot archive while a sweep is running or the picker is loading a page. "
+                    "Stop the tracker first."
+                )
                 return None
             try:
                 archived = catalog.archive_run(
@@ -1919,15 +1958,24 @@ class MultiMovieLauncher:
 
     def compute_start_plan(self) -> tuple[ScanPlan, list[WatchlistEntry]]:
         """Compute the pre-start ScanPlan for current ACTIVE runs and persisted mode."""
+        return self.build_plan(load_watchlist(self.paths.watchlist_path))
+
+    def build_plan(
+        self,
+        all_entries: Sequence[WatchlistEntry],
+        *,
+        include_run_id: str | None = None,
+    ) -> tuple[ScanPlan, list[WatchlistEntry]]:
+        """Plan ACTIVE runs (plus ``include_run_id``) without saving or loading anything."""
         mode = self._current_mode()
-        all_entries = load_watchlist(self.paths.watchlist_path)
         entries_by_run = {e.run_id: e for e in all_entries}
         now_ms = self.clock_ms()
         with self._open_catalog() as catalog:
             active_runs = [
                 r
                 for r in catalog.list_live_runs()
-                if r.user_choice == USER_CHOICE_ACTIVE and r.run_id in entries_by_run
+                if (r.user_choice == USER_CHOICE_ACTIVE or r.run_id == include_run_id)
+                and r.run_id in entries_by_run
             ]
             active_entries = [entries_by_run[r.run_id] for r in active_runs]
             if self.shows_provider is not None:
@@ -1938,6 +1986,36 @@ class MultiMovieLauncher:
                 )
         plan = plan_scans(active_entries, planned_shows, mode, now_ms=now_ms)
         return plan, active_entries
+
+    def build_picker_service(self) -> PickerService:
+        return PickerService(
+            open_catalog=self._open_catalog,
+            watchlist_path=self.paths.watchlist_path,
+            lock_factory=lambda: ExclusiveFileLock(self.paths.lock_path),
+            load_page=self._load_counted_movie_page,
+            build_plan=self.build_plan,
+            default_settings={
+                "wanted_rows": list(_DEFAULT_WANTED_ROWS),
+                "seat_number_range": dict(_DEFAULT_SEAT_RANGE),
+                "seats_together": 1,
+                "alert_style": _DEFAULT_ALERT_STYLE,
+            },
+            clock_ms=self.clock_ms,
+        )
+
+    def open_picker_action(self) -> int:
+        """Run the local browser picker until it is closed or idle."""
+        run_picker(self.build_picker_service(), open_fn=self.open_fn, print_fn=self.print_fn)
+        return EXIT_OK
+
+    def _acquire_tracker_lock(self, lock: ExclusiveFileLock) -> bool:
+        """Retry briefly: the picker's status check holds the lock for an instant."""
+        for attempt in range(5):
+            if attempt:
+                self.sleep_fn(0.4)
+            if lock.acquire():
+                return True
+        return False
 
     def start_action(self, *, require_confirmation: bool = True) -> int:
         """Run pre-start plan check, acquire shared lock, and supervise sweep."""
@@ -1959,9 +2037,10 @@ class MultiMovieLauncher:
                 return EXIT_OK
 
         lock = ExclusiveFileLock(self.paths.lock_path)
-        if not lock.acquire():
+        if not self._acquire_tracker_lock(lock):
             self.print_fn(
-                f"Another tracker is already running (lock held: {self.paths.lock_path}). "
+                f"Another tracker is already running, or the picker is loading a page "
+                f"(lock held: {self.paths.lock_path}). "
                 "Exiting cleanly without loading any page."
             )
             return EXIT_LOCKED
@@ -2048,6 +2127,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Internal single sweep worker invoked by supervisor (expects parent lock).",
     )
+    parser.add_argument("--picker", action="store_true", help="Open the local browser picker.")
     parser.add_argument("--mode", default=None, help="Scan mode override (more_snapshots/balanced/more_movies).")
     parser.add_argument("--watchlist", default=str(DEFAULT_WATCHLIST_PATH))
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
@@ -2089,6 +2169,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         headless=args.headless,
         once=args.once,
     )
+    if args.picker:
+        return launcher.open_picker_action()
     if args.run_direct:
         return launcher.start_action(require_confirmation=False)
     return launcher.run_menu()

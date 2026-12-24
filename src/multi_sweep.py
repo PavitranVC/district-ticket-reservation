@@ -1084,6 +1084,16 @@ class MultiSweepRunner:
             reason="heartbeat_timeout",
         )
 
+        # Refresh requests from the picker; a paused or archived movie can never serve one.
+        queued = self.catalog.get_queued_refreshes()
+        for run_id, movie_key in list(queued.items()):
+            queued_run = self.catalog.get_run(run_id)
+            if queued_run is None or queued_run.user_choice != USER_CHOICE_ACTIVE:
+                self.catalog.set_refresh_status(
+                    movie_key, "failed", now_ms=ts_ms, message="The movie is paused or archived."
+                )
+                del queued[run_id]
+
         # 3) Gather ACTIVE runs only (PAUSED and ARCHIVED are excluded).
         active_pairs = self._active_runs_and_entries()
         if not active_pairs:
@@ -1118,8 +1128,14 @@ class MultiSweepRunner:
         # 5) Movie-page refresh phase: stalest-first across ACTIVE runs in mode window.
         movie_refresh_interval_ms = int(DEFAULT_MOVIE_REFRESH_INTERVAL_MS * interval_scale)
         movie_candidates: list[tuple[int, int, RunRecord, WatchlistEntry]] = []
-        for idx, (run, entry) in enumerate(window_pairs):
+        # A requested refresh is served even outside the rotation window, and first.
+        window_ids = {run.run_id for run, _entry in window_pairs}
+        requested = [p for p in active_pairs if p[0].run_id in queued and p[0].run_id not in window_ids]
+        for idx, (run, entry) in enumerate([*window_pairs, *requested]):
             if ts_ms < self.catalog.get_movie_retry_after_ms(run.run_id):
+                continue
+            if run.run_id in queued:
+                movie_candidates.append((-1, idx, run, entry))
                 continue
             last_ref = self._last_movie_refresh_ms(run.run_id)
             if last_ref is None:
@@ -1168,6 +1184,10 @@ class MultiSweepRunner:
                     load_id, outcome="blocked", status_code=exc.http_status, note=exc.reason
                 )
                 self._record_failed_listing(run, entry, exc, load_ms)
+                if run.run_id in queued:
+                    self.catalog.set_refresh_status(
+                        entry.key, "failed", now_ms=self._now(), message="District blocked the page."
+                    )
                 return await self._handle_global_block(run_id=run.run_id, exc=exc, now_ms=self._now())
             except (asyncio.CancelledError, KeyboardInterrupt):
                 self.catalog.update_page_load_outcome(load_id, outcome="cancelled")
@@ -1176,6 +1196,10 @@ class MultiSweepRunner:
                 self._last_load_ms = self._now()
                 self.catalog.update_page_load_outcome(load_id, outcome="failed", note=type(exc).__name__)
                 self._record_failed_listing(run, entry, exc, load_ms)
+                if run.run_id in queued:
+                    self.catalog.set_refresh_status(
+                        entry.key, "failed", now_ms=self._now(), message="The page load failed."
+                    )
                 if is_browser_closed_error(exc):
                     return await self._handle_browser_crash(exc, self._now())
                 had_partial_failure = True
@@ -1193,9 +1217,13 @@ class MultiSweepRunner:
             baseline = self.catalog.is_new_show_baseline(run, load_ms, self.heartbeat_timeout_ms)
             self._record_listing(run, entry, listing, load_ms, baseline=baseline)
             self._load_listing_into_memory(run, entry, load_ms)
+            if run.run_id in queued:
+                self.catalog.set_refresh_status(entry.key, "done", now_ms=self._now())
 
             saved = self.discovered_shows_by_run.get(run.run_id, (load_ms, []))[1]
             tracked = [s for s in saved if matches_watchlist_entry(s, entry)]
+            if not entry.picks and not entry.follows:
+                tracked = saved  # nothing chosen yet: a movie with upcoming shows is not empty
             if not listing.all_visible_known and not listing.shows:
                 tracked = []  # no dates on the page: still counts as an empty scan
             upcoming_shows = [

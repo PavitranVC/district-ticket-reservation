@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from datetime import date
+import hashlib
 import json
 import logging
 import os
@@ -723,6 +725,56 @@ def _backup_old_format(target: Path) -> None:
             handle.write(raw)
     except FileExistsError:
         pass
+
+
+class WatchlistLockError(WatchlistError):
+    """Raised when another writer holds the watchlist lock for too long."""
+
+
+@contextlib.contextmanager
+def watchlist_lock(path: str | Path = DEFAULT_WATCHLIST_PATH, *, timeout_s: float = 5.0):
+    """Exclusive lock for load-change-save; the OS drops it if the process dies.
+
+    Not re-entrant, and separate from the tracker lock. Never hold it across a prompt.
+    """
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target.with_name(target.name + ".lock"), "a+b") as handle:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                _lock_first_byte(handle, True)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise WatchlistLockError("The watchlist is busy; try again.") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _lock_first_byte(handle, False)
+
+
+def _lock_first_byte(handle: Any, lock: bool) -> None:
+    if os.name == "nt":
+        import msvcrt  # noqa: PLC0415
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl  # noqa: PLC0415
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB if lock else fcntl.LOCK_UN)
+
+
+def read_watchlist_versioned(path: str | Path) -> tuple[str, list[WatchlistEntry]]:
+    """Entries plus a hash of the exact bytes they were read from."""
+    target = Path(path)
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return "absent", []
+    return hashlib.sha256(raw).hexdigest(), _parse_watchlist(raw, target)
 
 
 class WatchlistWatcher:

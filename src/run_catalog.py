@@ -638,6 +638,15 @@ class RunCatalog:
                     PRIMARY KEY (movie_key, show_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS refresh_requests (
+                    movie_key       TEXT PRIMARY KEY,
+                    run_id          TEXT NOT NULL,
+                    requested_at_ms INTEGER NOT NULL,
+                    status          TEXT NOT NULL,
+                    finished_at_ms  INTEGER,
+                    message         TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS listed_dates (
                     movie_key    TEXT NOT NULL,
                     show_date    TEXT NOT NULL,
@@ -857,6 +866,53 @@ class RunCatalog:
 
     def set_full_listing_done(self, run_id: str) -> None:
         self._set_scan_state(run_id, listing_done=1)
+
+    # ------------------------------------------------------------------
+    # Refresh requests from the local picker (one row per movie)
+    # ------------------------------------------------------------------
+
+    def accept_refresh(
+        self, movie_key: str, run_id: str, *, status: str, now_ms: int, min_interval_ms: int
+    ) -> bool:
+        """Atomically record a request, refusing one within ``min_interval_ms`` of the last."""
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = self._conn.execute(
+                "SELECT requested_at_ms FROM refresh_requests WHERE movie_key = ?", (movie_key,)
+            ).fetchone()
+            if row is not None and now_ms - int(row["requested_at_ms"]) < min_interval_ms:
+                self._conn.execute("ROLLBACK;")
+                return False
+            self._conn.execute(
+                "INSERT OR REPLACE INTO refresh_requests VALUES (?, ?, ?, ?, NULL, '')",
+                (movie_key, run_id, int(now_ms), status),
+            )
+            self._conn.execute("COMMIT;")
+            return True
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
+    def get_refresh(self, movie_key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM refresh_requests WHERE movie_key = ?", (movie_key,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def get_queued_refreshes(self) -> dict[str, str]:
+        """``{run_id: movie_key}`` for requests the worker still has to serve."""
+        rows = self._conn.execute(
+            "SELECT run_id, movie_key FROM refresh_requests WHERE status = 'queued'"
+        ).fetchall()
+        return {r["run_id"]: r["movie_key"] for r in rows}
+
+    def set_refresh_status(self, movie_key: str, status: str, *, now_ms: int, message: str = "") -> None:
+        finished = int(now_ms) if status in {"done", "failed"} else None
+        with self._conn:
+            self._conn.execute(
+                "UPDATE refresh_requests SET status = ?, finished_at_ms = ?, message = ? WHERE movie_key = ?",
+                (status, finished, message, movie_key),
+            )
 
     def get_movie_retry_after_ms(self, run_id: str) -> int:
         state = self._get_scan_state(run_id)
