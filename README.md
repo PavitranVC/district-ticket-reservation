@@ -150,7 +150,9 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 .\.venv\Scripts\python.exe -m src.run_catalog import --source logs\seat_timeline.db --link "https://www.district.in/movies/..." --title "Dune: Part Three"
 ```
 
-- **Desktop app**: `open_app.bat` opens its own Firefox window (installed Firefox, separate profile in `logs/multi/app_profile`). Closing the window stops the tracker cleanly; minimise it to keep tracking. The terminal menu still works, but only one tracker can run at a time.
+- **Desktop app**: `open_app.bat` opens its own Firefox window (installed Firefox, separate profile in `logs/multi/app_profile`). Closing the window frees its memory and tracking goes on; the icon near the clock opens it again, starts or stops tracking, or quits. The terminal menu still works, but only one tracker can run at a time. `scripts/create_desktop_shortcut.ps1` puts a shortcut on the desktop.
+- **Connections screen**: pair the phone, choose backup alerts (saved encrypted in `logs/alerts.vault`), run the WhatsApp bridge, and open the District window (a separate Firefox with `firefox-extension/` loaded; uBlock Origin is installed there by you from Mozilla's page).
+- **Phone app**: shows the same movies, controls and show picker. It sends small encrypted requests over ntfy and this PC does the work, so the PC app must be open. At most 150 answers a day are sent, to leave room for alerts.
 - **Picker**: "Add movie" and "Edit" in the menu, or `open_picker.bat`, open a local page (127.0.0.1 only) with date tabs and every theatre, format and time. Tap a time to track it, star a must-have show, follow a theatre or format, set seats and alerts, then Save. "Edit in terminal" (option 10) keeps the old prompts.
 - **Isolation**: Uses a separate Firefox profile (`./ff_profile_multi`) and stores watchlist/settings/catalog/reports in `logs/multi/`.
 - **Shared Lock**: Acquires the exact same exclusive lock file (`logs/seat_tracker.lock`) as `start_seat_tracker.bat`, so both trackers never run simultaneously.

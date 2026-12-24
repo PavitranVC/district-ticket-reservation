@@ -9,6 +9,8 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 | Firefox Extension (Primary) | `firefox-extension/` | Firefox 128+ MV2 | `.agent/EXTENSION_SCORER.md` |
 | Android Sunlight Alarm | `android-alarm/` (`SeatTimelineStore.kt`, `SeatTrendsActivity.kt`) | Android 8–15 (`targetSdk=35`, Moto G54 5G) | `.agent/ANDROID_MOTO_G54.md` |
 | Python Beta Bot & Tracker | `src/` (`seat_timeline.py`, `local_vault.py`), `native_host/sync_host.py`, `scripts/register_native_host.ps1`, `main.py`, `track_pattern.py`, `pair_phone.py` | Python 3.12 `.venv` + Playwright Firefox | `.agent/ARCHITECTURE.md` |
+| Desktop App | `seat_app.py`, `src/app_server.py`, `src/app_page/`, `src/tray.py`, `src/connections.py`, `src/district_window.py` | Python 3.12 + installed Firefox | `README.md` section 7 |
+| Phone Control Link | `src/phone_link.py` <-> `AppLink.kt`, `ControlActivity.kt` (channels `app-request` / `app-reply`, v2 envelope unchanged) | ntfy | `README.md` section 7 |
 | Local WhatsApp Bridge | `whatsapp-bridge/` | Node.js + `@whiskeysockets/baileys` (`127.0.0.1:8787`) | `.agent/ARCHITECTURE.md` |
 | Cross-Platform Crypto/Pairing | `CryptoAuth.kt`, `crypto_auth.js`, `crypto_auth.py` | Zero-dep / `cryptography` | `.agent/CRYPTO_PAIRING.md` |
 
@@ -21,7 +23,7 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 
 ## 3. Verification Commands (Run After Any Edit)
 ```powershell
-# Python Beta Bot & Pattern Tracker (expected: 156 passed)
+# Python Beta Bot & Pattern Tracker (expected: 461 passed)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Firefox Extension (expected: 92 passed, 0 lint errors)
@@ -30,7 +32,7 @@ Push-Location firefox-extension; npm test; npm run lint; npm run build; Pop-Loca
 # WhatsApp Bridge (expected: 13 passed)
 Push-Location whatsapp-bridge; npm test; Pop-Location
 
-# Android App (expected: 96 passed, 0 lint errors)
+# Android App (expected: 105 passed, 0 lint errors)
 Push-Location android-alarm; .\gradlew.bat testDebugUnitTest assembleDebug lintDebug --no-daemon; Pop-Location
 ```
 

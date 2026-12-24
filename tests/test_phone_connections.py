@@ -193,6 +193,23 @@ def test_link_connects_answers_and_waits_for_pairing(rig: AppRig, phone: Phone) 
     assert seen[:2] == [f"GET /{TOPIC}-app/json", f"POST /{TOPIC}-app-out"] and link.last_request_ms
 
 
+def test_phone_gets_every_field_its_screens_read(rig: AppRig, phone: Phone) -> None:  # noqa: F811
+    """Keep in step with ControlActivity.kt, which cannot be run in these tests."""
+    _status, home = phone.ask("home")
+    assert {"tracker", "plan", "loads", "live", "archived", "modes", "mode"} <= home.keys()
+    assert {"blocked_until_ms", "paused_until_ms"} <= home.keys()
+    assert "state" in home["tracker"] and {"status", "show_count"} <= home["plan"].keys()
+    assert {"seat_reads", "seat_cap", "total", "total_cap"} <= home["loads"].keys()
+    assert {"run_id", "title", "city", "choice", "last_scan_ms"} <= home["live"][0].keys()
+    assert {"slug", "name", "shows"} <= home["modes"][0].keys()
+    archived = phone.ask("run", {"run_id": rig.run.run_id, "action": "archive"})[1]["archived"]
+    assert {"run_id", "title"} <= archived[0].keys()
+    phone.ask("run", {"run_id": rig.run.run_id, "action": "continue"})
+    _status, shows = phone.ask("shows", {"run_id": rig.run.run_id})
+    assert {"run_id", "title", "date", "dates", "theatres", "formats", "shows"} <= shows.keys()
+    assert len(shows["dates"][0]) == 2 and [type(v) for v in shows["shows"][0]] == [str, int, int, str, int]
+
+
 # -- alerts and pairing --------------------------------------------------
 
 
