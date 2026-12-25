@@ -4,6 +4,8 @@ A low-latency, production-grade Playwright (Firefox persistent profile) ticket m
 
 ---
 
+Start here: [HANDOFF.md](HANDOFF.md) explains daily use, setup on a new PC, and the current state of the project.
+
 ## Key Features
 
 - **Isolated Persistent Firefox Session (`./ff_profile`)**: Uses `playwright.async_api` `firefox.launch_persistent_context` so your District OTP login persists across runs without touching your daily Firefox browser.
@@ -39,8 +41,8 @@ python -m venv .venv
 ## 2. Configure Your Private `ntfy.sh` Topic & Phone Alarm
 
 1. Pick a private, hard-to-guess topic name (e.g., `district-palazzo-dune3-9482`).
-2. Update `"ntfy_topic"` in [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) and [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) (or set `$env:DISTRICT_NTFY_TOPIC="your-topic"`).
-3. Install and configure the native Android Sunlight Alarm app in [android-alarm/](file:///c:/Projects/Ticket-Reservation/android-alarm/) (see [AGENTS.md](file:///c:/Projects/Ticket-Reservation/AGENTS.md)) for a **silent**, **100% brightness**, **full-screen sunlight yellow/orange overlay** with **heavy vibration**.
+2. Update `"ntfy_topic"` in [config.prod.json](config.prod.json) and [config.demo.json](config.demo.json) (or set `$env:DISTRICT_NTFY_TOPIC="your-topic"`).
+3. Install and configure the native Android Sunlight Alarm app in [android-alarm/](android-alarm/) (see [AGENTS.md](AGENTS.md)) for a **silent**, **100% brightness**, **full-screen sunlight yellow/orange overlay** with **heavy vibration**.
 4. Test your phone alarm immediately:
    ```powershell
    .\.venv\Scripts\python.exe main.py --mode demo --test-ntfy
@@ -108,7 +110,7 @@ The bot discovers the live show at PVR Palazzo, selects the highest-scoring avai
 
 ## 6. IMAX Release Pattern Tracker (`track_pattern.py`)
 
-Use [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) to log when **PVR Palazzo (`IMAX 2D`)** and other Chennai theatres open new dates, measure booking fill velocity, predict when **Dec 27** will drop, and output tuned bot/extension settings.
+Use [track_pattern.py](track_pattern.py) to log when **PVR Palazzo (`IMAX 2D`)** and other Chennai theatres open new dates, measure booking fill velocity, predict when **Dec 27** will drop, and output tuned bot/extension settings.
 
 ```powershell
 # Capture 1 baseline snapshot headlessly
@@ -131,7 +133,7 @@ Use [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) 
 
 ## 7. Multi-Movie Seat Tracker (`start_movie_tracker.bat` / `track_movies.py`)
 
-Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie_tracker.bat) (thin wrapper forwarding args to [track_movies.py](file:///c:/Projects/Ticket-Reservation/track_movies.py)) to manage multiple District movies safely with shared hourly page-load limits (`36` seat reads/hr, `60` total page loads/hr), separate per-release SQLite databases under `logs/multi/`, and a static offline viewer at `logs/multi/report/index.html`.
+Use [start_movie_tracker.bat](start_movie_tracker.bat) (thin wrapper forwarding args to [track_movies.py](track_movies.py)) to manage multiple District movies safely with shared hourly page-load limits (`36` seat reads/hr, `60` total page loads/hr), separate per-release SQLite databases under `logs/multi/`, and a static offline viewer at `logs/multi/report/index.html`.
 
 ```powershell
 # Desktop app: tracker controls, picker and seat history in one Firefox window
@@ -154,7 +156,7 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 - **Connections screen**: pair the phone, choose backup alerts (saved encrypted in `logs/alerts.vault`), run the WhatsApp bridge, and open the District window (a separate Firefox with `firefox-extension/` loaded; uBlock Origin is installed there by you from Mozilla's page).
 - **Stars**: star up to 4 shows per movie to take more snapshots of just those. A starred show is read about every 3 to 10 minutes, also days before it starts, and other shows give way (at most 30 minutes apart in the last day). The hourly limits of 36 seat reads and 60 page loads stay the same, so fewer stars means more snapshots for each.
 - **Phone app**: shows the same movies, controls and show picker. It sends small encrypted requests over ntfy and this PC does the work, so the PC app must be open. At most 150 answers a day are sent, to leave room for alerts.
-- **Picker**: "Add movie" and "Edit" in the menu, or `open_picker.bat`, open a local page (127.0.0.1 only) with date tabs and every theatre, format and time. Tap a time to track it, star a must-have show, follow a theatre or format, set seats and alerts, then Save. "Edit in terminal" (option 10) keeps the old prompts.
+- **Picker**: "Add movie" and "Edit" in the menu, or `open_picker.bat`, open a local page (127.0.0.1 only) with date tabs and every theatre, format and time. Tap a time to track it, star the shows that matter most, follow a theatre or format, set seats and alerts, then Save. "Edit in terminal" (option 10) keeps the old prompts.
 - **Isolation**: Uses a separate Firefox profile (`./ff_profile_multi`) and stores watchlist/settings/catalog/reports in `logs/multi/`.
 - **Shared Lock**: Acquires the exact same exclusive lock file (`logs/seat_tracker.lock`) as `start_seat_tracker.bat`, so both trackers never run simultaneously.
 - **Safety**: Strictly read-only — never selects seats, clicks Proceed, or bypasses CAPTCHAs. Closing the window only interrupts scanning (runs stay in Live and resume with a gap recorded); archiving requires explicit confirmation.
@@ -171,16 +173,16 @@ Use [start_movie_tracker.bat](file:///c:/Projects/Ticket-Reservation/start_movie
 
 ## Project Structure
 
-- [main.py](file:///c:/Projects/Ticket-Reservation/main.py) — Unified CLI entry point (`--mode prod|demo`, `--login`, `--dry-run`, `--test-ntfy`)
-- [track_pattern.py](file:///c:/Projects/Ticket-Reservation/track_pattern.py) — Stealthy CLI for IMAX release pattern tracking, velocity logging, and Dec 27 drop prediction
-- [setup_login.py](file:///c:/Projects/Ticket-Reservation/setup_login.py) — Standalone login helper delegating to `--login`
-- [config.prod.json](file:///c:/Projects/Ticket-Reservation/config.prod.json) — Production target (Dune 3, Chennai, PVR Palazzo, IMAX 2D, Dec 27, 1:05 PM)
-- [config.demo.json](file:///c:/Projects/Ticket-Reservation/config.demo.json) — Live Demo target (Dune: Part Three, PVR Palazzo, IMAX 2D, Dec 20, 11:00 PM)
-- [src/config.py](file:///c:/Projects/Ticket-Reservation/src/config.py) — Typed configuration dataclasses, validation, and env/CLI overrides
-- [src/matcher.py](file:///c:/Projects/Ticket-Reservation/src/matcher.py) — Movie alias, strict theatre, strict format, date, and showtime window matching
-- [src/seat_scorer.py](file:///c:/Projects/Ticket-Reservation/src/seat_scorer.py) — Single-pass DOM seat extractor + anti-parallelogram scoring engine
-- [src/notifier.py](file:///c:/Projects/Ticket-Reservation/src/notifier.py) — Async `httpx` `ntfy.sh` alert builder and sender
-- [src/district_bot.py](file:///c:/Projects/Ticket-Reservation/src/district_bot.py) — Playwright Firefox persistent-context automation & polling engine
-- [src/pattern_tracker.py](file:///c:/Projects/Ticket-Reservation/src/pattern_tracker.py) — Release pattern snapshot summarizer, diff engine, velocity analyzer, Dec 27 predictor, and settings recommender
-- [src/logging_utils.py](file:///c:/Projects/Ticket-Reservation/src/logging_utils.py) — Millisecond-precision file and console logging
-- [tests/](file:///c:/Projects/Ticket-Reservation/tests) — Unit and Playwright DOM integration test suites
+- [main.py](main.py) — Unified CLI entry point (`--mode prod|demo`, `--login`, `--dry-run`, `--test-ntfy`)
+- [track_pattern.py](track_pattern.py) — Stealthy CLI for IMAX release pattern tracking, velocity logging, and Dec 27 drop prediction
+- [setup_login.py](setup_login.py) — Standalone login helper delegating to `--login`
+- [config.prod.json](config.prod.json) — Production target (Dune 3, Chennai, PVR Palazzo, IMAX 2D, Dec 27, 1:05 PM)
+- [config.demo.json](config.demo.json) — Live Demo target (Dune: Part Three, PVR Palazzo, IMAX 2D, Dec 20, 11:00 PM)
+- [src/config.py](src/config.py) — Typed configuration dataclasses, validation, and env/CLI overrides
+- [src/matcher.py](src/matcher.py) — Movie alias, strict theatre, strict format, date, and showtime window matching
+- [src/seat_scorer.py](src/seat_scorer.py) — Single-pass DOM seat extractor + anti-parallelogram scoring engine
+- [src/notifier.py](src/notifier.py) — Async `httpx` `ntfy.sh` alert builder and sender
+- [src/district_bot.py](src/district_bot.py) — Playwright Firefox persistent-context automation & polling engine
+- [src/pattern_tracker.py](src/pattern_tracker.py) — Release pattern snapshot summarizer, diff engine, velocity analyzer, Dec 27 predictor, and settings recommender
+- [src/logging_utils.py](src/logging_utils.py) — Millisecond-precision file and console logging
+- [tests/](tests) — Unit and Playwright DOM integration test suites
