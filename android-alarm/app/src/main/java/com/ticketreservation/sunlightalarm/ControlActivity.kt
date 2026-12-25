@@ -22,6 +22,7 @@ import android.widget.TextView
 import androidx.activity.addCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -155,6 +156,31 @@ class ControlActivity : AppCompatActivity() {
         taps.clear()
         shows = it
         scroll.scrollTo(0, 0)
+    }
+
+    private fun refreshShows(runId: String) =
+        ask("refresh", JSONObject().put("run_id", runId), "Asking the PC\u2026") { answer ->
+            if (answer.optString("state") !in LOADING) return@ask say(answer.optString("message"), MUTED)
+            shows?.put("refresh", answer.optString("state"))
+            say("The PC is loading the shows.", MUTED)
+            checkAgain(runId, triesLeft = 5)
+        }
+
+    /** Looks for the new list a few times, only while this screen is open and nothing is unsaved. */
+    private fun checkAgain(runId: String, triesLeft: Int) {
+        content.postDelayed({
+            val current = shows
+            val here = showing == "shows" && current?.optString("run_id") == runId && taps.count == 0
+            if (!here || busy || current == null || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@postDelayed
+            val before = current.optString("date").ifEmpty { null }
+            ask("shows", JSONObject().put("run_id", runId).apply { if (before != null) put("date", before) }, "Getting shows\u2026") {
+                shows = it
+                if (it.optString("refresh") !in LOADING) return@ask
+                if (triesLeft > 1) return@ask checkAgain(runId, triesLeft - 1)
+                it.put("refresh", "")
+                say("The PC is still loading. Try again in a few minutes.", MUTED)
+            }
+        }, CHECK_AGAIN_MS)
     }
 
     private fun saveTaps() {
@@ -291,6 +317,13 @@ class ControlActivity : AppCompatActivity() {
                 leaveShows { loadShows(runId, date) }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(6) })
         }
+        if (dates.length() == 0) return card {
+            val loading = data.optString("refresh") in LOADING
+            addView(text(if (loading) "The PC is loading the shows" else "No show list on the PC yet", 18f, TEXT, bold = true))
+            addView(text(if (loading) "They appear here by themselves. This can take a minute or two."
+                else "The PC opens this movie's page on District once. After that you can choose shows here.", 14f, MUTED))
+            if (!loading) addView(button("Load shows from District", primary = true) { refreshShows(runId) }, wide())
+        }
         content.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(strip) })
         val list = column()
         content.addView(EditText(this).apply {
@@ -311,11 +344,7 @@ class ControlActivity : AppCompatActivity() {
         content.addView(text("Tap a time to track it. Hold it to make it your must-have \u2605.", 13f, MUTED).apply { setPadding(dp(4), dp(6), 0, 0) })
         content.addView(list)
         fillShows(list, AppLink.parseShows(data))
-        content.addView(button("Load new shows from District") {
-            ask("refresh", JSONObject().put("run_id", runId), "Asking the PC\u2026") {
-                say(it.optString("message", "The PC is loading them. Open this date again in a minute."), MUTED)
-            }
-        }, wide())
+        content.addView(button("Load new shows from District") { refreshShows(runId) }, wide())
     }
 
     private fun fillShows(list: LinearLayout, rows: List<ShowRow>) {
@@ -432,6 +461,8 @@ class ControlActivity : AppCompatActivity() {
 
     private companion object {
         const val CACHE = "control_cache"
+        const val CHECK_AGAIN_MS = 25_000L
+        val LOADING = setOf("loading", "queued", "running")
         val STATES = mapOf(
             "running" to "Tracking", "stopped" to "Stopped", "stopping" to "Stopping\u2026",
             "elsewhere" to "Running in another window"
