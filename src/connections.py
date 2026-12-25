@@ -223,7 +223,11 @@ class Connections:
             elif not getattr(cfg, flag):
                 raise PickerError(409, "Turn this alert on and save it first.")
         title, message = "Seat tracker test", "Alerts from the seat tracker work."
-        payload = build_status_payload(cfg, title=title, message=message) if channel == "phone" else None
+        # High priority takes the phone's alarm path; a normal one would only be a silent notification.
+        payload = (
+            build_status_payload(cfg, title=title, message=message, priority="high", tags="rotating_light")
+            if channel == "phone" else None
+        )
 
         async def _send() -> dict[str, bool]:
             try:

@@ -341,7 +341,7 @@ class ControlActivity : AppCompatActivity() {
                 }
             })
         }, wide())
-        content.addView(text("Tap a time to track it. Hold it to make it your must-have \u2605.", 13f, MUTED).apply { setPadding(dp(4), dp(6), 0, 0) })
+        content.addView(text("Tap a time to track it. Hold it to star it \u2605: starred shows get more snapshots (up to 4).", 13f, MUTED).apply { setPadding(dp(4), dp(6), 0, 0) })
         content.addView(list)
         fillShows(list, AppLink.parseShows(data))
         content.addView(button("Load new shows from District") { refreshShows(runId) }, wide())
@@ -380,13 +380,13 @@ class ControlActivity : AppCompatActivity() {
         }.apply {
             if (tracked) background = shape(TRACKED, OK)
             contentDescription = listOf(row.theatre, row.format, row.time, note, if (tracked) "tracked" else "not tracked",
-                if (star.isEmpty()) "" else "must-have").filter { it.isNotEmpty() }.joinToString(", ")
+                if (star.isEmpty()) "" else "starred").filter { it.isNotEmpty() }.joinToString(", ")
             setOnLongClickListener { taps.toggleStar(row); renderKeepingPlace(); true }
             setAccessibilityDelegate(object : View.AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.addAction(AccessibilityNodeInfo.AccessibilityAction(
-                        AccessibilityNodeInfo.ACTION_LONG_CLICK, if (star.isEmpty()) "make must-have" else "remove must-have"))
+                        AccessibilityNodeInfo.ACTION_LONG_CLICK, if (star.isEmpty()) "add star" else "remove star"))
                 }
             })
         }

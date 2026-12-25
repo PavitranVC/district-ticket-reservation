@@ -1710,8 +1710,7 @@ class MultiMovieLauncher:
             return None
         return int(pick) - 1
 
-    def _must_have_still_tracked(self, entry: WatchlistEntry, updated: WatchlistEntry) -> bool:
-        key = entry.must_have_show
+    def _still_tracked(self, entry: WatchlistEntry, updated: WatchlistEntry, key: str) -> bool:
         if key in updated.skips:
             return False
         with self._open_catalog() as catalog:
@@ -1771,7 +1770,7 @@ class MultiMovieLauncher:
         else:
             rules[follow_idx] = rule
 
-        def _build(must_have: str | None) -> WatchlistEntry:
+        def _build(must_have: str | None, starred: Sequence[str] = ()) -> WatchlistEntry:
             return build_watchlist_entry(
                 link=existing.link,
                 run_id=existing.run_id,
@@ -1784,15 +1783,19 @@ class MultiMovieLauncher:
                 seats_together=prefs["seats_together"],
                 alert_style=prefs["alert_style"],
                 must_have_show=must_have,
+                starred=starred,
             )
 
         try:
             updated = _build(None)
-            if existing.must_have_show:
-                if self._must_have_still_tracked(existing, updated):
-                    updated = _build(existing.must_have_show)
-                else:
+            if existing.stars:
+                kept = [key for key in existing.stars if self._still_tracked(existing, updated, key)]
+                must_have = existing.must_have_show if existing.must_have_show in kept else None
+                updated = _build(must_have, [key for key in existing.starred if key in kept])
+                if existing.must_have_show and must_have is None:
                     self.print_fn("The must-have show is no longer tracked, so that mark was removed.")
+                elif len(kept) < len(existing.stars):
+                    self.print_fn("A starred show is no longer tracked, so that star was removed.")
         except WatchlistError as exc:
             self.print_fn(f"Not saved: {exc}")
             return None

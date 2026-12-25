@@ -111,7 +111,7 @@ class AppLinkTest {
         )
         val (x, y) = AppLink.parseShows(data)
         assertEquals("B", x.theatre)
-        assertTrue(x.tracked && x.mustHave && x.followed && !x.started && !x.soldOut && !x.gone)
+        assertTrue(x.tracked && x.starred && x.followed && !x.started && !x.soldOut && !x.gone)
         assertTrue(y.started && y.soldOut && y.gone && !y.tracked)
     }
 
@@ -128,13 +128,19 @@ class AppLinkTest {
         assertEquals(0, taps.count)
         taps.toggle(tracked)
         assertFalse(taps.isTracked(tracked) || taps.isStarred(tracked))
-        assertTrue(taps.toBody("r", "2026-12-26").isNull("star"))
+        assertEquals("[\"b\"]", taps.toBody("r", "2026-12-26").getJSONArray("unstar").toString())
         taps.toggleStar(plain)
         val body = taps.toBody("r", "2026-12-26")
         assertEquals("[\"a\"]", body.getJSONArray("on").toString())
         assertEquals("[\"b\"]", body.getJSONArray("off").toString())
-        assertEquals("a", body.getString("star"))
+        assertEquals("[\"a\"]", body.getJSONArray("star").toString())
         taps.clear()
-        assertFalse(taps.toBody("r", "2026-12-26").has("star"))
+        assertEquals(0, taps.toBody("r", "2026-12-26").getJSONArray("star").length())
+        val other = ShowRow("d", "T", "2D", "15:00", 1)
+        taps.toggleStar(plain)
+        taps.toggleStar(other) // several shows can be starred
+        assertTrue(taps.isStarred(plain) && taps.isStarred(other) && taps.isStarred(tracked))
+        taps.toggleStar(other)
+        assertEquals("[\"a\"]", taps.toBody("r", "2026-12-26").getJSONArray("star").toString())
     }
 }

@@ -126,16 +126,19 @@ class PhoneApi:
 
     def track(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Apply taps made on the phone with the same rules as tapping in the picker."""
-        on, off, star = body.get("on") or [], body.get("off") or [], body.get("star")
-        if not all(isinstance(v, list) and len(v) <= 200 for v in (on, off)):
+        on, off = body.get("on") or [], body.get("off") or []
+        star, unstar = body.get("star") or [], body.get("unstar") or []
+        if isinstance(star, str):  # phone app 2.11.0 sends its single star as text
+            star = [star]
+        if not all(isinstance(v, list) and len(v) <= 200 for v in (on, off, star, unstar)):
             raise PickerError(400, "Too many changes at once.")
         full = self._service.listing(str(body.get("run_id") or ""))
         rows = {short_id(r["show_key"]): r for r in full["shows"]}
-        if any(not isinstance(i, str) or i not in rows for i in [*on, *off, *([star] if star else [])]):
+        if any(not isinstance(i, str) or i not in rows for i in [*on, *off, *star, *unstar]):
             raise PickerError(409, "The show list changed. Pull it again on the phone.")
         choices = dict(full["choices"])
-        picks, skips, must = list(choices["picks"]), list(choices["skips"]), choices["must_have_show"]
-        for item in [*on, *([star] if star else [])]:
+        picks, skips, stars = list(choices["picks"]), list(choices["skips"]), list(choices["starred"])
+        for item in [*on, *star]:
             row, key = rows[item], rows[item]["show_key"]
             if key in skips:
                 skips.remove(key)
@@ -147,13 +150,14 @@ class PhoneApi:
                 picks.remove(key)
             if row["followed"] and key not in skips:
                 skips.append(key)
-            must = None if must == key else must
-        if star:
-            must = rows[star]["show_key"]
-        elif "star" in body:  # an explicit null removes the star
-            must = None
+        if "star" in body and body["star"] is None:  # ...and null to remove it
+            stars = []
+        gone = {rows[item]["show_key"] for item in [*off, *unstar]}
+        stars = [key for key in stars if key not in gone]
+        stars.extend(key for item in star if (key := rows[item]["show_key"]) not in stars)
         self._service.save({
-            **choices, "picks": picks, "skips": skips, "must_have_show": must,
+            **choices, "picks": picks, "skips": skips,
+            "must_have_show": stars[0] if stars else None, "starred": stars,
             "run_id": full["run_id"], "version": full["version"],
         })
         return self.shows({"run_id": full["run_id"], "date": body.get("date")})

@@ -23,7 +23,7 @@ Principle: **Zero-latency hot paths, deterministic local DOM execution, strict E
 
 ## 3. Verification Commands (Run After Any Edit)
 ```powershell
-# Python Beta Bot & Pattern Tracker (expected: 461 passed)
+# Python Beta Bot & Pattern Tracker (expected: 473 passed)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Firefox Extension (expected: 92 passed, 0 lint errors)

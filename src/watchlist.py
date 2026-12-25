@@ -43,7 +43,8 @@ _ENTRY_REQUIRED_KEYS = frozenset(
         "alert_style",
     }
 )
-_ENTRY_OPTIONAL_KEYS = frozenset({"dates", "weekdays", "must_have_show"})
+_ENTRY_OPTIONAL_KEYS = frozenset({"dates", "weekdays", "must_have_show", "starred"})
+MAX_STARRED_SHOWS = 4  # per movie; more would leave no time to read each of them often
 _ENTRY_ALL_KEYS = _ENTRY_REQUIRED_KEYS | _ENTRY_OPTIONAL_KEYS
 _CHOICE_KEYS = frozenset({"picks", "skips", "follows"})
 _LEGACY_FILTER_KEYS = frozenset({"chosen_theatres", "formats", "dates", "weekdays", "time_range"})
@@ -131,6 +132,12 @@ class WatchlistEntry:
     skips: tuple[str, ...] = ()
     follows: tuple[FollowRule, ...] = ()
     must_have_show: str | None = None
+    starred: tuple[str, ...] = ()
+
+    @property
+    def stars(self) -> tuple[str, ...]:
+        """Shows that get more snapshots: the must-have show and every other starred one."""
+        return tuple(dict.fromkeys((*filter(None, (self.must_have_show,)), *self.starred)))
 
     # Read-only summaries of the follow rules for display and defaults. Never used for matching.
     def _union(self, name: str) -> tuple[str, ...]:
@@ -174,6 +181,7 @@ class WatchlistEntry:
             "seats_together": self.seats_together,
             "alert_style": self.alert_style,
             "must_have_show": self.must_have_show,
+            **({"starred": list(self.starred)} if self.starred else {}),
         }
 
 
@@ -504,6 +512,13 @@ def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
             raise WatchlistError("Field 'must_have_show' is also in 'skips'.")
         if not follows and must_have_show not in picks:
             raise WatchlistError("Field 'must_have_show' is not tracked by any pick or follow rule.")
+    starred = _require_str_list(data.get("starred") or [], "starred", allow_empty=True)
+    if any(key in skips for key in starred):
+        raise WatchlistError("Field 'starred' has a show that is also in 'skips'.")
+    if not follows and any(key not in picks for key in starred):
+        raise WatchlistError("Field 'starred' has a show that is not tracked by any pick or follow rule.")
+    if len({*starred, *filter(None, (must_have_show,))}) > MAX_STARRED_SHOWS:
+        raise WatchlistError(f"Field 'starred' can have at most {MAX_STARRED_SHOWS} shows for one movie.")
 
     return WatchlistEntry(
         link=parsed_link.canonical_url,
@@ -518,6 +533,7 @@ def validate_entry(raw: WatchlistEntry | Mapping[str, Any]) -> WatchlistEntry:
         seats_together=seats_together,
         alert_style=alert_style,
         must_have_show=must_have_show,
+        starred=starred,
     )
 
 
@@ -536,6 +552,7 @@ def build_watchlist_entry(
     dates: Sequence[str] | None = None,
     weekdays: Sequence[str] | None = None,
     must_have_show: str | None = None,
+    starred: Sequence[str] | None = None,
     picks: Sequence[str] | None = None,
     skips: Sequence[str] | None = None,
     follows: Sequence[FollowRule | Mapping[str, Any]] | None = None,
@@ -575,6 +592,7 @@ def build_watchlist_entry(
             "seats_together": seats_together,
             "alert_style": alert_style,
             "must_have_show": must_have_show,
+            "starred": list(starred or ()),
         }
     )
 

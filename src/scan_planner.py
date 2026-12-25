@@ -22,6 +22,7 @@ FAILED_LOAD_RATE = 0.10  # 10% buffer over (movie + seat + fallback) for failed 
 TIGHT_UTILIZATION_RATIO = 0.85
 OVERLOAD_DEMAND_RATIO = 2.0
 MUST_HAVE_MAX_STRETCH_FACTOR = 1.5
+GIVE_WAY_MAX_GAP_MINUTES = 30.0  # what other shows may stretch to while something is starred
 MAX_FINITE_GAP_MINUTES = 360.0  # strict finite anti-starvation ceiling (6 hours)
 
 HOUR_MS = 3_600_000
@@ -115,6 +116,7 @@ class ShowScanPlan:
     tier: str
     is_must_have: bool
     treated_as_new: bool
+    is_starred: bool
     target_min_gap_min: float | None
     target_max_gap_min: float | None
     expected_gap_min: float | None
@@ -182,6 +184,7 @@ def _classify_show_tier(
     now_ms: int,
     suppress_new: bool,
     is_must_have: bool,
+    is_starred: bool,
 ) -> tuple[str, float, float, float, bool]:
     """Return ``(tier, target_min_min, target_max_min, nominal_min, treated_as_new)``."""
     time_to_start_ms = show.start_ms - now_ms
@@ -198,6 +201,12 @@ def _classify_show_tier(
 
     if is_must_have and in_last_24h:
         return ("must_have_last_24h", 2.0, 4.0, 3.0, is_new_0_2h or is_new_2_24h)
+    # Stars aim for frequent snapshots with relaxed upper limits. When the hour is full they
+    # stretch equally instead of making the tracker refuse to start.
+    if is_starred and in_last_24h:
+        return ("starred_last_24h", 2.0, 10.0, 3.0, is_new_0_2h or is_new_2_24h)
+    if is_starred:
+        return ("starred", 5.0, 8.0 if is_new_0_2h else 30.0, 6.0, is_new_0_2h or is_new_2_24h)
     if is_new_0_2h:
         return ("new_0_2h", 5.0, 8.0, 6.5, True)
     if in_last_24h:
@@ -276,7 +285,9 @@ def _build_suggestions(
         "new_2_24h": 1,
         "last_24h": 2,
         "new_0_2h": 3,
-        "must_have_last_24h": 4,
+        "starred": 4,
+        "starred_last_24h": 5,
+        "must_have_last_24h": 6,
     }
     ranked_shows = sorted(
         active_items,
@@ -364,6 +375,9 @@ def plan_scans(
     if not math.isfinite(extra_fallbacks) or not math.isfinite(extra_failed):
         raise ValueError("Observed overhead rates must be finite numbers.")
 
+    stars = {(entry.run_id, key) for entry in entries for key in entry.stars}
+    # Shows starred together are equals; a lone must-have from an older file keeps its strict rule.
+    equal_stars = {(entry.run_id, key) for entry in entries if entry.starred for key in entry.stars}
     must_have_by_run: dict[str, str] = {}
     for entry in entries:
         if entry.must_have_show:
@@ -374,10 +388,13 @@ def plan_scans(
     movie_page_loads = movie_count * MOVIE_PAGE_LOADS_PER_HOUR_EACH
 
     # Classify shows into active vs already-started.
+    any_starred = any(
+        (show.run_id, show.show_key) in equal_stars and show.start_ms > current_ms for show in shows
+    )
     active_items: list[tuple[PlannedShow, str, bool, float, float, float, bool]] = []
     started_items: list[PlannedShow] = []
     for show in shows:
-        is_must_have = bool(
+        is_must_have = (show.run_id, show.show_key) not in equal_stars and bool(
             show.is_must_have
             or must_have_by_run.get(show.run_id) == show.show_key
         )
@@ -395,8 +412,15 @@ def plan_scans(
             now_ms=current_ms,
             suppress_new=suppress_new,
             is_must_have=is_must_have,
+            is_starred=(show.run_id, show.show_key) in stars,
         )
+        if any_starred and not is_must_have and (show.run_id, show.show_key) not in stars:
+            t_max = max(t_max, GIVE_WAY_MAX_GAP_MINUTES)
         active_items.append((show, tier, is_must_have, t_min, t_max, t_nom, treated_as_new))
+    starred_indices = [
+        i for i, item in enumerate(active_items)
+        if not item[2] and (item[0].run_id, item[0].show_key) in stars
+    ]
 
     # Fixed overhead leaves remaining hourly seat-read budget within BOTH hard limits.
     base_movie_total = movie_page_loads * (1.0 + FAILED_LOAD_RATE)
@@ -420,9 +444,11 @@ def plan_scans(
             extra = seat_budget - total_min_acceptable_reads
             headrooms = [max(0.0, nom - mn) for nom, mn in zip(nominal_rates, min_acceptable_rates)]
             must_have_indices = [i for i, item in enumerate(active_items) if item[2]]
-            other_indices = [i for i, item in enumerate(active_items) if not item[2]]
+            other_indices = [
+                i for i, item in enumerate(active_items) if not item[2] and i not in starred_indices
+            ]
 
-            for group in (must_have_indices, other_indices):
+            for group in (must_have_indices, starred_indices, other_indices):
                 group_headroom = sum(headrooms[i] for i in group)
                 if extra <= 0.0 or group_headroom <= 0.0:
                     continue
@@ -465,8 +491,19 @@ def plan_scans(
                             allocated_rates[i] += mh_needs[i] * scale
                         rem = 0.0
 
-                # 2) Distribute remaining capacity fairly across non-must-have shows by target urgency.
-                other_indices = [i for i, item in enumerate(active_items) if not item[2]]
+                # 2) Then the other starred shows.
+                star_needs = {i: max(0.0, min_acceptable_rates[i] - floor_rate) for i in starred_indices}
+                star_total_need = sum(star_needs.values())
+                if rem > 0.0 and star_total_need > 0.0:
+                    scale = min(1.0, rem / star_total_need)
+                    for i in starred_indices:
+                        allocated_rates[i] += star_needs[i] * scale
+                    rem -= star_total_need * scale
+
+                # 3) Distribute remaining capacity fairly across non-must-have shows by target urgency.
+                other_indices = [
+                    i for i, item in enumerate(active_items) if not item[2] and i not in starred_indices
+                ]
                 other_needs = {i: max(0.0, min_acceptable_rates[i] - floor_rate) for i in other_indices}
                 other_total_need = sum(other_needs.values())
                 if rem > 0.0 and other_total_need > 0.0:
@@ -495,6 +532,7 @@ def plan_scans(
                 tier=tier,
                 is_must_have=is_must_have,
                 treated_as_new=treated_as_new,
+                is_starred=(show.run_id, show.show_key) in stars,
                 target_min_gap_min=t_min,
                 target_max_gap_min=t_max,
                 expected_gap_min=round(expected_gap, 2) if expected_gap is not None else None,
@@ -516,6 +554,7 @@ def plan_scans(
                 tier="started",
                 is_must_have=is_must_have,
                 treated_as_new=False,
+                is_starred=(show.run_id, show.show_key) in stars,
                 target_min_gap_min=None,
                 target_max_gap_min=None,
                 expected_gap_min=None,
@@ -599,7 +638,9 @@ def plan_scans(
         suggestions = _build_suggestions(
             mode=spec,
             entries=entries,
-            active_items=[(it[0], it[1], it[2], it[3], it[4]) for it in active_items],
+            active_items=[
+                (it[0], it[1], it[2] or i in starred_indices, it[3], it[4]) for i, it in enumerate(active_items)
+            ],
             movie_count=movie_count,
             seat_budget=seat_budget,
             total_min_acceptable_reads=total_min_acceptable_reads,

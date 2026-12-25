@@ -124,6 +124,15 @@ def test_phone_taps_follow_the_picker_rules(rig: AppRig, phone: Phone) -> None: 
     assert "k1-2-0" not in saved.picks and saved.must_have_show is None
 
     assert phone.ask("track", {"run_id": run_id, "on": [short_id("started")]})[0] == 400
+    first, second = target, short_id("k1-3-0")
+    after = phone.ask("track", {"run_id": run_id, "date": SUN, "on": [], "star": [first, second], "unstar": []})[1]
+    assert {s[0] for s in after["shows"] if s[4] & 2} == {first, second}
+    assert load_watchlist(rig.paths.watchlist_path)[0].stars == ("k1-2-0", "k1-3-0")
+    phone.ask("track", {"run_id": run_id, "star": [], "unstar": [first]})
+    assert load_watchlist(rig.paths.watchlist_path)[0].stars == ("k1-3-0",)
+    phone.ask("track", {"run_id": run_id, "star": None})  # phone app 2.11.0 removes its star like this
+    assert load_watchlist(rig.paths.watchlist_path)[0].stars == ()
+
     body = rig.body(follows=[{"theatres": [PALAZZO]}])
     rig.service.save(body)
     followed = short_id("k1-0-0")
@@ -275,6 +284,22 @@ def test_a_test_alert_goes_to_one_channel_only(links: Connections, monkeypatch: 
         links.test({"channel": "discord"})
     with pytest.raises(PickerError, match="Pair the phone"):
         links.test({"channel": "phone"})
+
+
+def test_the_phone_test_takes_the_alarm_path(links: Connections, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The phone only shows its alarm for priority 4 and up; anything lower is a silent notification."""
+    links.pairing({"create": True})
+    sent: list[Any] = []
+
+    async def _fake(cfg: Any, payload: Any, **_kw: Any) -> dict[str, bool]:
+        sent.append((cfg, payload))
+        return {"ntfy": True}
+
+    monkeypatch.setattr(connections_module, "send_all_notifications", _fake)
+    links.test({"channel": "phone"})
+    cfg, payload = sent[0]
+    opened = verify_envelope(payload.body, cfg.auth_key, expected_topic=cfg.ntfy_topic, expected_channel="ntfy-alert")
+    assert opened.valid and opened.payload["priority"] in ("high", 4, "4") and opened.payload["title"] == "Seat tracker test"
 
 
 def test_pairing_is_created_once_and_then_only_shown(links: Connections) -> None:

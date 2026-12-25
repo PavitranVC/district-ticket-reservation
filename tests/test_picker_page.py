@@ -180,15 +180,16 @@ def test_tap_follow_skip_and_star_survive_save_and_reopen(page, server, rig: Pag
 
     star_btn(page, "k0-0-1").click()  # followed and starred, then picked as well
     pressed(star_btn(page, "k0-0-1"), True)
-    star_btn(page, "k0-2-0").click()  # starring an untracked show tracks it; one star only
+    star_btn(page, "k0-2-0").click()  # starring an untracked show tracks it; both stay starred
     pressed(star_btn(page, "k0-2-0"), True)
     pressed(time_btn(page, "k0-2-0"), True)
-    pressed(star_btn(page, "k0-0-1"), False)
+    pressed(star_btn(page, "k0-0-1"), True)
+    expect(page.locator("#plan")).to_contain_text("\u2605 about every")
     save(page)
     saved = rig.saved()
     assert set(saved.picks) >= {"k0-7-0", "k0-2-0"}
     assert saved.skips == ("k0-0-0",)
-    assert saved.must_have_show == "k0-2-0"
+    assert saved.stars == ("k0-0-1", "k0-2-0")
     assert saved.follows[0].theatres == (PALAZZO,)
 
     page.goto("about:blank")
@@ -196,7 +197,22 @@ def test_tap_follow_skip_and_star_survive_save_and_reopen(page, server, rig: Pag
     expect(time_btn(page, "k0-0-0")).to_contain_text("Skipped")
     pressed(time_btn(page, "k0-7-0"), True)
     pressed(star_btn(page, "k0-2-0"), True)
+    pressed(star_btn(page, "k0-0-1"), True)
     expect(page.locator("#follow-list li")).to_have_count(1)
+
+    page.click("#follow-summary")
+    page.locator("#follow-list button", has_text="Delete").click()  # only the picked star may stay
+    expect(page.locator("#notice")).to_contain_text("star was removed")
+    pressed(star_btn(page, "k0-0-1"), False)
+    pressed(star_btn(page, "k0-2-0"), True)
+    for key in ("k0-3-0", "k0-4-0", "k0-5-0"):
+        star_btn(page, key).click()
+        pressed(star_btn(page, key), True)
+    star_btn(page, "k0-6-0").click()
+    expect(page.locator("#notice")).to_contain_text("up to 4")
+    pressed(star_btn(page, "k0-6-0"), False)
+    save(page)
+    assert rig.saved().stars == ("k0-2-0", "k0-3-0", "k0-4-0", "k0-5-0")
 
 
 def test_picked_and_followed_untracks_and_rule_change_clears_the_star(page, rig: PageRig) -> None:

@@ -1317,8 +1317,8 @@ class MultiSweepRunner:
                 last_read = self._show_last_read_ms.get(key)
                 ps = planned_by_key[key]
                 if last_read is None:
-                    # Unscanned shows go first, soonest must-have first.
-                    tier_pri = 0 if sp.tier == "must_have_last_24h" else 1
+                    # Unscanned shows go first, soonest starred one first.
+                    tier_pri = 0 if sp.tier == "must_have_last_24h" or sp.is_starred else 1
                     due_candidates.append((0, -float(10 - tier_pri), ps.start_ms, f"{sp.run_id}|{sp.show_key}", bundle))
                 else:
                     elapsed = plan_ms - last_read

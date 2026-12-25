@@ -22,7 +22,7 @@ data class AppReply(val status: Int, val data: JSONObject) {
 /** One show in the picker. Bit order is shared with PhoneApi.shows in src/phone_link.py. */
 data class ShowRow(val id: String, val theatre: String, val format: String, val time: String, val flags: Int) {
     val tracked get() = flags and 1 != 0
-    val mustHave get() = flags and 2 != 0
+    val starred get() = flags and 2 != 0
     val started get() = flags and 4 != 0
     val soldOut get() = flags and 8 != 0
     val gone get() = flags and 16 != 0
@@ -32,38 +32,35 @@ data class ShowRow(val id: String, val theatre: String, val format: String, val 
 /** Taps that are not saved yet. Tapping twice returns to the saved state. */
 class PendingTaps {
     private val changed = linkedMapOf<String, Boolean>()
-    private var star: String? = null
-    private var starTouched = false
+    private val stars = linkedMapOf<String, Boolean>()
 
-    val count: Int get() = changed.size + if (starTouched) 1 else 0
+    val count: Int get() = changed.size + stars.size
 
     fun isTracked(row: ShowRow): Boolean = changed[row.id] ?: row.tracked
 
-    fun isStarred(row: ShowRow): Boolean = if (starTouched) star == row.id else row.mustHave
+    fun isStarred(row: ShowRow): Boolean = stars[row.id] ?: row.starred
 
     fun toggle(row: ShowRow) {
         val next = !isTracked(row)
         if (next && row.started) return
         if (next == row.tracked) changed.remove(row.id) else changed[row.id] = next
-        if (!next && isStarred(row)) setStar(null)
+        if (!next && isStarred(row)) setStar(row, false)
     }
 
     fun toggleStar(row: ShowRow) {
-        if (isStarred(row)) return setStar(null)
+        if (isStarred(row)) return setStar(row, false)
         if (row.started || row.gone) return
         if (!isTracked(row)) toggle(row)
-        setStar(row.id)
+        setStar(row, true)
     }
 
-    private fun setStar(id: String?) {
-        star = id
-        starTouched = true
+    private fun setStar(row: ShowRow, on: Boolean) {
+        if (on == row.starred) stars.remove(row.id) else stars[row.id] = on
     }
 
     fun clear() {
         changed.clear()
-        star = null
-        starTouched = false
+        stars.clear()
     }
 
     fun toBody(runId: String, date: String): JSONObject = JSONObject().apply {
@@ -71,7 +68,8 @@ class PendingTaps {
         put("date", date)
         put("on", JSONArray(changed.filterValues { it }.keys.toList()))
         put("off", JSONArray(changed.filterValues { !it }.keys.toList()))
-        if (starTouched) put("star", star ?: JSONObject.NULL)
+        put("star", JSONArray(stars.filterValues { it }.keys.toList()))
+        put("unstar", JSONArray(stars.filterValues { !it }.keys.toList()))
     }
 }
 

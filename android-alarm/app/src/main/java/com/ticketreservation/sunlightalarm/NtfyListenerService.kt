@@ -1028,7 +1028,8 @@ class NtfyListenerService : Service() {
                 maxClockSkewMs = ListenerWatchdogPolicy.SSE_CATCHUP_MAX_CLOCK_SKEW_MS,
                 sourceLabel = "SSE"
             ) ?: return
-            publishStatusIfCurrent(gen, "LISTENING", "Alert received (${payload.title}) — launching sunlight alarm!")
+            publishStatusIfCurrent(gen, "LISTENING", "Alert received (${payload.title}) — " +
+                if (SunlightAlarmDispatcher.shouldRingAlarm(payload)) "launching sunlight alarm!" else "shown as a silent notification.")
         } finally {
             eventWakeLock.release()
         }

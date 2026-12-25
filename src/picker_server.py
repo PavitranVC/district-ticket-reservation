@@ -68,6 +68,7 @@ _CHOICE_FIELDS = (
     "picks", "skips", "follows", "must_have_show",
     "wanted_rows", "seat_number_range", "seats_together", "alert_style",
 )
+_OPTIONAL_CHOICES = ("starred",)
 _FOLLOW_LISTS = ("theatres", "formats", "dates", "weekdays")
 
 
@@ -102,6 +103,7 @@ def _require_strings(value: Any, field: str, limit: int, length: int = 200) -> N
 def _check_limits(body: Mapping[str, Any]) -> None:
     _require_strings(body["picks"], "picks", 500, MAX_SHOW_KEY)
     _require_strings(body["skips"], "skips", 500, MAX_SHOW_KEY)
+    _require_strings(body.get("starred", []), "starred", 50, MAX_SHOW_KEY)
     _require_strings(body["wanted_rows"], "wanted_rows", 40, 8)
     _require_list(body["follows"], "follows", 30)
     for rule in body["follows"]:
@@ -134,7 +136,7 @@ def show_states(
 ) -> list[dict[str, Any]]:
     """Every listed show, plus chosen ones that vanished, with its tracked state."""
     follow_only = dataclasses.replace(entry, picks=(), skips=())
-    chosen = set(entry.picks) | set(entry.skips) | {entry.must_have_show}
+    chosen = set(entry.picks) | set(entry.skips) | set(entry.stars)
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
     for show in listing:
@@ -164,11 +166,11 @@ def show_states(
                 "tracked": matches_watchlist_entry(show, entry),
                 "why": why,
                 "followed": followed,
-                "must_have": key == entry.must_have_show,
+                "must_have": key in entry.stars,
             }
         )
-    for key in dict.fromkeys((*entry.picks, *entry.skips, entry.must_have_show)):
-        if key is None or key in seen:
+    for key in dict.fromkeys((*entry.picks, *entry.skips, *entry.stars)):
+        if key in seen:
             continue
         rows.append(
             {
@@ -177,7 +179,7 @@ def show_states(
                 "followed": False,
                 "tracked": key not in entry.skips and key in entry.picks,
                 "why": "skipped" if key in entry.skips else "picked" if key in entry.picks else "none",
-                "must_have": key == entry.must_have_show,
+                "must_have": key in entry.stars,
             }
         )
     return rows
@@ -336,7 +338,7 @@ class PickerService:
                 "title": entry.title,
                 "state": run.user_choice,
                 "health": run.health,
-                "choices": {name: choices[name] for name in _CHOICE_FIELDS},
+                "choices": {**{name: choices[name] for name in _CHOICE_FIELDS}, "starred": list(entry.stars)},
                 "shows": show_states(saved, entry, self._clock_ms()),
                 "dates": {
                     day: {"last_read_ms": info["last_read_ms"], "stale": info["stale"]}
@@ -354,7 +356,7 @@ class PickerService:
     ) -> WatchlistEntry:
         """``entry`` with the requested choices, validated against the saved listing."""
         missing = [name for name in _CHOICE_FIELDS if name not in body]
-        unknown = set(body) - set(_CHOICE_FIELDS) - {"run_id", "version"}
+        unknown = set(body) - {*_CHOICE_FIELDS, *_OPTIONAL_CHOICES, "run_id", "version"}
         if missing or unknown:
             names = ", ".join(sorted(missing or (str(n)[:40] for n in unknown)))
             raise PickerError(400, f"{'Missing' if missing else 'Unknown'} field(s): {names}.")
@@ -367,6 +369,7 @@ class PickerService:
                     "run_id": entry.run_id,
                     "title": entry.title,
                     **{name: body[name] for name in _CHOICE_FIELDS},
+                    "starred": body.get("starred", []),
                 }
             )
         except WatchlistError as exc:
@@ -375,7 +378,7 @@ class PickerService:
             raise PickerError(400, "A field has the wrong type.") from None
 
         rows = {str(s["show_key"]): s for s in listing}
-        known = set(rows) | set(entry.picks) | set(entry.skips) | {entry.must_have_show}
+        known = set(rows) | set(entry.picks) | set(entry.skips) | set(entry.stars)
         for field, keys in (("picks", draft.picks), ("skips", draft.skips)):
             if any(key not in known for key in keys):
                 raise PickerError(400, f"Field '{field}' has a show that is not in the listing.")
@@ -393,17 +396,17 @@ class PickerService:
             if any(_normalize_format(f) not in formats for f in rule.formats):
                 raise PickerError(400, "Field 'follows.formats' has a format that is not listed.")
 
-        must = draft.must_have_show
-        if must is not None:
-            show = rows.get(must)
+        for key in draft.stars:
+            field = "must_have_show" if key == draft.must_have_show else "starred"
+            show = rows.get(key)
             listed = show is not None and bool(show.get("listed_now"))
-            unchanged = must == entry.must_have_show
+            unchanged = key in entry.stars
             if not listed and not unchanged:
-                raise PickerError(400, "Field 'must_have_show' is not a listed show.")
+                raise PickerError(400, f"Field '{field}' is not a listed show.")
             if listed and not unchanged and _started(show, now):
-                raise PickerError(400, "Field 'must_have_show' has already started.")
+                raise PickerError(400, f"Field '{field}' has already started.")
             if listed and not matches_watchlist_entry(show, draft):
-                raise PickerError(400, "Field 'must_have_show' is not tracked by these choices.")
+                raise PickerError(400, f"Field '{field}' is not tracked by these choices.")
         return draft
 
     def preview(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -418,8 +421,13 @@ class PickerService:
             p.expected_gap_min for p in plan.show_plans
             if p.tier != "started" and p.expected_gap_min is not None
         ]
+        star_gaps = [
+            p.expected_gap_min for p in plan.show_plans
+            if p.is_starred and p.run_id == entry.run_id and p.expected_gap_min is not None
+        ]
         return {
             "plan": {
+                "starred_gap_max": max(star_gaps, default=None),
                 "status": "FITS" if plan.status == "OK" else plan.status,
                 "can_start": plan.can_start,
                 "movies": [e.title for e in active],

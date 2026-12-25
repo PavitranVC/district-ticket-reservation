@@ -35,12 +35,13 @@ function show(id, text) {
   node.textContent = text || "";
 }
 
+const MAX_STARS = 4;
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const unique = (list) => [...new Set(list)];
 
 function normal(c) {
   return JSON.stringify([
-    [...c.picks].sort(), [...c.skips].sort(), c.follows, c.must_have_show,
+    [...c.picks].sort(), [...c.skips].sort(), c.follows, [...c.starred].sort(),
     c.wanted_rows, c.seat_number_range.min, c.seat_number_range.max, c.seats_together, c.alert_style,
   ]);
 }
@@ -202,7 +203,7 @@ function applyProvisional(row) {
   const picked = d.picks.includes(row.show_key);
   row.why = skipped ? "skipped" : picked ? "picked" : row.followed ? "followed" : "none";
   row.tracked = !skipped && (picked || row.followed);
-  row.must_have = d.must_have_show === row.show_key;
+  row.must_have = d.starred.includes(row.show_key);
 }
 
 function schedulePreview() {
@@ -233,11 +234,20 @@ async function runPreview() {
     S.planError = "";
     S.refused = false;
     S.followsPending = false;
-  } else if (r.status === 400 && /must_have_show/.test(r.data.error) && S.draft.must_have_show) {
-    S.draft.must_have_show = null;
-    S.rows.forEach(applyProvisional);
-    show("notice", "The must-have star was removed because that show " +
+  } else if (r.status === 400 && /'(must_have_show|starred)' (is not|has already)/.test(r.data.error) && S.draft.starred.length) {
+    // Ask once without stars to learn what is still tracked, then keep every star that may stay.
+    const before = S.draft.starred;
+    show("notice", "A star was removed because that show " +
       (/started/.test(r.data.error) ? "has already started." : "is no longer tracked."));
+    setStars([]);
+    await runPreview();
+    const kept = before.filter((key) => {
+      const row = findRow(key);
+      return row && row.tracked && (S.saved.starred.includes(key) || (row.listed_now && !row.started));
+    });
+    if (runId !== S.runId || !kept.length || kept.length === before.length || S.draft.starred.length) return;
+    setStars(kept);
+    S.rows.forEach(applyProvisional);
     await runPreview();
     return;
   } else {
@@ -256,6 +266,10 @@ function changed() {
 
 // ---------------------------------------------------------------- choosing
 
+function setStars(keys) {
+  S.draft.starred = keys;
+  S.draft.must_have_show = keys[0] || null; // kept filled for older versions; all stars count the same
+}
 const without = (list, key) => list.filter((k) => k !== key);
 const findRow = (key) => S.rows.find((r) => r.show_key === key);
 
@@ -274,7 +288,7 @@ async function toggle(key) {
   } else if (row.tracked) {
     d.picks = without(d.picks, key);
     if (row.followed) d.skips = [...d.skips, key];
-    if (d.must_have_show === key) d.must_have_show = null;
+    setStars(without(d.starred, key));
   } else {
     d.picks = unique([...d.picks, key]);
   }
@@ -289,12 +303,15 @@ async function star(key) {
   const row = findRow(key);
   if (!row || !S.draft) return;
   const d = S.draft;
-  if (d.must_have_show === key) {
-    d.must_have_show = null;
+  if (d.starred.includes(key)) {
+    setStars(without(d.starred, key));
+  } else if (d.starred.length >= MAX_STARS) {
+    show("notice", "You can star up to " + MAX_STARS + " shows for each movie. Remove a star first.");
+    return;
   } else {
     d.skips = without(d.skips, key);
     if (!row.followed) d.picks = unique([...d.picks, key]);
-    d.must_have_show = key;
+    setStars([...d.starred, key]);
   }
   show("notice", "");
   S.rows.forEach(applyProvisional);
@@ -306,7 +323,7 @@ function removeGone(key) {
   const d = S.draft;
   d.picks = without(d.picks, key);
   d.skips = without(d.skips, key);
-  if (d.must_have_show === key) d.must_have_show = null;
+  setStars(without(d.starred, key));
   S.rows = S.rows.filter((r) => r.show_key !== key);
   changed();
 }
@@ -443,8 +460,8 @@ function updateCell(cell, row) {
   starButton.textContent = row.must_have ? "\u2605" : "\u2606";
   starButton.disabled = !row.must_have && (!row.listed_now || row.started);
   starButton.setAttribute("aria-pressed", String(row.must_have));
-  starButton.setAttribute("aria-label", "Must-have: " + name);
-  starButton.title = "Must-have show";
+  starButton.setAttribute("aria-label", "Star for more snapshots: " + name);
+  starButton.title = "Star: more snapshots of this show";
 }
 
 function theatreCard(theatre, rows) {
@@ -483,7 +500,7 @@ function renderGone() {
   const rows = S.rows.filter((r) => !r.date);
   $("gone").hidden = !rows.length;
   rebuild("gone-list", rows.map((r) => [r.show_key, r.why, r.must_have]), () => rows.map((r) => el("li", {},
-    el("span", { text: [r.show_key, WHY_TEXT[r.why], "Not listed now", r.must_have ? "\u2605 Must-have" : ""]
+    el("span", { text: [r.show_key, WHY_TEXT[r.why], "Not listed now", r.must_have ? "\u2605 Starred" : ""]
       .filter(Boolean).join(" \u00B7 ") }),
     el("button", { type: "button", "data-fk": "gone " + r.show_key, text: "Remove",
       "aria-label": "Remove " + r.show_key, on: { click: () => removeGone(r.show_key) } }))));
@@ -646,6 +663,7 @@ function renderBar() {
       text += " \u00B7 each show about every " + unique([plan.expected_gap_min, plan.expected_gap_max]
         .map(Math.round)).join(" to ") + " min";
     }
+    if (plan.starred_gap_max !== null) text += " \u00B7 \u2605 about every " + Math.round(plan.starred_gap_max) + " min";
     cls = plan.can_start ? "good" : "bad";
     lines.push(...plan.reasons);
     if (!plan.can_start) {
