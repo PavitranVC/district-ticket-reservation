@@ -79,7 +79,9 @@ class AppLinkTest {
             }
         }
         assertTrue(ask(200).error.contains("did not answer"))
-        assertEquals(listOf("/demo-topic-app-out/json", "/demo-topic-app"), opened.map { it.url.path })
+        val once = listOf("/demo-topic-app-out/json", "/demo-topic-app")
+        assertEquals(once + once, opened.map { it.url.path }) // a lost read is asked once more
+        assertEquals("identity", opened[0].getRequestProperty("Accept-Encoding"))
         assertTrue(opened[1].sent.size() in 1..4096)
         assertTrue(ask(429).error.contains("Too many"))
         assertTrue(ask(500).error.contains("No connection"))
@@ -87,6 +89,19 @@ class AppLinkTest {
         assertTrue(offline.error.contains("No connection"))
         val unpaired = AppLink.ask("https://ntfy.sh", topic, "", "", "home") { throw AssertionError("must not connect") }
         assertTrue(unpaired.error.contains("Pair this phone"))
+    }
+
+    @Test
+    fun actionsAreNeverSentTwice() {
+        for (op in listOf("tracker", "run", "mode", "refresh", "track")) {
+            val sent = mutableListOf<String>()
+            val reply = AppLink.ask("https://ntfy.sh", topic, key, "", op, timeoutMs = 500) { url ->
+                sent.add(URL(url).path)
+                FakeConnection(url, 200, "{\"event\":\"open\"}\n")
+            }
+            assertEquals(0, reply.status)
+            assertEquals(op, 1, sent.count { it == "/demo-topic-app" })
+        }
     }
 
     @Test

@@ -32,7 +32,7 @@ Push-Location firefox-extension; npm test; npm run lint; npm run build; Pop-Loca
 # WhatsApp Bridge (expected: 13 passed)
 Push-Location whatsapp-bridge; npm test; Pop-Location
 
-# Android App (expected: 105 passed, 0 lint errors)
+# Android App (expected: 106 passed, 0 lint errors)
 Push-Location android-alarm; .\gradlew.bat testDebugUnitTest assembleDebug lintDebug --no-daemon; Pop-Location
 ```
 

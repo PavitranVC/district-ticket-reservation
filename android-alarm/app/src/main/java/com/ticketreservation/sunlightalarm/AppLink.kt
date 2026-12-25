@@ -87,6 +87,10 @@ object AppLink {
     private const val MAX_PARTS = 8
     private const val MAX_UNPACKED_BYTES = 1_000_000
     const val ANSWER_TIMEOUT_MS = 20_000
+    // Counts per server address. Mobile IPv6 sometimes swallows a connection, and the next address
+    // then works at once, so waiting long here only makes every screen slow.
+    private const val CONNECT_TIMEOUT_MS = 2_500
+    private val READ_ONLY = setOf("home", "shows")
 
     fun buildRequest(
         op: String,
@@ -175,7 +179,10 @@ object AppLink {
 
     fun errorData(message: String): JSONObject = JSONObject().put("error", message)
 
-    /** Blocking; call it off the main thread. Listens first, then asks, so no answer is missed. */
+    /**
+     * Blocking; call it off the main thread. A lost question that only reads is asked once more;
+     * actions are never repeated, because the first one may have worked.
+     */
     fun ask(
         server: String,
         topic: String,
@@ -186,6 +193,24 @@ object AppLink {
         timeoutMs: Int = ANSWER_TIMEOUT_MS,
         opener: (String) -> HttpURLConnection = { URL(it).openConnection() as HttpURLConnection }
     ): AppReply {
+        if (op !in READ_ONLY) return askOnce(server, topic, key, ntfyToken, op, body, timeoutMs, opener)
+        val firstMs = timeoutMs * 2 / 5
+        val first = askOnce(server, topic, key, ntfyToken, op, body, firstMs, opener)
+        if (first.status != 0 || first.error != NO_ANSWER) return first
+        return askOnce(server, topic, key, ntfyToken, op, body, timeoutMs - firstMs, opener)
+    }
+
+    /** Listens first, then asks, so no answer is missed. */
+    private fun askOnce(
+        server: String,
+        topic: String,
+        key: String,
+        ntfyToken: String,
+        op: String,
+        body: JSONObject,
+        timeoutMs: Int,
+        opener: (String) -> HttpURLConnection
+    ): AppReply {
         if (!CryptoAuth.isMasterKeyFormat(key)) return AppReply(0, errorData("Pair this phone with the PC app first."))
         val requestId = UUID.randomUUID().toString()
         var listen: HttpURLConnection? = null
@@ -193,16 +218,17 @@ object AppLink {
             val token = NtfyHttpHelper.normalizeBearerToken(ntfyToken)
             val listenUrl = RemoteCommandSender.buildCommandUrl(server, topic + REPLY_SUFFIX) + "/json"
             val sendUrl = RemoteCommandSender.buildCommandUrl(server, topic + REQUEST_SUFFIX)
-            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
             listen = opener(listenUrl).apply {
-                connectTimeout = 10_000
+                connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = timeoutMs
+                setRequestProperty("Accept-Encoding", "identity") // compressed lines could be held back
                 NtfyHttpHelper.applyBearerAuthHeader(this, token)
             }
             checkCode(listen.responseCode)
             val reader = BufferedReader(InputStreamReader(listen.inputStream, Charsets.UTF_8))
             send(opener(sendUrl), token, buildRequest(op, body, requestId, key, topic))
             val collector = ReplyCollector(requestId, key, topic)
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
             while (System.nanoTime() < deadline) {
                 val line = reader.readLine() ?: break
                 collector.accept(line)?.let { return it }
@@ -233,7 +259,7 @@ object AppLink {
     private fun send(conn: HttpURLConnection, token: String, message: String) {
         try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = 10_000
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = 10_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
